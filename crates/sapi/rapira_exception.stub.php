@@ -8,7 +8,10 @@ namespace Rapira\Exception {
     {
     }
 
-    /** This app instance gets no more units. Finish held units and leave the loop. Each later receive call throws again. */
+    /**
+     * No more units for this app instance: finish the units in flight and leave the worker loop.
+     * The next app instance in the same worker gets the units that wait. Thrown again by every later call.
+     */
     class ClosedException extends \RuntimeException implements RapiraThrowable
     {
     }

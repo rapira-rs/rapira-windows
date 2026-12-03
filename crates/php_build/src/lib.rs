@@ -42,10 +42,10 @@ pub fn discover() -> anyhow::Result<Php> {
             version,
             PhpVersion {
                 major: 8,
-                minor: 4 | 5
+                minor: 4..=6
             }
         ),
-        "PHP 8.4 or 8.5 is required"
+        "PHP 8.4, 8.5, or 8.6 is required"
     );
     let lib_dir = root.join("lib");
     let debug = lib_dir.join("php8ts_debug.lib").is_file();
