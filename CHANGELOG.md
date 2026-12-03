@@ -1,5 +1,44 @@
 # Changelog
 
+## [0.10.0](https://github.com/rapira-rs/rapira-windows/compare/v0.9.2...v0.10.0) (2026-12-03)
+
+
+### ⚠ BREAKING CHANGES
+
+* sync Windows server with Rapira 0.10.0
+* sync Windows server with Rapira 0.10.0 ([#36](https://github.com/rapira-rs/rapira-windows/issues/36))
+* **server,obs,cli:** sync server supervisor, observability, pack CLI, and docs
+* **grpc,auth:** add server streaming, remote schemas, and constant-time auth
+* **http,middleware:** sync sharded HTTP I/O, compress, and static_files with 0.10.0
+* **sapi,php_build:** sync ZTS SAPI engine, pool, env, objects, watchdog, and VFS
+* **bundle,config,net:** add PE64 bundle and sync config and TCP listener with 0.10.0
+
+### Features
+
+* add Windows PowerShell installer ([08163df](https://github.com/rapira-rs/rapira-windows/commit/08163df7aee65fb34ed81f8f571f4679c577118f))
+* add Windows PowerShell installer ([c4ff41c](https://github.com/rapira-rs/rapira-windows/commit/c4ff41c6bbbf2108e7c69d34d05d679210a7e094))
+* **bundle,config,net:** add PE64 bundle and sync config and TCP listener with 0.10.0 ([1020461](https://github.com/rapira-rs/rapira-windows/commit/10204616702b7fb0783dd0b988ddada388502a48))
+* **ci,tests:** add PHP 8.6 support, remove redis, and sync 0.10.0 test suite ([d25ca1f](https://github.com/rapira-rs/rapira-windows/commit/d25ca1f2710e1bcf6f068687c3dbd3095539d738))
+* **grpc,auth:** add server streaming, remote schemas, and constant-time auth ([34c0ad5](https://github.com/rapira-rs/rapira-windows/commit/34c0ad59462d0ebb5284f9d1b3d7a68001d0f561))
+* **http,middleware:** sync sharded HTTP I/O, compress, and static_files with 0.10.0 ([8b4b450](https://github.com/rapira-rs/rapira-windows/commit/8b4b4502c9ee5973c2b5248f40932793ea202b71))
+* **sapi,php_build:** sync ZTS SAPI engine, pool, env, objects, watchdog, and VFS ([66bf493](https://github.com/rapira-rs/rapira-windows/commit/66bf4930ff6cba01077dd331027356d209850a6d))
+* **server,obs,cli:** sync server supervisor, observability, pack CLI, and docs ([cb6b959](https://github.com/rapira-rs/rapira-windows/commit/cb6b959d6421da66710f699ebe78cf59a6422b08))
+* sync Windows server with Rapira 0.10.0 ([1575180](https://github.com/rapira-rs/rapira-windows/commit/15751806243e3c522254edac6d5cc8eb6b4dfa29))
+* sync Windows server with Rapira 0.10.0 ([#36](https://github.com/rapira-rs/rapira-windows/issues/36)) ([1575180](https://github.com/rapira-rs/rapira-windows/commit/15751806243e3c522254edac6d5cc8eb6b4dfa29))
+
+
+### Bug Fixes
+
+* bound idle RPC body reads ([997dbeb](https://github.com/rapira-rs/rapira-windows/commit/997dbeb953130723a85b91d150b37df23877734c))
+* **ci:** pass explicit cargo profile when resolving e2e binary ([04de67a](https://github.com/rapira-rs/rapira-windows/commit/04de67a00407fb8f5c3240091a86b33ed34bc1a5))
+* **ci:** resolve e2e test binary via cargo json output ([d3126de](https://github.com/rapira-rs/rapira-windows/commit/d3126de88f5081822793e0fd455b14eaac03496a))
+* enforce request limits and simplify host paths ([8fbd09f](https://github.com/rapira-rs/rapira-windows/commit/8fbd09f6e0f93713291d3fd8b845e82a67debf6d))
+* enforce request limits and simplify host paths ([#31](https://github.com/rapira-rs/rapira-windows/issues/31)) ([fd6daec](https://github.com/rapira-rs/rapira-windows/commit/fd6daec09b1898d08e051cbd7b014f87015503df))
+* preserve the core interceptor design ([da40e85](https://github.com/rapira-rs/rapira-windows/commit/da40e8514ffd793984e20efb015504ffcea72753))
+* preserve Windows installer PATH values ([c9324fe](https://github.com/rapira-rs/rapira-windows/commit/c9324fe59309a4d1ecec7f6dcc8eb45065ac1a32))
+* resolve Windows VFS, env, pack, static_files, and CI review defects ([f5d4ced](https://github.com/rapira-rs/rapira-windows/commit/f5d4cede19edd13fd124a536e4382a7ccc2b88e8))
+* update Zstandard security dependencies ([70ce50b](https://github.com/rapira-rs/rapira-windows/commit/70ce50bd69f90ffd4f12b070bcb6da0f7860d2ef))
+
 ## [0.9.2](https://github.com/rapira-rs/rapira-windows/compare/v0.9.0...v0.9.2) (2026-11-01)
 
 ### ⚠️ Breaking Changes
