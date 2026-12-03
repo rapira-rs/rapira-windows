@@ -49,7 +49,6 @@ See the [quickstart guide](https://rapira.rs/docs/intro/quickstart) for complete
 - **Listeners**: `http.listen`, `grpc.listen`, and `observability.listen` accept TCP addresses (`host:port` or `:port`). `unix:` addresses are not supported.
 - **Process control**: `CTRL_C_EVENT` or `CTRL_BREAK_EVENT` starts a graceful drain, and a second event exits immediately with code 130. POSIX reload and status signals (`SIGHUP`, `SIGUSR1`, `SIGUSR2`) and Windows Service Control Manager integration are not included; use [WinSW](https://github.com/winsw/winsw) to run Rapira as a Windows service.
 - **Standalone bundles**: `rapira pack` embeds the application into a PE64 `rapira.exe` (mounted read-only at `/app` on PHP 8.5+, or extracted with `--extract-dir`). Keep `php8ts.dll`, its runtime DLLs, and `ext\` alongside the packed executable or on `PATH`.
-- **Upstream sync**: See [UPSTREAM.md](UPSTREAM.md) for the synced [Rapira](https://github.com/rapira-rs/rapira) and [contract](https://github.com/rapira-rs/contract) revisions and Windows implementation details.
 
 ## Documentation
 
