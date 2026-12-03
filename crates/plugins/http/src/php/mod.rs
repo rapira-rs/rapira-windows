@@ -1,37 +1,38 @@
-//! PHP class entries, exchange state, and request values.
+//! This module has the Rust code behind the PHP classes of the http plugin: the class entries and the exchange state.
 
 use std::{
-    ffi::{CStr, c_char, c_void},
-    fmt::Write as _,
+    ffi::{CStr, c_char},
+    fmt::NumBuffer,
+    net::{IpAddr, SocketAddr},
 };
 
-use http::header::{HeaderMap, HeaderName, HeaderValue};
-use hyper::body::Bytes;
+use http::HeaderMap;
+use http::header::{HeaderName, HeaderValue};
+use rapira_http_middleware::ResponseHead;
 use rapira_sapi::callbacks::guard;
-use rapira_sapi::exchange::{AddrOwned, add_list, build_address, header_key, path_bytes};
-use rapira_sapi::scoreboard::{Event, sb_update};
-use rapira_sapi::types::{Body, FormField, Frame, Request, ResponseHead, UploadedFile};
-use rapira_sapi::work::{DispatcherClasses, Held, release};
+use rapira_sapi::exchange::{build_address, ip_text};
+use rapira_sapi::pool::{Event, record};
+use rapira_sapi::types::Request;
+use rapira_sapi::work::{Held, HeldPtr};
 use rapira_sapi::{
     HashTable, IS_ARRAY, IS_STRING, add_next_index_object, object_init_ex, rapira_array_init,
-    rapira_ce_already_finalized_error, rapira_ce_work_discarded_exception, zend, zend_class_entry,
-    zend_object, zval, zval_add_ref, zval_ptr_dtor,
+    rapira_ce_already_finalized_error, rapira_ce_work_discarded_exception, rapira_plugin, zend,
+    zend_class_entry, zval,
 };
-use tokio::sync::mpsc::{Sender, error::TrySendError};
+
+use crate::multipart::{HeaderRef, MultipartBody, UploadedFile};
+use crate::responder::HttpResponder;
 
 mod headers;
-mod info;
 mod request;
 mod respond;
 mod sendfile;
 #[cfg(test)]
 mod tests;
-mod values;
 
-pub(crate) use info::set_server_identity;
 pub(crate) use sendfile::set_sendfile_root;
 
-// Class entries of the http stub; rapira_http_register_classes assigns them in MINIT (rapira_http.h).
+// The class entries of the http stub. rapira_http_register_classes assigns them in MINIT (rapira_http.h).
 unsafe extern "C" {
     pub static mut rapira_ce_http_multipart: *mut zend_class_entry;
     pub static mut rapira_ce_http_form_field: *mut zend_class_entry;
@@ -41,201 +42,167 @@ unsafe extern "C" {
     pub static mut rapira_ce_http_head_not_written_error: *mut zend_class_entry;
     pub static mut rapira_ce_http_content_length_exceeded_error: *mut zend_class_entry;
     pub static mut rapira_ce_http_file_not_sendable_exception: *mut zend_class_entry;
-    pub static mut rapira_ce_internal_http_dispatcher: *mut zend_class_entry;
-    pub static mut rapira_ce_internal_http_dispatcher_info: *mut zend_class_entry;
-    pub static mut rapira_ce_internal_http_exchange: *mut zend_class_entry;
+    // The unit class. It is the class of the object that receive() creates for an ExchangeState.
+    static mut rapira_ce_http_exchange: *mut zend_class_entry;
+    // The record of the http plugin (rapira_http_classes.c).
+    pub static mut rapira_http_plugin: rapira_plugin;
     pub fn rapira_http_register_classes();
 }
 
-/// Mirrors `rapira_exchange_obj` in rapira_http.h. The C fields sit before `std`.
-#[repr(C)]
-pub struct ExchangeObj {
-    pub unit: *mut c_void,
-    pub request: zval,
-    pub std: zend_object,
-}
-
-pub static DISPATCHER_CLASSES: DispatcherClasses = DispatcherClasses {
-    dispatcher: || unsafe { rapira_ce_internal_http_dispatcher },
-    info: || unsafe { rapira_ce_internal_http_dispatcher_info },
-    unit: || unsafe { rapira_ce_internal_http_exchange },
-    busy: c"this worker holds one unit at a time, and its Rapira\\Http\\Exchange is unfinalized; finalize it first",
-};
-
-/// The head locks on the first head or body write: a body chunk commits an implicit 200 first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Stage {
+/// The head locks on the first head or body write. A body write sends an implicit 200 head first.
+enum Phase {
+    /// No head is written.
     Open,
-    HeadCommitted,
-    Finalized,
+    /// `writeHead()` stored the final head, and it is not sent.
+    Committed(ResponseHead),
+    /// The head went out onto the wire.
+    Sent,
+    /// The exchange finished cleanly.
+    Sealed,
+    /// The unit closed before finishing.
+    Discarded,
 }
 
-enum BodyState {
-    Raw(Vec<u8>),
-    /// seal(), discard_unit() and exchange_drop unlink the spool files; SpooledFile::drop removes a file that a bailout (fatal or timeout) leaves behind.
-    Multipart {
-        fields: Vec<FieldPart>,
-        files: Vec<FilePart>,
-    },
-}
-
-impl BodyState {
-    fn unlink_spools(&mut self) {
-        if let Self::Multipart { files, .. } = self {
-            for p in files {
-                p.upload.file.unlink();
+/// Formats `$uri` into `push`, returning false if `push` rejects a slice (for example stack buffer full).
+pub(crate) fn write_uri_abs(
+    req: &Request,
+    authority: Option<&[u8]>,
+    mut push: impl FnMut(&str) -> bool,
+) -> bool {
+    let scheme = if req.https { "https://" } else { "http://" };
+    if !push(scheme) {
+        return false;
+    }
+    match authority {
+        Some(a) => {
+            if !push(&String::from_utf8_lossy(a)) {
+                return false;
             }
         }
+        None => match req.server {
+            SocketAddr::V4(sa) => {
+                let mut ip_buf = [0u8; 39];
+                let ip = ip_text(IpAddr::V4(*sa.ip()), &mut ip_buf);
+                let mut port_buf = NumBuffer::new();
+                if !push(ip) || !push(":") || !push(sa.port().format_into(&mut port_buf)) {
+                    return false;
+                }
+            }
+            sa => {
+                if !push(&sa.to_string()) {
+                    return false;
+                }
+            }
+        },
     }
+    let uri_str = req.uri.as_str();
+    let path = if uri_str.starts_with('/') {
+        uri_str
+    } else {
+        "/"
+    };
+    push(path)
 }
 
-struct FieldPart {
-    field: FormField,
-    headers: Vec<HeaderValues>,
-}
-
-struct FilePart {
-    upload: UploadedFile,
-    path: Vec<u8>,
-    headers: Vec<HeaderValues>,
-}
-
-/// Multipart part headers, one entry per name.
-struct HeaderValues {
-    name: String,
-    values: Vec<Vec<u8>>,
-}
-
-fn group_headers(headers: Vec<(String, Vec<u8>)>) -> Vec<HeaderValues> {
-    let mut out: Vec<HeaderValues> = Vec::new();
-    for (name, value) in headers {
-        match out.iter_mut().find(|header| header.name == name) {
-            Some(header) => header.values.push(value),
-            None => out.push(HeaderValues {
-                name,
-                values: vec![value],
-            }),
-        }
-    }
+/// The `$uri` of the `Request` object.
+pub fn uri_abs(req: &Request) -> String {
+    let authority = req.authority_bytes();
+    let host_len = authority.map_or(21, <[u8]>::len);
+    let mut out = String::with_capacity(8 + host_len + req.uri.as_str().len().max(1));
+    write_uri_abs(req, authority, |s| {
+        out.push_str(s);
+        true
+    });
     out
 }
 
-/// Contract spelling for `Request::$protocol`: HTTP/2, not the CGI HTTP/2.0.
-fn protocol_php(protocol: &str) -> &str {
-    match protocol {
-        "HTTP/2.0" => "HTTP/2",
-        "HTTP/3.0" => "HTTP/3",
-        p => p,
-    }
-}
-
-/// Owned values of the `Request` object. The builder keeps them in the state because a Zend OOM bailout longjmps through its frame, so that frame holds no values with Drop glue.
-struct RequestView {
-    uri_abs: String,
-    remote: AddrOwned,
-    server: AddrOwned,
-}
-
-impl RequestView {
-    fn new(req: &Request) -> Self {
-        let scheme = if req.https { "https://" } else { "http://" };
-        let path = if req.uri.starts_with('/') {
-            req.uri.as_str()
-        } else {
-            "/"
-        };
-        // 21 bytes hold the longest IPv4 host, "255.255.255.255:65535".
-        let host_len = req.authority.as_ref().map_or(21, Vec::len);
-        let mut uri_abs = String::with_capacity(scheme.len() + host_len + path.len());
-        uri_abs.push_str(scheme);
-        match &req.authority {
-            Some(a) => uri_abs.push_str(&String::from_utf8_lossy(a)),
-            None => {
-                write!(uri_abs, "{}", req.server).expect("writing to String");
-            }
-        }
-        uri_abs.push_str(path);
-        Self {
-            uri_abs,
-            remote: AddrOwned::new(&req.remote),
-            server: AddrOwned::new(&req.server),
-        }
-    }
-}
-
 pub struct ExchangeState {
-    // Drop spool files before the frame sender closes.
-    body: BodyState,
+    // The multipart field comes before responder, so the drop in declaration order unlinks the spool files before the responder signals completion.
+    multipart: Option<Box<MultipartBody>>,
     req: Request,
-    sender: Option<Sender<Frame>>,
-    /// Filled by the first `getRequest()`.
-    view: Option<RequestView>,
-    stage: Stage,
-    head_sent: bool,
-    pending: Option<ResponseHead>,
+    responder: Option<HttpResponder>,
+    /// The first `getRequest()` fills it. The state keeps the owned `$uri` because a Zend OOM bailout longjmps through the builder frame, so that frame holds no values with Drop glue.
+    uri_abs: Option<String>,
+    phase: Phase,
     declared_cl: Option<u64>,
-    /// Bytes accepted toward `declared_cl`: bodiless units count too, so a HEAD handler hits the same errors.
+    /// The bytes accepted toward `declared_cl`. Bodiless units count too, so a HEAD handler gets the same errors.
     sent_body: u64,
-    discarded: bool,
-    /// 204, 304, 101, or a HEAD request: chunks are accepted and dropped.
+    /// True for 204, 304, 101 or a HEAD request. The state then accepts chunks and drops them.
     bodiless: bool,
 }
 
 impl ExchangeState {
-    pub(crate) fn new(mut req: Request, tx: Sender<Frame>) -> Self {
-        let taken = std::mem::replace(&mut req.body, Body::Raw(std::io::Cursor::new(Vec::new())));
-        let body = match taken {
-            Body::Raw(cursor) => BodyState::Raw(cursor.into_inner()),
-            Body::Multipart(mb) => {
-                let mut fields = Vec::with_capacity(mb.fields.len());
-                for mut field in mb.fields {
-                    fields.push(FieldPart {
-                        headers: group_headers(std::mem::take(&mut field.headers)),
-                        field,
-                    });
-                }
-                let mut files = Vec::with_capacity(mb.files.len());
-                for mut upload in mb.files {
-                    files.push(FilePart {
-                        path: path_bytes(&upload.file.path),
-                        headers: group_headers(std::mem::take(&mut upload.headers)),
-                        upload,
-                    });
-                }
-                BodyState::Multipart { fields, files }
-            }
-        };
+    pub(crate) fn new(
+        req: Request,
+        multipart: Option<Box<MultipartBody>>,
+        responder: HttpResponder,
+    ) -> Self {
         let bodiless = req.method == "HEAD";
 
         Self {
-            body,
+            multipart,
             req,
-            sender: Some(tx),
-            view: None,
-            stage: Stage::Open,
-            head_sent: false,
-            pending: None,
+            responder: Some(responder),
+            uri_abs: None,
+            phase: Phase::Open,
             declared_cl: None,
             sent_body: 0,
-            discarded: false,
             bodiless,
+        }
+    }
+
+    fn unlink_spools(&mut self) {
+        if let Some(body) = &mut self.multipart {
+            for f in &mut body.files {
+                f.file.unlink();
+            }
+        }
+    }
+
+    /// The seal of a unit that PHP does not answer. Sends `status` when no head was sent, else truncates the wire stream.
+    fn fail(&mut self, status: u16) {
+        self.unlink_spools();
+        let Some(mut responder) = self.responder.take() else {
+            return;
+        };
+        if matches!(self.phase, Phase::Sent) {
+            unsafe { responder.finish(true) };
+        } else {
+            responder.send_error(status);
         }
     }
 }
 
 impl Held for ExchangeState {
     fn settled(&self) -> bool {
-        self.stage == Stage::Finalized
+        matches!(self.phase, Phase::Sealed | Phase::Discarded)
     }
 
-    /// A finalized unit holds no sender, so only an open one can see the client go.
+    /// A finalized unit holds no responder, so only an open one can see the client go.
     fn cancelled(&self) -> bool {
-        self.discarded || self.sender.as_ref().is_some_and(Sender::is_closed)
+        matches!(self.phase, Phase::Discarded)
+            || self
+                .responder
+                .as_ref()
+                .is_some_and(HttpResponder::is_cancelled)
     }
 
     fn discard(&mut self) {
         respond::discard_unit(self);
     }
-}
 
-rapira_sapi::container_of!(pub(crate) exchange_from, ExchangeObj);
+    /// Seals the unit with a 500.
+    fn lost(&mut self) {
+        self.fail(500);
+    }
+
+    /// Seals the unit with a 503 after a failed boot.
+    fn shed(mut self: Box<Self>) {
+        self.fail(503);
+    }
+
+    fn class(&self) -> *mut zend_class_entry {
+        // SAFETY: MINIT sets the class entry before any worker starts.
+        unsafe { rapira_ce_http_exchange }
+    }
+}

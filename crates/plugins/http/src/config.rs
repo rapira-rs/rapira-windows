@@ -1,14 +1,15 @@
-//! HTTP settings, boot checks, and server construction.
+//! The `[http]` settings, boot checks and listener preparation.
 
 use std::fs::{OpenOptions, remove_file};
 use std::net::{Ipv4Addr, SocketAddr};
+use std::num::NonZero;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use rapira_config::{
-    Mode, PoolSection, PoolSettings, check_entrypoint, nonzero_timeout, opt_path, parse_listen,
-    resolve_pool,
+    Mode, PoolSection, PoolSettings, Stage, check_entrypoint, check_stages, nonzero_timeout,
+    opt_path, parse_listen, resolve_pool,
 };
 use serde::Deserialize;
 
@@ -22,7 +23,7 @@ pub struct Section {
     pub listen: Option<String>,
     pub server_name: Option<String>,
     pub server_port: Option<u16>,
-    pub max_body_size_mb: Option<usize>,
+    pub max_body_size_mb: Option<NonZero<usize>>,
     pub write_timeout_secs: Option<u64>,
     pub keepalive_timeout_secs: Option<u64>,
     pub uploads: Option<UploadsSection>,
@@ -31,6 +32,7 @@ pub struct Section {
     #[serde(default)]
     pub middleware: Vec<String>,
     pub r#static: Option<rapira_static_files::Section>,
+    pub compress: Option<rapira_compress::Section>,
     #[serde(default)]
     pub pool: PoolSection,
 }
@@ -47,30 +49,33 @@ pub struct SendfileSection {
 #[serde(deny_unknown_fields)]
 pub struct UploadsSection {
     pub dir: Option<String>,
-    pub max_file_size_mb: Option<u64>,
-    pub max_field_size_kb: Option<usize>,
-    pub max_files: Option<usize>,
-    pub max_parts: Option<usize>,
-    pub max_part_headers: Option<usize>,
+    pub max_file_size_mb: Option<NonZero<u64>>,
+    pub max_field_size_kb: Option<NonZero<usize>>,
+    pub max_files: Option<NonZero<usize>>,
+    pub max_parts: Option<NonZero<usize>>,
+    pub max_part_headers: Option<NonZero<usize>>,
 }
 
 #[derive(Debug)]
 pub struct Settings {
     pub listen: SocketAddr,
     pub server_name: String,
-    pub server_port: u16,
+    /// With None, the server port is the port of the bound address.
+    pub server_port: Option<u16>,
     pub max_body_size: usize,
     pub write_timeout: Duration,
     pub keepalive_timeout: Duration,
-    /// The multipart limits of a dispatcher pool. None in the other modes.
+    /// The multipart limits of a dispatcher pool. It is None in the other modes.
     pub uploads: Option<Limits>,
-    /// sendFile() containment root; falls back to the entrypoint directory.
+    /// The containment root of sendFile(). The default is the entrypoint directory.
     pub sendfile_root: PathBuf,
+    pub middleware: Vec<String>,
     pub static_files: Option<rapira_static_files::Settings>,
+    pub compress: Option<rapira_compress::Settings>,
     pub pool: PoolSettings,
 }
 
-/// Boot checks run here: entrypoint file, uploads dir, static root, middleware names.
+/// The boot checks run here: the entrypoint file, the uploads dir and the static root.
 pub fn resolve(section: Section, dir: &Path) -> Result<Settings> {
     let settings = settings(section, dir)?;
     check_entrypoint("http.pool", &settings.pool.entrypoint)?;
@@ -83,23 +88,15 @@ pub fn resolve(section: Section, dir: &Path) -> Result<Settings> {
     Ok(settings)
 }
 
-/// The settings of `section`. Reads no file.
-fn settings(section: Section, dir: &Path) -> Result<Settings> {
+/// Returns the settings of `section`. It reads no file.
+pub fn settings(section: Section, dir: &Path) -> Result<Settings> {
     let listen = parse_listen(
         "http",
         section.listen.as_deref(),
         SocketAddr::from((Ipv4Addr::LOCALHOST, 8000)),
     )?;
 
-    let server_port = match section.server_port {
-        Some(p) => p,
-        None => listen.port(),
-    };
-
-    let max_body_size_mb = section.max_body_size_mb.unwrap_or(8);
-    if max_body_size_mb == 0 {
-        bail!("http.max_body_size_mb must be at least 1");
-    }
+    let max_body_size_mb = section.max_body_size_mb.map_or(8, NonZero::get);
     let max_body_size = max_body_size_mb
         .checked_mul(1024 * 1024)
         .ok_or_else(|| anyhow!("http.max_body_size_mb {max_body_size_mb} is too large"))?;
@@ -127,92 +124,79 @@ fn settings(section: Section, dir: &Path) -> Result<Settings> {
         None
     };
 
-    let sendfile_root = opt_path(dir, section.sendfile.root.as_deref())?.unwrap_or_else(|| {
-        pool.entrypoint
+    let sendfile_root = match opt_path(dir, section.sendfile.root.as_deref())? {
+        Some(r) => r,
+        None => pool
+            .entrypoint
             .parent()
             .unwrap_or(Path::new("/"))
-            .to_path_buf()
-    });
+            .to_path_buf(),
+    };
 
     let static_files = section
         .r#static
         .map(|s| rapira_static_files::resolve(s, dir))
         .transpose()?;
-    let static_files = resolve_static_files(section.middleware, static_files)?;
+    let compress_table = section.compress.map(rapira_compress::resolve).transpose()?;
+    check_stages(
+        "http",
+        "middleware",
+        "middleware",
+        &section.middleware,
+        &[
+            Stage {
+                name: "static",
+                configured: static_files.is_some(),
+                requires_table: true,
+            },
+            Stage {
+                name: "compress",
+                configured: compress_table.is_some(),
+                requires_table: false,
+            },
+        ],
+    )?;
+    let compress = if section.middleware.iter().any(|n| n == "compress") {
+        Some(compress_table.unwrap_or_default())
+    } else {
+        None
+    };
 
     Ok(Settings {
         listen,
         server_name: section
             .server_name
             .unwrap_or_else(|| "localhost".to_owned()),
-        server_port,
+        server_port: section.server_port,
         max_body_size,
         write_timeout,
         keepalive_timeout,
         uploads,
         sendfile_root,
+        middleware: section.middleware,
         static_files,
+        compress,
         pool,
     })
 }
 
-fn resolve_static_files(
-    list: Vec<String>,
-    static_files: Option<rapira_static_files::Settings>,
-) -> Result<Option<rapira_static_files::Settings>> {
-    for (i, name) in list.iter().enumerate() {
-        if list[..i].contains(name) {
-            bail!("http.middleware lists \"{name}\" twice")
-        }
-    }
-
-    for name in &list {
-        match name.as_str() {
-            "static" if static_files.is_none() => {
-                bail!("http.middleware lists \"static\" but [http.static] is missing")
-            }
-            "static" => {}
-            other => {
-                bail!("http.middleware entry \"{other}\" is unknown; known middleware: \"static\"")
-            }
-        }
-    }
-
-    if static_files.is_some() && list.is_empty() {
-        bail!("[http.static] is configured but http.middleware does not list \"static\"");
-    }
-
-    Ok(static_files)
-}
-
-fn resolve_uploads(section: UploadsSection, dir: &Path) -> Result<Limits> {
-    let dir = opt_path(dir, section.dir.as_deref())?.unwrap_or_else(std::env::temp_dir);
-    let max_file_size_mb = section.max_file_size_mb.unwrap_or(2);
-    if max_file_size_mb == 0 {
-        bail!("http.uploads.max_file_size_mb must be at least 1");
-    }
+fn resolve_uploads(section: UploadsSection, config_dir: &Path) -> Result<Limits> {
+    // TEMP can be relative, and the cwd of the process changes when PHP enters the entrypoint directory.
+    let dir = match opt_path(config_dir, section.dir.as_deref())? {
+        Some(dir) => dir,
+        None => std::path::absolute(std::env::temp_dir())?,
+    };
+    let max_file_size_mb = section.max_file_size_mb.map_or(2, NonZero::get);
     let max_file_size = max_file_size_mb
         .checked_mul(1024 * 1024)
         .ok_or_else(|| anyhow!("http.uploads.max_file_size_mb {max_file_size_mb} is too large"))?;
-    let max_field_size_kb = section.max_field_size_kb.unwrap_or(256);
-    if max_field_size_kb == 0 {
-        bail!("http.uploads.max_field_size_kb must be at least 1");
-    }
+    let max_field_size_kb = section.max_field_size_kb.map_or(256, NonZero::get);
     let max_field_size = max_field_size_kb.checked_mul(1024).ok_or_else(|| {
         anyhow!("http.uploads.max_field_size_kb {max_field_size_kb} is too large")
     })?;
-    let max_parts = section.max_parts.unwrap_or(1024);
-    if max_parts == 0 {
-        bail!("http.uploads.max_parts must be at least 1");
-    }
-    let max_part_headers = section.max_part_headers.unwrap_or(32);
-    if max_part_headers == 0 {
-        bail!("http.uploads.max_part_headers must be at least 1");
-    }
-    let max_files = section.max_files.unwrap_or(20);
-    if max_files == 0 {
-        bail!("http.uploads.max_files must be at least 1");
-    }
+    let max_parts = section.max_parts.map_or(1024, NonZero::get);
+    let max_part_headers = section.max_part_headers.map_or(32, NonZero::get);
+    let max_files = section.max_files.map_or(20, NonZero::get);
     Ok(Limits {
         dir,
         max_file_size,
@@ -224,7 +208,17 @@ fn resolve_uploads(section: UploadsSection, dir: &Path) -> Result<Limits> {
 }
 
 fn check_static_root(root: &Path) -> Result<()> {
-    // is_dir() folds every stat error into false; metadata keeps the errno visible.
+    if let Some(res) = rapira_bundle::vfs_stat(root) {
+        let meta =
+            res.map_err(|e| anyhow!("http.static.root {} is not accessible: {e}", root.display()))?;
+        ensure!(
+            meta.is_dir,
+            "http.static.root {} is not a directory",
+            root.display()
+        );
+        return Ok(());
+    }
+    // is_dir() returns false for every stat error, and metadata keeps the errno visible.
     let meta = std::fs::metadata(root)
         .map_err(|e| anyhow!("http.static.root {} is not accessible: {e}", root.display()))?;
     ensure!(
@@ -232,7 +226,7 @@ fn check_static_root(root: &Path) -> Result<()> {
         "http.static.root {} is not a directory",
         root.display()
     );
-    // Serving needs search permission, not read; resolving the dot entry inside the root proves it.
+    // The middleware needs search permission on the root, not read permission. A stat of the dot entry inside the root proves it.
     std::fs::metadata(root.join("."))
         .map_err(|e| anyhow!("http.static.root {} is not accessible: {e}", root.display()))?;
     Ok(())
@@ -254,25 +248,71 @@ fn check_uploads_dir(dir: &Path) -> Result<()> {
 }
 
 impl Server {
-    /// Builds the static-file handler after the logger starts.
-    pub fn from_settings(settings: Settings) -> Self {
-        let static_files = settings.static_files.map(|st| {
-            tracing::info!(target: "rapira", "static files from {}, forbid {:?}", st.root.display(), st.forbid);
-            rapira_static_files::StaticFiles::new(st.root, st.forbid)
-        });
+    /// Prepares the HTTP listener and its settings before the workers start.
+    pub fn from_settings(settings: Settings) -> Result<Self> {
+        let mut static_files = settings.static_files;
+        let mut compress = settings.compress;
+        let mut middleware: Vec<std::sync::Arc<dyn rapira_http_middleware::Middleware>> =
+            Vec::with_capacity(settings.middleware.len());
+        for name in &settings.middleware {
+            match name.as_str() {
+                "static" => {
+                    let st = static_files
+                        .take()
+                        .context("http.middleware lists \"static\" but [http.static] is missing")?;
+                    tracing::info!(
+                        target: "rapira",
+                        "static files from {}, forbid {:?}",
+                        st.root.display(),
+                        st.forbid
+                    );
+                    middleware.push(std::sync::Arc::new(rapira_static_files::StaticFiles::new(
+                        st.root, st.forbid,
+                    )));
+                }
+                "compress" => {
+                    let c = compress.take().context(
+                        "http.middleware lists \"compress\" but compress settings are missing",
+                    )?;
+                    tracing::info!(
+                        target: "rapira",
+                        "response compression enabled (min_size={}, gzip_level={}, zstd_level={})",
+                        c.min_size,
+                        c.gzip_level,
+                        c.zstd_level
+                    );
+                    middleware.push(std::sync::Arc::new(rapira_compress::Compress::new(c)));
+                }
+                other => bail!("unknown http middleware `{other}`"),
+            }
+        }
 
-        Self::init(Config {
-            listen: settings.listen,
-            server_name: Box::leak(settings.server_name.into_boxed_str()),
-            server_port: settings.server_port,
+        let mut uploads = settings.uploads;
+        // The spool sweep ends before the listener opens.
+        let spool = uploads
+            .as_mut()
+            .map(crate::multipart::SpoolDir::prepare)
+            .transpose()
+            .context("plugin http: prepare failed")?;
+        let prepared = rapira_net::bind(&settings.listen).context("plugin http: prepare failed")?;
+        let config = Config {
+            // The bound address, because the kernel picks the port for a listen port 0.
+            listen: *prepared.addr(),
+            server_name: settings.server_name,
+            server_port: settings.server_port.unwrap_or(prepared.addr().port()),
             max_body_size: settings.max_body_size,
             write_timeout: settings.write_timeout,
             superglobals: settings.pool.mode != Mode::Dispatcher,
-            entrypoint: settings.pool.entrypoint.to_string_lossy().into_owned(),
             keepalive_timeout: settings.keepalive_timeout,
-            static_files,
-            uploads: settings.uploads,
+            middleware,
+            uploads,
             sendfile_root: settings.sendfile_root,
+        };
+        tracing::info!(target: "http", "listening on {}", prepared.addr());
+        Ok(Self {
+            config,
+            prepared,
+            spool,
         })
     }
 }
@@ -292,14 +332,14 @@ mod tests {
         error: &'static str,
     }
 
-    /// The list is the activation switch: every configured section must be listed, every listed name must be known, configured, and unique.
+    /// The list turns a middleware on. Every configured section must be in the list. Every listed name must be known, configured and unique.
     #[test]
     fn middleware_list_and_tables_must_agree() {
         let cases = [
             Case {
                 name: "unknown name",
                 toml: "middleware = [\"staticc\"]\n[pool]\nentrypoint = \"w.php\"",
-                error: "http.middleware entry \"staticc\" is unknown; known middleware: \"static\"",
+                error: "http.middleware entry \"staticc\" is unknown; known middleware: \"static\", \"compress\"",
             },
             Case {
                 name: "listed without table",
@@ -334,19 +374,29 @@ mod tests {
             Case {
                 name: "unknown name precedes later missing table",
                 toml: "middleware = [\"unknown\", \"static\"]\n[pool]\nentrypoint = \"w.php\"",
-                error: "http.middleware entry \"unknown\" is unknown; known middleware: \"static\"",
+                error: "http.middleware entry \"unknown\" is unknown; known middleware: \"static\", \"compress\"",
+            },
+            Case {
+                name: "compress table without listing",
+                toml: "[compress]\nmin_size = 512\n[pool]\nentrypoint = \"w.php\"",
+                error: "[http.compress] is configured but http.middleware does not list \"compress\"",
             },
         ];
         for case in cases {
-            let err = settings_of(case.toml).expect_err(case.name).to_string();
+            let err = format!("{:#}", settings_of(case.toml).expect_err(case.name));
             assert!(err.contains(case.error), "{}: {err}", case.name);
         }
     }
 
-    /// Each refusal names the key or value that the operator must correct.
+    /// Each refusal names the key or the value it refuses, so the operator can find it in the file.
     #[test]
     fn section_errors_name_the_key() {
         let cases = [
+            Case {
+                name: "unix listen rejected",
+                toml: "listen = \"unix:/run/r.sock\"\n[pool]\nentrypoint = \"a.php\"\n",
+                error: "Unix listeners are not supported on Windows",
+            },
             Case {
                 name: "max body size overflows",
                 toml: "max_body_size_mb = 17592186044416\n[pool]\nentrypoint = \"a.php\"\n",
@@ -365,7 +415,7 @@ mod tests {
             Case {
                 name: "zero max_files would 413 every file part",
                 toml: "[pool]\nentrypoint = \"a.php\"\n[uploads]\nmax_files = 0\n",
-                error: "http.uploads.max_files must be at least 1",
+                error: "expected a nonzero usize",
             },
             Case {
                 name: "uploads under classic mode",
@@ -419,14 +469,13 @@ mod tests {
             },
         ];
         for case in cases {
-            let err = settings_of(case.toml).expect_err(case.name).to_string();
+            let err = format!("{:#}", settings_of(case.toml).expect_err(case.name));
             assert!(err.contains(case.error), "{}: {err}", case.name);
         }
     }
 
     struct Want {
         listen: &'static str,
-        server_port: u16,
         max_body_size: usize,
         sendfile_root: &'static str,
     }
@@ -435,7 +484,6 @@ mod tests {
     fn base() -> Want {
         Want {
             listen: "127.0.0.1:8000",
-            server_port: 8000,
             max_body_size: 8 * 1024 * 1024,
             sendfile_root: "C:/w",
         }
@@ -456,11 +504,10 @@ mod tests {
                 want: base(),
             },
             ResolveCase {
-                name: "tcp listen sets the server port",
+                name: "tcp listen",
                 toml: "listen = \"0.0.0.0:9000\"\n[pool]\nentrypoint = \"a.php\"\n",
                 want: Want {
                     listen: "0.0.0.0:9000",
-                    server_port: 9000,
                     ..base()
                 },
             },
@@ -469,7 +516,6 @@ mod tests {
                 toml: "listen = \":9000\"\n[pool]\nentrypoint = \"a.php\"\n",
                 want: Want {
                     listen: "0.0.0.0:9000",
-                    server_port: 9000,
                     ..base()
                 },
             },
@@ -501,7 +547,6 @@ mod tests {
         for case in cases {
             let got = settings_of(case.toml).unwrap_or_else(|e| panic!("{}: {e}", case.name));
             assert_eq!(got.listen.to_string(), case.want.listen, "{}", case.name);
-            assert_eq!(got.server_port, case.want.server_port, "{}", case.name);
             assert_eq!(got.max_body_size, case.want.max_body_size, "{}", case.name);
             assert_eq!(
                 got.sendfile_root,
@@ -521,7 +566,7 @@ mod tests {
     /// The documented `[http.uploads]` defaults.
     fn default_limits() -> Limits {
         Limits {
-            dir: std::env::temp_dir(),
+            dir: std::path::absolute(std::env::temp_dir()).expect("absolute temp dir"),
             max_file_size: 2 * 1024 * 1024,
             max_field_size: 256 * 1024,
             max_files: 20,
@@ -530,7 +575,7 @@ mod tests {
         }
     }
 
-    /// Every knob resolves with unit conversion and a config-relative dir.
+    /// Every setting resolves with unit conversion and a config-relative dir.
     #[test]
     fn uploads_resolve_in_dispatcher_mode_only() {
         let cases = [
@@ -570,36 +615,55 @@ mod tests {
         }
     }
 
+    /// The root and forbid list of one static middleware.
+    #[derive(Debug, PartialEq)]
+    struct StaticSettings {
+        root: PathBuf,
+        forbid: Vec<String>,
+    }
+
     struct StaticCase {
         name: &'static str,
         toml: &'static str,
-        /// The root and forbid list of the one static middleware; None for no middleware.
-        want: Option<(&'static str, &'static [&'static str])>,
+        /// The one static middleware; None for no middleware.
+        want: Option<StaticSettings>,
     }
 
-    /// The root resolves config-relative like every other path key; forbid defaults to the PHP source guard. The resolver validates shape only. The middleware constructor normalizes the case.
+    /// The root resolves relative to the config dir like every other path key. The default forbid list is `[".php"]`, which guards the PHP sources. The resolver checks only the shape. The middleware matches suffixes case-insensitively.
     #[test]
     fn static_middleware_resolves() {
         let cases = [
             StaticCase {
                 name: "relative root and default forbid",
                 toml: "middleware = [\"static\"]\n[pool]\nentrypoint = \"a.php\"\n[static]\nroot = \"public\"\n",
-                want: Some(("C:/w/public", &[".php"])),
+                want: Some(StaticSettings {
+                    root: "C:/w/public".into(),
+                    forbid: vec![".php".into()],
+                }),
             },
             StaticCase {
                 name: "absolute root",
                 toml: "middleware = [\"static\"]\n[pool]\nentrypoint = \"a.php\"\n[static]\nroot = \"C:/srv/pub\"\n",
-                want: Some(("C:/srv/pub", &[".php"])),
+                want: Some(StaticSettings {
+                    root: "C:/srv/pub".into(),
+                    forbid: vec![".php".into()],
+                }),
             },
             StaticCase {
                 name: "forbid keeps its case",
                 toml: "middleware = [\"static\"]\n[pool]\nentrypoint = \"a.php\"\n[static]\nroot = \"p\"\nforbid = [\".PHP\", \".Phtml\"]\n",
-                want: Some(("C:/w/p", &[".PHP", ".Phtml"])),
+                want: Some(StaticSettings {
+                    root: "C:/w/p".into(),
+                    forbid: vec![".PHP".into(), ".Phtml".into()],
+                }),
             },
             StaticCase {
                 name: "empty forbid",
                 toml: "middleware = [\"static\"]\n[pool]\nentrypoint = \"a.php\"\n[static]\nroot = \"p\"\nforbid = []\n",
-                want: Some(("C:/w/p", &[])),
+                want: Some(StaticSettings {
+                    root: "C:/w/p".into(),
+                    forbid: vec![],
+                }),
             },
             StaticCase {
                 name: "no middleware",
@@ -608,15 +672,12 @@ mod tests {
             },
         ];
         for case in cases {
-            let got = settings_of(case.toml).unwrap_or_else(|e| panic!("{}: {e}", case.name));
-            let got = got.static_files.map(|st| (st.root, st.forbid));
-            let want = case.want.map(|(root, forbid)| {
-                (
-                    PathBuf::from(root),
-                    forbid.iter().map(|s| (*s).to_owned()).collect(),
-                )
+            let settings = settings_of(case.toml).unwrap_or_else(|e| panic!("{}: {e}", case.name));
+            let got = settings.static_files.map(|st| StaticSettings {
+                root: st.root,
+                forbid: st.forbid,
             });
-            assert_eq!(got, want, "{}", case.name);
+            assert_eq!(got, case.want, "{}", case.name);
         }
     }
 
@@ -628,12 +689,48 @@ mod tests {
         let section: Section = file["http"].clone().try_into().expect("[http] parses");
         let http = settings(section, Path::new("C:/srv/app")).expect("[http] resolves");
         assert_eq!(http.listen.to_string(), "127.0.0.1:8000");
-        assert_eq!(http.server_port, 8000);
         assert_eq!(
             http.pool.entrypoint,
             Path::new("C:/srv/app/dispatcher-sync.php")
         );
         assert_eq!(http.pool.mode, Mode::Dispatcher);
         assert_eq!(http.sendfile_root, Path::new("C:/srv/app"));
+    }
+
+    #[test]
+    fn from_settings_rejects_unvalidated_middleware() {
+        struct Case {
+            name: &'static str,
+            middleware: Vec<String>,
+            want_err: &'static str,
+        }
+        let cases = [
+            Case {
+                name: "static listed without static_files settings",
+                middleware: vec!["static".into()],
+                want_err: "http.middleware lists \"static\" but [http.static] is missing",
+            },
+            Case {
+                name: "compress listed without compress settings",
+                middleware: vec!["compress".into()],
+                want_err: "http.middleware lists \"compress\" but compress settings are missing",
+            },
+            Case {
+                name: "unknown middleware name",
+                middleware: vec!["bogus".into()],
+                want_err: "unknown http middleware `bogus`",
+            },
+        ];
+        for case in cases {
+            let mut cfg = settings_of("[pool]\nentrypoint = \"a.php\"\n").unwrap();
+            cfg.middleware = case.middleware;
+            cfg.static_files = None;
+            cfg.compress = None;
+            let err = match Server::from_settings(cfg) {
+                Ok(_) => panic!("{}: expected Err", case.name),
+                Err(e) => format!("{e:#}"),
+            };
+            assert!(err.contains(case.want_err), "{}: {err}", case.name);
+        }
     }
 }

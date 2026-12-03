@@ -1,9 +1,11 @@
-//! Response writes and their frames.
+//! This module implements writeHead(), writeBody(), writeTrailers() and flush() over the HTTP responder.
+
+use rapira_sapi::zend_string;
 
 use super::headers::{forbidden_trailer, split_framing, walk_head_table};
 use super::*;
 
-/// A core returns a Verb and throws nothing: `throw_verb` throws after the core dropped its owned state, because `zend_throw_*` can bail out.
+/// A core returns a Verb and throws nothing. `throw_verb` throws after the core dropped its owned state, because `zend_throw_*` can bail out.
 #[derive(Debug, PartialEq)]
 pub(super) enum Verb {
     Ok,
@@ -16,9 +18,9 @@ pub(super) enum Verb {
     HeadNotWritten,
 }
 
-/// Throws the exception of `v`. True for `Verb::Ok`, which throws nothing.
+/// Throws the exception of `v`. Returns true for `Verb::Ok`, which throws nothing.
 /// # Safety
-/// Engine active; can bailout on OOM.
+/// The engine is active. The call can bail out on OOM.
 pub(super) unsafe fn throw_verb(v: Verb) -> bool {
     unsafe {
         match v {
@@ -54,135 +56,109 @@ pub(super) unsafe fn throw_verb(v: Verb) -> bool {
 
 pub(super) struct Closed;
 
-/// The Windows timer stays armed during a blocked send. PHP handles a timeout when execution resumes.
-/// https://github.com/php/php-src/blob/php-8.5.12/Zend/zend_execute_API.c#L1462-L1476
-/// # Safety
-/// Engine active on this thread.
-pub(super) unsafe fn send_frame(st: &mut ExchangeState, frame: Frame) -> Result<(), Closed> {
-    let Some(tx) = st.sender.as_ref() else {
-        return Err(Closed);
+/// Emits the committed or implicit 200 response head onto the wire.
+pub(super) fn emit_head(st: &mut ExchangeState, finalizing_len: Option<u64>) -> Result<(), Closed> {
+    let mut head = match std::mem::replace(&mut st.phase, Phase::Sent) {
+        Phase::Open => ResponseHead::new(200),
+        Phase::Committed(head) => head,
+        phase => {
+            st.phase = phase;
+            return Ok(());
+        }
     };
-    match tx.try_send(frame) {
-        Ok(()) => Ok(()),
-        Err(TrySendError::Closed(_)) => Err(Closed),
-        Err(TrySendError::Full(frame)) => tx.blocking_send(frame).map_err(|_| Closed),
-    }
-}
-
-/// `finalizing_len` is the one-shot body length used only when nothing streamed before: a declared content-length wins, and a bodiless response gets none.
-/// # Safety
-/// As `send_frame`.
-pub(super) unsafe fn emit_head(
-    st: &mut ExchangeState,
-    finalizing_len: Option<u64>,
-) -> Result<(), Closed> {
-    if st.head_sent {
-        return Ok(());
-    }
-    let head = st.pending.take().unwrap_or(ResponseHead {
-        status: 200,
-        headers: HeaderMap::new(),
-    });
-    if st.stage == Stage::Open {
-        st.stage = Stage::HeadCommitted;
-    }
-    let content_length = if st.bodiless {
+    head.known_len = if st.bodiless {
         st.declared_cl
     } else {
         st.declared_cl.or(finalizing_len)
     };
-    st.head_sent = true;
-    unsafe {
-        send_frame(
-            st,
-            Frame::Head {
-                head,
-                content_length,
-                bodiless: st.bodiless,
-            },
-        )
+    let Some(responder) = st.responder.as_mut() else {
+        return Err(Closed);
+    };
+    responder.write_head(head).map_err(|_| Closed)
+}
+
+/// Sets `Phase::Discarded` so `release()` does not count the unit a second time.
+pub(super) fn discard_unit(st: &mut ExchangeState) {
+    if st.settled() {
+        return;
+    }
+    st.phase = Phase::Discarded;
+    st.unlink_spools();
+    record(Event::Handled { errored: true });
+    if let Some(mut responder) = st.responder.take() {
+        responder.discard();
     }
 }
 
-/// Setting `Stage::Finalized` here keeps `exchange_drop`/`reclaim_current` from counting the unit a second time.
-pub(super) fn discard_unit(st: &mut ExchangeState) {
-    if st.stage == Stage::Finalized {
-        return;
+/// The check before a write. It discards a cancelled unit. A settled unit takes no more writes.
+pub(super) fn closed(st: &mut ExchangeState) -> Option<Verb> {
+    if st.cancelled() {
+        discard_unit(st);
+        return Some(Verb::Discarded);
     }
-    st.discarded = true;
-    st.stage = Stage::Finalized;
-    st.body.unlink_spools();
-    sb_update(Event::Handled { errored: true });
-    // Every caller saw the channel closed first, so no frame can reach the plugin.
-    st.sender = None;
+    st.settled().then_some(Verb::Finalized)
 }
 
 /// # Safety
-/// As `send_frame`.
+/// The engine is active on this thread.
 pub(super) unsafe fn write_trailers_core(st: &mut ExchangeState) -> Verb {
-    if st.cancelled() {
-        discard_unit(st);
-        return Verb::Discarded;
+    if let Some(verb) = closed(st) {
+        return verb;
     }
-    if st.stage == Stage::Finalized {
-        return Verb::Finalized;
-    }
-    if st.stage == Stage::Open {
+    if matches!(st.phase, Phase::Open) {
         return Verb::HeadNotWritten;
     }
-    if unsafe { emit_head(st, Some(st.sent_body)) }.is_err() {
+    if matches!(st.phase, Phase::Committed(_)) && st.sent_body == 0 {
+        return send_complete(st, &[], 0);
+    }
+    if emit_head(st, Some(st.sent_body)).is_err() {
         discard_unit(st);
         return Verb::Discarded;
     }
-    unsafe {
-        seal(st, /*truncated=*/ false)
-    };
+    unsafe { seal(st) };
     Verb::Ok
 }
 
 /// # Safety
-/// `job` from receive; `trailers` a live, ZPP-owned array; engine active.
+/// `held` is the slot of a live exchange. `trailers` is a live array that ZPP owns. The engine is active.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rapira_rs_exchange_write_trailers(
-    job: *mut c_void,
+    held: *const HeldPtr,
     trailers: *mut HashTable,
 ) -> bool {
     guard(false, || unsafe {
-        let map = match walk_head_table(trailers) {
-            Ok(map) => map,
+        let headers = match walk_head_table(trailers) {
+            Ok(headers) => headers,
             Err(msg) => {
                 zend::throw_value_error(msg);
                 return false;
             }
         };
-        if map.keys().any(|n| forbidden_trailer(n.as_str())) {
-            drop(map);
+        let forbidden = headers
+            .iter()
+            .any(|(name, _)| forbidden_trailer(name.as_str()));
+        // The plugin serves HTTP/1.1 and sends no trailer section, so only the checks read the headers.
+        drop(headers);
+        if forbidden {
             zend::throw_value_error(
                 c"the field may not travel in a trailer section: framing, routing, authentication, request modifiers, response controls and content format stay in the head",
             );
             return false;
         }
-        drop(map);
-        let st = &mut *job.cast::<ExchangeState>();
+        let st = &mut *(*held).state::<ExchangeState>();
         throw_verb(write_trailers_core(st))
     })
 }
 
-/// # Safety
-/// As `send_frame`.
-pub(super) unsafe fn write_head_core(
-    st: &mut ExchangeState,
-    status: u16,
-    headers: HeaderMap,
-) -> Verb {
+pub(super) fn write_head_core(st: &mut ExchangeState, status: u16, headers: HeaderMap) -> Verb {
     if st.cancelled() {
         discard_unit(st);
         return Verb::Discarded;
     }
-    if st.stage != Stage::Open {
+    if !matches!(st.phase, Phase::Open) {
         return Verb::HeadWritten;
     }
-    // The contract calls an interim head advisory, and HTTP/1.1 from PHP carries none: the plugin drops it here.
+    // The contract calls an interim head advisory. HTTP/1.1 from PHP carries no interim head, so the plugin drops it here.
     if status != 101 && (100..200).contains(&status) {
         return Verb::Ok;
     }
@@ -191,28 +167,28 @@ pub(super) unsafe fn write_head_core(
         Err(msg) => return Verb::BadField(msg),
     };
     st.declared_cl = split.declared_cl;
-    st.pending = Some(ResponseHead {
+    st.phase = Phase::Committed(ResponseHead {
         status,
         headers: split.headers,
+        known_len: split.declared_cl,
     });
-    // 1xx carries no body either (RFC 9112 §6.3), so a committed 101 drops chunks like 204/304. https://www.rfc-editor.org/rfc/rfc9112#section-6.3
-    if matches!(status, 204 | 304 | 101) {
+    // A 1xx response carries no body (RFC 9112 §6.3), the same as 204 and 304. A committed 101 therefore drops its chunks. https://www.rfc-editor.org/rfc/rfc9112#section-6.3
+    if crate::responder::is_bodiless_status(status) {
         st.bodiless = true;
     }
-    st.stage = Stage::HeadCommitted;
     Verb::Ok
 }
 
 /// # Safety
-/// `job` from receive; `headers` NULL or a live, ZPP-owned array.
+/// `held` is the slot of a live exchange. `headers` is NULL or a live array that ZPP owns.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rapira_rs_exchange_write_head(
-    job: *mut c_void,
+    held: *const HeldPtr,
     status: i64,
     headers: *mut HashTable,
 ) -> bool {
     guard(false, || unsafe {
-        let st = &mut *job.cast::<ExchangeState>();
+        let st = &mut *(*held).state::<ExchangeState>();
         if !(100..=599).contains(&status) {
             rapira_sapi::zend_value_error(
                 c"status must be between 100 and 599, %lld given".as_ptr(),
@@ -220,181 +196,154 @@ pub unsafe extern "C" fn rapira_rs_exchange_write_head(
             );
             return false;
         }
-        let map = match walk_head_table(headers) {
-            Ok(map) => map,
+        let headers = match walk_head_table(headers) {
+            Ok(headers) => headers,
             Err(msg) => {
                 zend::throw_value_error(msg);
                 return false;
             }
         };
-        throw_verb(write_head_core(st, status as u16, map))
+        throw_verb(write_head_core(st, status as u16, headers))
     })
 }
 
-/// # Safety
-/// `st` valid; `p` points at `len` readable bytes; engine active.
-pub(super) unsafe fn write_body_core(
-    st: &mut ExchangeState,
-    p: *const c_char,
-    len: usize,
-    eos: bool,
-) -> Verb {
-    if st.cancelled() {
+/// Sends a one-shot response (head + optional body) without allocating a stream channel and seals the exchange.
+fn send_complete(st: &mut ExchangeState, body: &[u8], accepted_len: u64) -> Verb {
+    st.unlink_spools();
+    let mut head = match std::mem::replace(&mut st.phase, Phase::Open) {
+        Phase::Open => ResponseHead::new(200),
+        Phase::Committed(head) => head,
+        other => {
+            st.phase = other;
+            unreachable!("send_complete requires Open or Committed phase");
+        }
+    };
+    head.known_len = if st.bodiless {
+        st.declared_cl
+    } else {
+        st.declared_cl.or(Some(accepted_len))
+    };
+    let Some(mut responder) = st.responder.take() else {
         discard_unit(st);
         return Verb::Discarded;
+    };
+    let wire_body = if st.bodiless { &[] } else { body };
+    if responder.write_complete(head, wire_body, false).is_err() {
+        st.phase = Phase::Discarded;
+        record(Event::Handled { errored: true });
+        return Verb::Discarded;
     }
-    if st.stage == Stage::Finalized {
-        return Verb::Finalized;
+    st.sent_body = accepted_len;
+    st.phase = Phase::Sealed;
+    record(Event::Handled { errored: false });
+    Verb::Ok
+}
+
+/// # Safety
+/// `st` is valid. For streamed chunks, the caller runs inside a Tokio handle context.
+pub(super) unsafe fn write_body_core(st: &mut ExchangeState, bytes: &[u8], eos: bool) -> Verb {
+    if let Some(verb) = closed(st) {
+        return verb;
     }
+    let len = bytes.len();
     if len == 0 && !eos {
         return Verb::Ok;
     }
-    unsafe {
-        send_body(st, len as u64, eos, |n| {
-            Frame::Chunk(Bytes::copy_from_slice(std::slice::from_raw_parts(
-                p.cast::<u8>(),
-                n as usize,
-            )))
-        })
-    }
-}
-
-/// Sends `len` body bytes and seals on `eos`. `frame(n)` builds the frame of the first `n` bytes; a write past the declared content-length sends the part that fits and seals.
-/// # Safety
-/// As `send_frame`.
-pub(super) unsafe fn send_body(
-    st: &mut ExchangeState,
-    len: u64,
-    eos: bool,
-    frame: impl FnOnce(u64) -> Frame,
-) -> Verb {
-    if let Some(cl) = st.declared_cl
-        && st.sent_body + len > cl
+    // One-shot fast path: hand head + body over the single oneshot without allocating a stream channel.
+    if eos
+        && st.sent_body == 0
+        && matches!(st.phase, Phase::Open | Phase::Committed(_))
+        && st.declared_cl.is_none_or(|cl| (len as u64) <= cl)
     {
-        let fit = cl - st.sent_body;
-        if unsafe { emit_head(st, Some(cl)) }.is_ok() && fit > 0 && !st.bodiless {
-            let _ = unsafe { send_frame(st, frame(fit)) };
+        return send_complete(st, bytes, len as u64);
+    }
+
+    if let Some(cl) = st.declared_cl
+        && st.sent_body + (len as u64) > cl
+    {
+        let fit = (cl - st.sent_body) as usize;
+        if st.sent_body == 0 && matches!(st.phase, Phase::Open | Phase::Committed(_)) {
+            let _ = send_complete(st, &bytes[..fit], cl);
+            return Verb::ContentLengthExceeded;
+        }
+        if emit_head(st, Some(cl)).is_ok()
+            && fit > 0
+            && !st.bodiless
+            && let Some(responder) = st.responder.as_mut()
+        {
+            let _ = unsafe { responder.write_chunk(&bytes[..fit]) };
         }
         st.sent_body = cl;
-        unsafe {
-            seal(st, /*truncated=*/ false)
-        };
+        unsafe { seal(st) };
         return Verb::ContentLengthExceeded;
     }
-    let finalizing = (eos && st.sent_body == 0).then_some(len);
-    if unsafe { emit_head(st, finalizing) }.is_err() {
+
+    if emit_head(st, None).is_err() {
         discard_unit(st);
         return Verb::Discarded;
     }
-    st.sent_body += len;
-    if len > 0 && !st.bodiless && unsafe { send_frame(st, frame(len)) }.is_err() {
-        discard_unit(st);
-        return Verb::Discarded;
+    st.sent_body += len as u64;
+    if len > 0 && !st.bodiless {
+        let Some(responder) = st.responder.as_mut() else {
+            discard_unit(st);
+            return Verb::Discarded;
+        };
+        if unsafe { responder.write_chunk(bytes) }.is_err() {
+            discard_unit(st);
+            return Verb::Discarded;
+        }
     }
     if eos {
-        unsafe {
-            seal(st, /*truncated=*/ false)
-        };
+        unsafe { seal(st) };
     }
     Verb::Ok
 }
 
 /// # Safety
-/// `job` from receive; `p` points at `len` readable bytes.
+/// `held` is the slot of a live exchange. `s` is a live string that ZPP holds for the call. The engine is active.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rapira_rs_exchange_write_body(
-    job: *mut c_void,
-    p: *const c_char,
-    len: usize,
+    held: *const HeldPtr,
+    s: *mut zend_string,
     eos: bool,
 ) -> bool {
     guard(false, || unsafe {
-        let st = &mut *job.cast::<ExchangeState>();
-        throw_verb(write_body_core(st, p, len, eos))
+        let st = &mut *(*held).state::<ExchangeState>();
+        let bytes = zend::zstr_bytes(s);
+        throw_verb(write_body_core(st, bytes, eos))
     })
 }
 
 /// # Safety
-/// As `send_frame`.
-pub(super) unsafe fn seal(st: &mut ExchangeState, truncated: bool) {
-    st.body.unlink_spools();
-    st.stage = Stage::Finalized;
-    sb_update(Event::Handled { errored: truncated });
-    let _ = unsafe { send_frame(st, Frame::End { truncated }) };
-    st.sender = None;
+/// The engine is active on this thread.
+pub(super) unsafe fn seal(st: &mut ExchangeState) {
+    st.unlink_spools();
+    st.phase = Phase::Sealed;
+    record(Event::Handled { errored: false });
+    if let Some(mut responder) = st.responder.take() {
+        unsafe { responder.finish(false) };
+    }
 }
 
-/// # Safety
-/// `job` from receive; engine active on this thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rapira_rs_exchange_flush(job: *mut c_void) -> bool {
-    guard(false, || unsafe {
-        let st = &mut *job.cast::<ExchangeState>();
-        let v = if st.cancelled() {
+pub(super) fn flush_core(st: &mut ExchangeState) -> Verb {
+    if let Some(verb) = closed(st) {
+        return verb;
+    }
+    match emit_head(st, None) {
+        Ok(()) => Verb::Ok,
+        Err(Closed) => {
             discard_unit(st);
             Verb::Discarded
-        } else if st.stage == Stage::Finalized {
-            Verb::Finalized
-        } else {
-            match emit_head(st, None) {
-                Ok(()) => Verb::Ok,
-                Err(Closed) => {
-                    discard_unit(st);
-                    Verb::Discarded
-                }
-            }
-        };
-        throw_verb(v)
-    })
-}
-
-/// # Safety
-/// `job` from receive.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rapira_rs_exchange_is_finalized(job: *const c_void) -> bool {
-    guard(false, || unsafe {
-        (*job.cast::<ExchangeState>()).is_finalized()
-    })
-}
-
-/// # Safety
-/// `job` from receive.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rapira_rs_exchange_is_cancelled(job: *const c_void) -> bool {
-    guard(false, || unsafe {
-        let st = &*job.cast::<ExchangeState>();
-        st.cancelled()
-    })
-}
-
-/// Reclaims the Box on free_obj; a unit lost to a bailout (fatal, timeout) skips the failure frames, so the plugin reports the worker death when the sender drops.
-/// # Safety
-/// `job` is a non-null pointer produced by `Box::into_raw` in receive; free_obj checks for NULL before the call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rapira_rs_exchange_drop(job: *mut c_void) {
-    guard((), || {
-        let mut st = unsafe { release(job.cast::<ExchangeState>()) };
-        let cycle_died = unsafe { (*rapira_sapi::rapira_cg()).unclean_shutdown };
-        if st.stage != Stage::Finalized && !cycle_died {
-            st.body.unlink_spools();
-            if let Some(tx) = st.sender.take() {
-                if st.head_sent {
-                    let _ = tx.try_send(Frame::End { truncated: true });
-                } else if tx
-                    .try_send(Frame::Head {
-                        head: ResponseHead {
-                            status: 500,
-                            headers: HeaderMap::new(),
-                        },
-                        content_length: (!st.bodiless).then_some(0),
-                        bodiless: st.bodiless,
-                    })
-                    .is_ok()
-                {
-                    let _ = tx.try_send(Frame::End { truncated: false });
-                }
-            }
         }
-        drop(st);
+    }
+}
+
+/// # Safety
+/// `held` is the slot of a live exchange. The engine is active on this thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rapira_rs_exchange_flush(held: *const HeldPtr) -> bool {
+    guard(false, || unsafe {
+        let st = &mut *(*held).state::<ExchangeState>();
+        throw_verb(flush_core(st))
     })
 }

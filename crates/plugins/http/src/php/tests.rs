@@ -1,144 +1,187 @@
+use std::borrow::Cow;
+use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
+
+use bytes::Bytes;
+use http::{Extensions, StatusCode, header};
+use http_body::Body as _;
+use http_body_util::BodyExt;
+use rapira_http_middleware::MiddlewareChain;
+use rapira_sapi::types::{Authority, Chunks, Request, RequestUri};
+
 use super::headers::*;
 use super::respond::*;
 use super::*;
-use rapira_sapi::types::Request;
-use std::net::SocketAddr;
+use crate::responder::{ResponseSlot, Start, build_php_response, refusal};
 
 fn base_req() -> Request {
     Request {
-        method: String::new(),
-        uri: "/".into(),
+        method: Cow::Borrowed("GET"),
+        uri: RequestUri::Static("/"),
         target: None,
-        authority: None,
+        authority: Authority::None,
         https: false,
         protocol: "HTTP/1.1",
         remote: ([127, 0, 0, 1], 8080).into(),
         server: ([127, 0, 0, 1], 8080).into(),
-        server_name: "",
-        server_port: 8080,
         headers: HeaderMap::new(),
-        content_type: None,
-        content_length: 0,
-        body: Body::Raw(std::io::Cursor::new(Vec::new())),
+        body: Chunks::default(),
         received_at: 0.0,
     }
 }
 
-fn map(lines: &[(&'static str, &'static str)]) -> HeaderMap {
-    lines
-        .iter()
-        .map(|&(k, v)| (HeaderName::from_static(k), HeaderValue::from_static(v)))
-        .collect()
+fn hdrs(lines: &[(&'static str, &'static str)]) -> HeaderMap {
+    let mut h = HeaderMap::new();
+    for &(k, v) in lines {
+        h.append(HeaderName::from_static(k), HeaderValue::from_static(v));
+    }
+    h
 }
 
-enum Sealed {
-    Complete { status: u16, body: Vec<u8> },
-    Truncated,
-    Nothing,
+struct Captured {
+    status: StatusCode,
+    headers: http::HeaderMap,
+    exact_len: Option<u64>,
+    is_end_stream: bool,
+    body: Vec<u8>,
+    aborted: bool,
 }
 
-fn recv_sealed(rx: &mut tokio::sync::mpsc::Receiver<rapira_sapi::types::Frame>) -> Sealed {
-    let (mut status, mut body, mut saw_frames) = (None, Vec::new(), false);
-    while let Ok(frame) = rx.try_recv() {
-        saw_frames = true;
-        match frame {
-            rapira_sapi::types::Frame::File { .. } => {}
-            rapira_sapi::types::Frame::Head { head, .. } => status = Some(head.status),
-            rapira_sapi::types::Frame::Chunk(b) => body.extend_from_slice(&b),
-            rapira_sapi::types::Frame::End { truncated, .. } => {
-                return match (truncated, status) {
-                    (true, _) => Sealed::Truncated,
-                    (false, Some(status)) => Sealed::Complete { status, body },
-                    (false, None) => Sealed::Nothing,
-                };
+struct Attached {
+    rt: tokio::runtime::Runtime,
+    state: ExchangeState,
+    slot: Arc<ResponseSlot>,
+    is_head: bool,
+}
+
+fn try_poll_slot(slot: &ResponseSlot) -> Option<Start> {
+    let mut cx = Context::from_waker(Waker::noop());
+    match slot.poll_recv(&mut cx) {
+        Poll::Ready(Ok(start)) => Some(start),
+        _ => None,
+    }
+}
+
+impl Attached {
+    fn try_recv_start(&mut self) -> Option<Start> {
+        try_poll_slot(&self.slot)
+    }
+
+    fn build_and_collect(&mut self) -> Captured {
+        let start = self.try_recv_start().expect("expected Start message");
+        let res = self
+            .rt
+            .block_on(build_php_response(
+                &MiddlewareChain::new(Vec::new()),
+                self.is_head,
+                false,
+                &Extensions::new(),
+                start,
+            ))
+            .unwrap_or_else(refusal);
+        let (parts, mut body) = res.into_parts();
+        let exact_len = body.size_hint().exact();
+        let is_end_stream = body.is_end_stream();
+        let mut out = Vec::new();
+        let mut aborted = false;
+        self.rt.block_on(async {
+            while let Some(frame) = body.frame().await {
+                match frame {
+                    Ok(f) => {
+                        if let Ok(data) = f.into_data() {
+                            out.extend_from_slice(&data);
+                        }
+                    }
+                    Err(_) => {
+                        aborted = true;
+                        break;
+                    }
+                }
             }
+        });
+        Captured {
+            status: parts.status,
+            headers: parts.headers,
+            exact_len,
+            is_end_stream,
+            body: out,
+            aborted,
         }
     }
-    if saw_frames {
-        panic!("stream carried frames but no End");
+}
+
+fn state_of(req: Request) -> Attached {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let is_head = req.method == "HEAD";
+    let (responder, slot) = HttpResponder::pair(is_head);
+    Attached {
+        rt,
+        state: ExchangeState::new(req, None, responder),
+        slot,
+        is_head,
     }
-    Sealed::Nothing
 }
 
-/// Channel is sized for a full event trio so seal never parks with no reader.
-fn state_of(
-    req: Request,
-) -> (
-    ExchangeState,
-    tokio::sync::mpsc::Receiver<rapira_sapi::types::Frame>,
-) {
-    let (tx, rx) = tokio::sync::mpsc::channel(64);
-    (ExchangeState::new(req, tx), rx)
-}
-
-fn state() -> (
-    ExchangeState,
-    tokio::sync::mpsc::Receiver<rapira_sapi::types::Frame>,
-) {
+fn state() -> Attached {
     state_of(base_req())
 }
 
-/// A 304 head drops accepted body chunks at seal, like 204 and HEAD.
+/// A 304 head drops the accepted body chunks, like 204 and HEAD.
 #[test]
 fn seal_drops_the_body_for_304() {
-    let (mut st, mut rx) = state();
+    let mut a = state();
     assert_eq!(
-        unsafe { write_head_core(&mut st, 304, HeaderMap::new()) },
+        write_head_core(&mut a.state, 304, HeaderMap::new()),
         Verb::Ok
     );
-    let v = unsafe { write_body_core(&mut st, c"gone".as_ptr(), 4, true) };
+    let v = unsafe { write_body_core(&mut a.state, b"gone", true) };
     assert_eq!(v, Verb::Ok);
-    let Sealed::Complete { status, body } = recv_sealed(&mut rx) else {
-        panic!("must seal cleanly");
-    };
-    assert_eq!(status, 304);
-    assert!(body.is_empty(), "304 carries no body");
+    let cap = a.build_and_collect();
+    assert_eq!(cap.status, StatusCode::NOT_MODIFIED);
+    assert!(cap.is_end_stream);
+    assert!(cap.body.is_empty());
 }
 
-/// Contract: an empty chunk without eos does nothing - no head commits.
+/// The contract says that an empty chunk without eos does nothing. No head commits.
 #[test]
 fn empty_non_eos_chunk_commits_nothing() {
-    let (mut st, mut rx) = state();
-    let v = unsafe { write_body_core(&mut st, c"".as_ptr(), 0, false) };
+    let mut a = state();
+    let v = unsafe { write_body_core(&mut a.state, b"", false) };
     assert_eq!(v, Verb::Ok);
+    assert!(a.try_recv_start().is_none());
     assert_eq!(
-        unsafe { write_head_core(&mut st, 404, HeaderMap::new()) },
+        write_head_core(&mut a.state, 404, HeaderMap::new()),
         Verb::Ok,
         "the head slot must still be open"
     );
-    let v = unsafe { write_body_core(&mut st, c"x".as_ptr(), 1, true) };
+    let v = unsafe { write_body_core(&mut a.state, b"x", true) };
     assert_eq!(v, Verb::Ok);
-    let Sealed::Complete { status, .. } = recv_sealed(&mut rx) else {
-        panic!("must seal cleanly");
-    };
-    assert_eq!(status, 404);
+    let cap = a.build_and_collect();
+    assert_eq!(cap.status, StatusCode::NOT_FOUND);
+    assert_eq!(cap.body, b"x");
 }
 
-/// The view normalizes the protocol spelling.
+/// `uri_abs` takes the host of `$uri` from the authority.
 #[test]
-fn view_normalizes_protocol() {
-    assert_eq!(protocol_php("HTTP/3.0"), "HTTP/3");
-}
-
-/// The view spells `$uri` and the address IPs with the socket address `Display`: IPv6 in brackets with its scope ID.
-#[test]
-fn view_spells_uri_and_addresses() {
+fn uri_abs_spells_the_uri() {
     struct Case {
         name: &'static str,
         https: bool,
         authority: Option<&'static [u8]>,
         uri: &'static str,
         server: SocketAddr,
-        remote: SocketAddr,
         want_uri: &'static str,
-        want_remote: AddrOwned,
     }
     let v6 = |ip: &str, port, scope| {
-        std::net::SocketAddrV6::new(ip.parse().unwrap(), port, 0, scope).into()
-    };
-    let inet = |ip: &str| AddrOwned {
-        ip: ip.into(),
-        port: 0,
+        SocketAddr::from(std::net::SocketAddrV6::new(
+            ip.parse().unwrap(),
+            port,
+            0,
+            scope,
+        ))
     };
     let cases = [
         Case {
@@ -147,12 +190,7 @@ fn view_spells_uri_and_addresses() {
             authority: None,
             uri: "/a?b=1",
             server: ([127, 0, 0, 1], 8080).into(),
-            remote: ([10, 0, 0, 1], 5000).into(),
             want_uri: "http://127.0.0.1:8080/a?b=1",
-            want_remote: AddrOwned {
-                ip: "10.0.0.1".into(),
-                port: 5000,
-            },
         },
         Case {
             name: "ipv4 zero address and port",
@@ -160,9 +198,7 @@ fn view_spells_uri_and_addresses() {
             authority: None,
             uri: "/",
             server: ([0, 0, 0, 0], 0).into(),
-            remote: ([0, 0, 0, 0], 0).into(),
             want_uri: "http://0.0.0.0:0/",
-            want_remote: inet("0.0.0.0"),
         },
         Case {
             name: "ipv4 widest octets and port",
@@ -170,12 +206,7 @@ fn view_spells_uri_and_addresses() {
             authority: None,
             uri: "/",
             server: ([255, 255, 255, 255], 65535).into(),
-            remote: ([192, 168, 100, 9], 65535).into(),
             want_uri: "https://255.255.255.255:65535/",
-            want_remote: AddrOwned {
-                ip: "192.168.100.9".into(),
-                port: 65535,
-            },
         },
         Case {
             name: "ipv6 loopback server",
@@ -183,9 +214,7 @@ fn view_spells_uri_and_addresses() {
             authority: None,
             uri: "/x",
             server: v6("::1", 443, 0),
-            remote: v6("2001:db8::1", 0, 0),
             want_uri: "https://[::1]:443/x",
-            want_remote: inet("2001:db8::1"),
         },
         Case {
             name: "ipv6 scope id stays in the uri only",
@@ -193,9 +222,7 @@ fn view_spells_uri_and_addresses() {
             authority: None,
             uri: "/",
             server: v6("fe80::1", 80, 3),
-            remote: v6("fe80::1", 0, 3),
             want_uri: "http://[fe80::1%3]:80/",
-            want_remote: inet("fe80::1"),
         },
         Case {
             name: "ipv4-mapped ipv6",
@@ -203,9 +230,7 @@ fn view_spells_uri_and_addresses() {
             authority: None,
             uri: "/",
             server: v6("::ffff:1.2.3.4", 1, 0),
-            remote: v6("::ffff:1.2.3.4", 0, 0),
             want_uri: "http://[::ffff:1.2.3.4]:1/",
-            want_remote: inet("::ffff:1.2.3.4"),
         },
         Case {
             name: "authority wins over the server socket",
@@ -213,9 +238,7 @@ fn view_spells_uri_and_addresses() {
             authority: Some(b"example.com:8443"),
             uri: "/x",
             server: ([127, 0, 0, 1], 8080).into(),
-            remote: ([127, 0, 0, 1], 0).into(),
             want_uri: "http://example.com:8443/x",
-            want_remote: inet("127.0.0.1"),
         },
         Case {
             name: "invalid utf-8 authority is replaced",
@@ -223,9 +246,7 @@ fn view_spells_uri_and_addresses() {
             authority: Some(b"h\xff"),
             uri: "/",
             server: ([127, 0, 0, 1], 8080).into(),
-            remote: ([127, 0, 0, 1], 0).into(),
             want_uri: "http://h\u{fffd}/",
-            want_remote: inet("127.0.0.1"),
         },
         Case {
             name: "asterisk-form target collapses to the root",
@@ -233,199 +254,230 @@ fn view_spells_uri_and_addresses() {
             authority: Some(b"h"),
             uri: "*",
             server: ([127, 0, 0, 1], 8080).into(),
-            remote: ([127, 0, 0, 1], 0).into(),
             want_uri: "http://h/",
-            want_remote: inet("127.0.0.1"),
         },
     ];
     for c in cases {
         let mut req = base_req();
         req.https = c.https;
-        req.authority = c.authority.map(<[u8]>::to_vec);
-        req.uri = c.uri.into();
+        req.authority = match c.authority {
+            Some(a) => Authority::Explicit(Bytes::from_static(a)),
+            None => Authority::None,
+        };
+        req.uri = RequestUri::Static(c.uri);
         req.server = c.server;
-        req.remote = c.remote;
-        req.server_name = "localhost";
-        req.server_port = 80;
-        let view = RequestView::new(&req);
-        assert_eq!(view.uri_abs, c.want_uri, "{}", c.name);
-        assert_eq!(view.remote, c.want_remote, "{}", c.name);
+        assert_eq!(uri_abs(&req), c.want_uri, "{}", c.name);
     }
 }
 
-/// A one-shot write carries its computed length on the Head frame; a streamed write leaves framing to the plugin.
+/// A one-shot write carries exact size_hint; a streamed write leaves size_hint unbounded for chunked framing.
 #[test]
 fn head_frame_length_follows_the_write_shape() {
-    use rapira_sapi::types::Frame;
-    struct Case {
-        name: &'static str,
-        eos: bool,
-        want: Option<u64>,
+    let mut a = state();
+    assert_eq!(
+        unsafe { write_body_core(&mut a.state, b"abc", true) },
+        Verb::Ok
+    );
+    let cap = a.build_and_collect();
+    assert_eq!(cap.exact_len, Some(3));
+    assert_eq!(cap.body, b"abc");
+
+    let mut b = state();
+    {
+        let _enter = b.rt.enter();
+        assert_eq!(
+            unsafe { write_body_core(&mut b.state, b"abc", false) },
+            Verb::Ok
+        );
+        unsafe { seal(&mut b.state) };
     }
-    let cases = [
-        Case {
-            name: "one-shot write",
-            eos: true,
-            want: Some(3),
-        },
-        Case {
-            name: "streamed write: the plugin frames",
-            eos: false,
-            want: None,
-        },
-    ];
-    for case in cases {
-        let (mut st, mut rx) = state();
-        let v = unsafe { write_body_core(&mut st, c"abc".as_ptr(), 3, case.eos) };
-        assert_eq!(v, Verb::Ok, "{}", case.name);
-        let Ok(Frame::Head { content_length, .. }) = rx.try_recv() else {
-            panic!("{}: head first", case.name);
-        };
-        assert_eq!(content_length, case.want, "{}", case.name);
-    }
+    let cap = b.build_and_collect();
+    assert_eq!(cap.exact_len, None);
+    assert_eq!(cap.body, b"abc");
+    assert!(!cap.aborted);
 }
 
-/// Over-declared length sends the fitting prefix and seals untruncated, so later writes see Finalized.
+/// A write past the declared length sends the prefix that fits and seals without truncation.
 #[test]
 fn content_length_exceeded_sends_the_prefix_and_seals() {
-    use rapira_sapi::types::Frame;
-    let (mut st, mut rx) = state();
-    let v = unsafe { write_head_core(&mut st, 200, map(&[("content-length", "5")])) };
-    assert_eq!(v, Verb::Ok);
-    let v = unsafe { write_body_core(&mut st, c"0123456789".as_ptr(), 10, true) };
+    let mut a = state();
+    assert_eq!(
+        write_head_core(&mut a.state, 200, hdrs(&[("content-length", "5")])),
+        Verb::Ok
+    );
+    let v = unsafe { write_body_core(&mut a.state, b"0123456789", true) };
     assert_eq!(v, Verb::ContentLengthExceeded);
 
-    let Ok(Frame::Head { content_length, .. }) = rx.try_recv() else {
-        panic!("head first");
-    };
-    assert_eq!(content_length, Some(5), "the declared length is honoured");
-    let Ok(Frame::Chunk(b)) = rx.try_recv() else {
-        panic!("the fitting prefix must be sent");
-    };
-    assert_eq!(&b[..], b"01234");
-    let Ok(Frame::End { truncated, .. }) = rx.try_recv() else {
-        panic!("sealed");
-    };
-    assert!(!truncated, "complete per its declaration");
+    let cap = a.build_and_collect();
+    assert_eq!(cap.exact_len, Some(5));
+    assert_eq!(cap.body, b"01234");
+    assert!(!cap.aborted);
 
-    let v = unsafe { write_body_core(&mut st, c"x".as_ptr(), 1, true) };
+    let v = unsafe { write_body_core(&mut a.state, b"x", true) };
     assert_eq!(v, Verb::Finalized, "nothing written after it");
 }
 
 /// A repeated content-length in the head table is a `\ValueError`.
 #[test]
 fn repeated_content_length_is_a_bad_field() {
-    let (mut st, _rx) = state();
-    let v = unsafe {
-        write_head_core(
-            &mut st,
-            200,
-            map(&[("content-length", "5"), ("content-length", "7")]),
-        )
-    };
+    let mut a = state();
+    let v = write_head_core(
+        &mut a.state,
+        200,
+        hdrs(&[("content-length", "5"), ("content-length", "7")]),
+    );
     assert!(matches!(v, Verb::BadField(_)));
-    assert_eq!(st.stage, Stage::Open, "a rejected head commits nothing");
+    assert_eq!(
+        unsafe { write_trailers_core(&mut a.state) },
+        Verb::HeadNotWritten,
+        "a rejected head commits nothing"
+    );
 }
 
-/// An interim head puts nothing on the reply stream and leaves the final-head slot open.
+/// An unparseable content-length in the head table is a `\ValueError` and commits nothing.
+#[test]
+fn invalid_content_length_is_a_bad_field() {
+    struct Case {
+        name: &'static str,
+        value: &'static str,
+        valid: bool,
+    }
+    let cases = [
+        Case {
+            name: "non-numeric value",
+            value: "abc",
+            valid: false,
+        },
+        Case {
+            name: "negative value",
+            value: "-1",
+            valid: false,
+        },
+        Case {
+            name: "empty value",
+            value: "",
+            valid: false,
+        },
+        Case {
+            name: "whitespace only",
+            value: "   ",
+            valid: false,
+        },
+        Case {
+            name: "u64 overflow",
+            value: "99999999999999999999999",
+            valid: false,
+        },
+        Case {
+            name: "comma-separated values",
+            value: "5, 5",
+            valid: false,
+        },
+        Case {
+            name: "valid integer",
+            value: "10",
+            valid: true,
+        },
+        Case {
+            name: "valid integer with optional whitespace",
+            value: " 10 ",
+            valid: true,
+        },
+    ];
+    for case in cases {
+        let mut a = state();
+        let v = write_head_core(&mut a.state, 200, hdrs(&[("content-length", case.value)]));
+        if case.valid {
+            assert_eq!(v, Verb::Ok, "{}", case.name);
+        } else {
+            assert!(matches!(v, Verb::BadField(_)), "{}: got {v:?}", case.name);
+            assert_eq!(
+                unsafe { write_trailers_core(&mut a.state) },
+                Verb::HeadNotWritten,
+                "{}: a rejected head commits nothing",
+                case.name
+            );
+        }
+    }
+}
+
+/// An interim head puts nothing on the wire and leaves the final-head slot open.
 #[test]
 fn interim_head_sends_nothing_and_leaves_the_final_head_open() {
-    let (mut st, mut rx) = state();
-    let fields = map(&[("link", "</a.css>; rel=preload")]);
-    let v = unsafe { write_head_core(&mut st, 103, fields) };
-    assert_eq!(v, Verb::Ok);
-    assert!(rx.try_recv().is_err(), "an interim head reaches no frame");
-    let v = unsafe { write_head_core(&mut st, 200, HeaderMap::new()) };
-    assert_eq!(v, Verb::Ok, "the final-head slot stays open");
+    let mut a = state();
+    let fields = hdrs(&[("link", "</a.css>; rel=preload")]);
+    assert_eq!(write_head_core(&mut a.state, 103, fields), Verb::Ok);
+    assert!(
+        a.try_recv_start().is_none(),
+        "an interim head sends nothing"
+    );
+    assert_eq!(
+        write_head_core(&mut a.state, 200, HeaderMap::new()),
+        Verb::Ok,
+        "the final-head slot stays open"
+    );
 }
 
-/// A gone client discards the unit once and the latch stays sticky: finalized plus cancelled.
+/// When the client is gone, the state discards the unit once, and the unit stays discarded.
 #[test]
 fn gone_client_discards_once_and_stays_discarded() {
-    let (mut st, rx) = state();
-    drop(rx);
-    let v = unsafe { write_body_core(&mut st, c"x".as_ptr(), 1, false) };
+    let mut a = state();
+    a.slot.cancel_if_incomplete();
+    let v = unsafe { write_body_core(&mut a.state, b"x", false) };
     assert_eq!(v, Verb::Discarded);
-    let v = unsafe { write_body_core(&mut st, c"y".as_ptr(), 1, true) };
+    let v = unsafe { write_body_core(&mut a.state, b"y", true) };
     assert_eq!(v, Verb::Discarded, "sticky across repeat writes");
-
-    let job: *const c_void = (&raw const st).cast();
-    assert!(unsafe { rapira_rs_exchange_is_finalized(job) });
-    assert!(unsafe { rapira_rs_exchange_is_cancelled(job) });
+    assert!(a.state.is_finalized());
+    assert!(a.state.cancelled());
 }
 
-/// `flush()` emits the implicit 200 once; a repeat flush puts nothing new on the stream.
+/// `flush()` emits the implicit 200 once; a repeat flush puts nothing new on the wire.
 #[test]
 fn flush_emits_the_implicit_head_once() {
-    use rapira_sapi::types::Frame;
-    let (mut st, mut rx) = state();
-    let job: *mut c_void = (&raw mut st).cast();
-    assert!(unsafe { rapira_rs_exchange_flush(job) });
-    let Ok(Frame::Head {
-        head,
-        content_length,
-        ..
-    }) = rx.try_recv()
-    else {
-        panic!("flush must emit the head");
-    };
-    assert_eq!(head.status, 200);
-    assert!(head.headers.is_empty(), "implicit 200 has no fields");
-    assert_eq!(content_length, None, "flush costs the computed length");
-    assert!(unsafe { rapira_rs_exchange_flush(job) });
-    assert!(rx.try_recv().is_err(), "a repeat flush is a no-op");
+    let mut a = state();
+    assert_eq!(flush_core(&mut a.state), Verb::Ok);
+    assert!(matches!(a.try_recv_start(), Some(Start::Stream { .. })));
+    assert_eq!(flush_core(&mut a.state), Verb::Ok);
+    assert!(a.try_recv_start().is_none(), "a repeat flush is a no-op");
 }
 
-/// A committed 101 is bodiless: chunks are accepted and dropped.
+/// A committed 101 is bodiless, so the state accepts chunks and drops them, serving 502 on HTTP/1.1.
 #[test]
 fn a_101_head_drops_body_chunks() {
-    use rapira_sapi::types::Frame;
-    let (mut st, mut rx) = state();
+    let mut a = state();
     assert_eq!(
-        unsafe { write_head_core(&mut st, 101, HeaderMap::new()) },
+        write_head_core(&mut a.state, 101, HeaderMap::new()),
         Verb::Ok
     );
-    let v = unsafe { write_body_core(&mut st, c"upgrade".as_ptr(), 7, true) };
+    let v = unsafe { write_body_core(&mut a.state, b"upgrade", true) };
     assert_eq!(v, Verb::Ok);
-    let Ok(Frame::Head { bodiless, .. }) = rx.try_recv() else {
-        panic!("head first");
-    };
-    assert!(bodiless);
-    assert!(
-        matches!(rx.try_recv(), Ok(Frame::End { .. })),
-        "no chunk frames for a 1xx response"
-    );
+    let cap = a.build_and_collect();
+    assert_eq!(cap.status, StatusCode::BAD_GATEWAY);
+    assert!(cap.body.is_empty());
 }
 
-/// Trailers end the response on the End frame: a headless call is HeadNotWritten, a repeat call Finalized.
+/// `writeTrailers()` ends the response cleanly.
 #[test]
 fn trailers_finalize_with_a_committed_head() {
-    use rapira_sapi::types::Frame;
-    let (mut st, mut rx) = state();
-    let v = unsafe { write_trailers_core(&mut st) };
-    assert_eq!(v, Verb::HeadNotWritten, "nothing here commits a head");
-
+    let mut a = state();
     assert_eq!(
-        unsafe { write_head_core(&mut st, 200, HeaderMap::new()) },
+        unsafe { write_trailers_core(&mut a.state) },
+        Verb::HeadNotWritten,
+        "nothing here commits a head"
+    );
+    assert_eq!(
+        write_head_core(&mut a.state, 200, HeaderMap::new()),
         Verb::Ok
     );
-    let v = unsafe { write_trailers_core(&mut st) };
-    assert_eq!(v, Verb::Ok);
-    let Ok(Frame::Head { content_length, .. }) = rx.try_recv() else {
-        panic!("head first");
-    };
+    assert_eq!(unsafe { write_trailers_core(&mut a.state) }, Verb::Ok);
+    let cap = a.build_and_collect();
+    assert_eq!(cap.status, StatusCode::OK);
+    assert_eq!(cap.exact_len, Some(0));
+    assert!(cap.body.is_empty());
     assert_eq!(
-        content_length,
-        Some(0),
-        "trailers-only keeps length framing"
+        unsafe { write_trailers_core(&mut a.state) },
+        Verb::Finalized
     );
-    let Ok(Frame::End { truncated }) = rx.try_recv() else {
-        panic!("the response must end");
-    };
-    assert!(!truncated);
-
-    let v = unsafe { write_trailers_core(&mut st) };
-    assert_eq!(v, Verb::Finalized);
 }
 
 /// The forbidden set covers the RFC 9110 §6.5.1 categories case-insensitively; unknown extension fields pass.
@@ -466,4 +518,125 @@ fn trailer_denylist_matches_the_categories() {
             case.name
         );
     }
+}
+
+/// A lost unit returns 500 when no head was sent, and truncates after a head was sent.
+#[test]
+fn a_lost_unit_fails_or_truncates_the_reply() {
+    let mut a = state();
+    a.state.lost();
+    assert!(matches!(a.try_recv_start(), Some(Start::Error(500))));
+
+    let mut b = state();
+    assert_eq!(
+        write_head_core(&mut b.state, 200, HeaderMap::new()),
+        Verb::Ok
+    );
+    b.state.lost();
+    assert!(matches!(b.try_recv_start(), Some(Start::Error(500))));
+
+    let mut c = state();
+    {
+        let _enter = c.rt.enter();
+        assert_eq!(
+            unsafe { write_body_core(&mut c.state, b"abc", false) },
+            Verb::Ok
+        );
+        c.state.lost();
+    }
+    let cap = c.build_and_collect();
+    assert_eq!(cap.body, b"abc");
+    assert!(cap.aborted, "lost mid-stream must abort the body");
+}
+
+/// A shed unit returns 503.
+#[test]
+fn a_shed_unit_gets_the_503_seal() {
+    let Attached { state, slot, .. } = state();
+    Box::new(state).shed();
+    assert!(matches!(try_poll_slot(&slot), Some(Start::Error(503))));
+}
+
+#[test]
+fn truncated_bodiless_response_omits_transfer_encoding() {
+    use rapira_sapi::CgiResponder;
+
+    struct Case {
+        name: &'static str,
+        method: &'static str,
+        status: u16,
+        want_status: StatusCode,
+    }
+    let cases = [
+        Case {
+            name: "truncated HEAD without content-length",
+            method: "HEAD",
+            status: 200,
+            want_status: StatusCode::OK,
+        },
+        Case {
+            name: "truncated 204",
+            method: "GET",
+            status: 204,
+            want_status: StatusCode::NO_CONTENT,
+        },
+        Case {
+            name: "truncated 304",
+            method: "GET",
+            status: 304,
+            want_status: StatusCode::NOT_MODIFIED,
+        },
+        Case {
+            name: "truncated 101 mapped to 502",
+            method: "GET",
+            status: 101,
+            want_status: StatusCode::BAD_GATEWAY,
+        },
+    ];
+    for case in cases {
+        let mut req = base_req();
+        req.method = Cow::Borrowed(case.method);
+        let mut a = state_of(req);
+        let responder = a.state.responder.take().expect("responder");
+        Box::new(responder).respond(
+            rapira_sapi::types::ResponseHead::new(case.status),
+            b"partial".to_vec(),
+            true,
+        );
+        let cap = a.build_and_collect();
+        assert_eq!(cap.status, case.want_status, "{}", case.name);
+        assert!(
+            !cap.headers.contains_key(header::TRANSFER_ENCODING),
+            "{}",
+            case.name
+        );
+        assert_eq!(
+            cap.headers
+                .get(header::CONNECTION)
+                .map(HeaderValue::as_bytes),
+            Some(&b"close"[..]),
+            "{}",
+            case.name
+        );
+        assert!(cap.is_end_stream, "{}", case.name);
+        assert!(cap.body.is_empty(), "{}", case.name);
+        assert!(!cap.aborted, "{}", case.name);
+    }
+}
+
+/// A one-shot response shorter than its declared Content-Length preserves the declared length and aborts the stream.
+#[test]
+fn declared_content_length_underrun_preserves_length_and_aborts() {
+    let mut a = state();
+    assert_eq!(
+        write_head_core(&mut a.state, 200, hdrs(&[("content-length", "10")])),
+        Verb::Ok
+    );
+    let v = unsafe { write_body_core(&mut a.state, b"abc", true) };
+    assert_eq!(v, Verb::Ok);
+    let cap = a.build_and_collect();
+    assert_eq!(cap.status, StatusCode::OK);
+    assert_eq!(cap.exact_len, Some(10));
+    assert_eq!(cap.body, b"abc");
+    assert!(cap.aborted);
 }

@@ -1,34 +1,51 @@
-//! One file cache shared by the HTTP plugin.
+//! The file cache of the HTTP plugin.
 //!
-//! `ServeDir` uses the `Backend` trait for filesystem operations. It builds the ETag, checks preconditions, applies ranges, and sets headers. This module supplies file bytes and metadata.
+//! `ServeDir` sends every filesystem operation through the `Backend` trait. This module
+//! implements that trait. `ServeDir` builds the ETag, evaluates the preconditions, applies
+//! Range, and sets the headers. This module supplies only the bytes and the metadata.
 //! https://docs.rs/tower-http/0.7.1/tower_http/services/fs/trait.Backend.html
 //!
-//! Each entry holds file bytes and metadata from the same read. The cache excludes missing files, directories, and files above the size limit. `HEAD` and `GET` use the same entry for validators.
+//! An entry is a snapshot of one file at one instant. It holds the bytes and the metadata
+//! together. The cache therefore holds no entry for a miss, for a directory, or for a file
+//! above the size cap. `ServeDir` reads the validators of a `HEAD` and of a `GET` from the
+//! same entry, so the two methods always agree.
 //!
-//! An entry is fresh for one second. All HTTP interpreters share this cache. A changed file can return cached data until this time expires.
+//! All HTTP connections share the cache. An entry stays fresh for one second.
 //!
-//! The cache checks the modification time and file length for changes. The ETag encodes the same two values.
+//! The cache treats a file as changed when the volume serial, the file index, the mtime, or
+//! the length is different. The ETag encodes only the mtime and the length.
 //!
-//! Permission changes do not invalidate cached bytes. Delete the file to stop serving it after the cache entry expires.
+//! A change of permissions does not stop the cache from serving a file. `stat` opens the
+//! target with `FILE_READ_ATTRIBUTES` access, not file data access. To stop the cache from
+//! serving a file, delete the file or replace it.
 //!
-//! File metadata checks and reads run on a runtime thread. A slow filesystem blocks that thread. The root must be on local storage.
+//! The backend runs `stat` and `open` on a runtime thread. A slow filesystem therefore
+//! blocks the runtime. The root must be on local storage.
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::future::{Ready, ready};
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
+use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncSeek, ReadBuf};
 use tower_http::services::fs::{Backend, File, Metadata};
+use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::Storage::FileSystem::{
+    BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES,
+    GetFileInformationByHandle,
+};
 
 /// The cache does not store a larger file. `ServeDir` streams it from disk.
 const MAX_FILE: u64 = 256 * 1024;
-/// The memory limit for the HTTP plugin's shared cache.
+/// The memory limit of the shared cache.
 const MAX_TOTAL: usize = 16 * 1024 * 1024;
 /// An entry stays fresh for this time. A stat then revalidates it, so a change to a cached
 /// file reaches the client after one second.
@@ -42,24 +59,58 @@ pub(crate) struct CachedMeta {
     is_dir: bool,
     modified: Option<SystemTime>,
     len: u64,
+    volume_serial: u32,
+    file_index: u64,
+}
+
+fn file_identity(file: &std::fs::File) -> io::Result<(u32, u64)> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    let handle: HANDLE = file.as_raw_handle();
+    let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let file_index = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);
+    Ok((info.dwVolumeSerialNumber, file_index))
+}
+
+fn open_for_meta(path: &Path) -> io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
 }
 
 impl CachedMeta {
-    fn new(meta: &std::fs::Metadata) -> Self {
-        Self {
+    fn from_file(file: &std::fs::File) -> io::Result<Self> {
+        let meta = file.metadata()?;
+        let (volume_serial, file_index) = file_identity(file)?;
+        Ok(Self {
             is_dir: meta.is_dir(),
             modified: meta.modified().ok(),
             len: meta.len(),
+            volume_serial,
+            file_index,
+        })
+    }
+
+    fn from_vfs(meta: rapira_bundle::VfsMeta) -> Self {
+        Self {
+            is_dir: meta.is_dir,
+            modified: UNIX_EPOCH.checked_add(Duration::from_secs(meta.mtime)),
+            len: meta.size,
+            volume_serial: 0,
+            file_index: meta.ino,
         }
     }
 
-    /// `ServeDir` builds the ETag from these two values, and `Last-Modified` from the mtime.
-    /// Equal values therefore give the client the same validators. The comparison holds no
-    /// device number and no inode number. The cache does not detect a replacement that keeps
-    /// the mtime and the length.
-    /// TODO!: probably here we need to add device and inode numbers to detect better.
+    /// A rename or replacement changes the volume serial or file index, so identity
+    /// detects a replacement even when the mtime and length match.
     fn same_file(&self, other: &Self) -> bool {
-        self.modified == other.modified && self.len == other.len
+        self.modified == other.modified
+            && self.len == other.len
+            && self.volume_serial == other.volume_serial
+            && self.file_index == other.file_index
     }
 }
 
@@ -243,36 +294,105 @@ impl Store {
     }
 }
 
-#[derive(Clone, Default)]
+/// Returns true when `file` (after stripping Windows trailing dots and spaces) ends with any
+/// ASCII case-insensitive suffix in `forbid`.
+pub(crate) fn has_forbidden_suffix(file: &str, forbid: &[String]) -> bool {
+    let trimmed = file.trim_end_matches(['.', ' ']).as_bytes();
+    forbid.iter().any(|ext| {
+        let start = trimmed.len().saturating_sub(ext.len());
+        trimmed[start..].eq_ignore_ascii_case(ext.as_bytes())
+    })
+}
+
+/// Returns true when a canonical target path relative to the static root has no dot-segment,
+/// non-UTF-8 segment, Windows separator or ADS marker, or forbidden suffix.
+pub(crate) fn is_allowed_target(rel: &Path, forbid: &[String]) -> bool {
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) => {
+                let Some(s) = seg.to_str() else {
+                    return false;
+                };
+                if s.starts_with('.') || s.contains(['\\', ':']) {
+                    return false;
+                }
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return false,
+        }
+    }
+    let Some(file) = rel.file_name().and_then(OsStr::to_str) else {
+        return true;
+    };
+    !has_forbidden_suffix(file, forbid)
+}
+
+#[derive(Clone)]
 pub(crate) struct CachingBackend {
-    store: Arc<Mutex<Store>>,
+    store: Arc<RwLock<Store>>,
+    root: Arc<PathBuf>,
+    forbid: Arc<[String]>,
 }
 
 impl CachingBackend {
+    pub(crate) fn new(root: PathBuf, forbid: Arc<[String]>) -> Self {
+        Self {
+            store: Arc::new(RwLock::new(Store::default())),
+            root: Arc::new(root),
+            forbid,
+        }
+    }
+
     /// The critical section contains only map operations and integer arithmetic. A poisoned
     /// lock therefore cannot mean that the store is in a bad state.
-    fn lock(&self) -> MutexGuard<'_, Store> {
-        self.store.lock().unwrap_or_else(PoisonError::into_inner)
+    fn read(&self) -> RwLockReadGuard<'_, Store> {
+        self.store.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write(&self) -> RwLockWriteGuard<'_, Store> {
+        self.store.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Resolves `path` and `self.root` canonically on every miss so symlinks cannot escape the
+    /// static root or target dotfiles or forbidden extensions, including across symlink deploys.
+    fn resolve_allowed(&self, path: &Path) -> io::Result<PathBuf> {
+        let canon_target = std::fs::canonicalize(path)?;
+        let canon_root = std::fs::canonicalize(self.root.as_ref())
+            .map_err(|_| io::Error::from(io::ErrorKind::NotFound))?;
+        let Ok(rel) = canon_target.strip_prefix(&canon_root) else {
+            return Err(io::Error::from(io::ErrorKind::NotFound));
+        };
+        if !is_allowed_target(rel, &self.forbid) {
+            return Err(io::Error::from(io::ErrorKind::NotFound));
+        }
+        Ok(canon_target)
     }
 
     fn stat(&self, path: &Path) -> io::Result<CachedMeta> {
         let now = Instant::now();
-        if let Some(entry) = self.lock().fresh(path, now) {
+        if let Some(entry) = self.read().fresh(path, now) {
             return Ok(entry.meta);
         }
-        let meta = match std::fs::metadata(path) {
-            Ok(meta) => CachedMeta::new(&meta),
+        let canon = match self.resolve_allowed(path) {
+            Ok(canon) => canon,
             Err(err) => {
-                self.lock().take(path);
+                self.write().take(path);
                 return Err(err);
             }
         };
-        self.lock().revalidate(path, &meta, now);
+        let meta = match open_for_meta(&canon).and_then(|file| CachedMeta::from_file(&file)) {
+            Ok(meta) => meta,
+            Err(err) => {
+                self.write().take(path);
+                return Err(err);
+            }
+        };
+        self.write().revalidate(path, &meta, now);
         Ok(meta)
     }
 
     fn hit(&self, path: &Path) -> Option<CachedFile> {
-        let store = self.lock();
+        let store = self.read();
         let entry = store.fresh(path, Instant::now())?;
         Some(CachedFile::Memory {
             cursor: Cursor::new(entry.body.clone()),
@@ -288,25 +408,28 @@ impl CachingBackend {
     }
 
     async fn fill(self, path: PathBuf) -> io::Result<CachedFile> {
-        let file = match std::fs::File::open(&path) {
-            Ok(file) => file,
+        let canon = match self.resolve_allowed(&path) {
+            Ok(canon) => canon,
             Err(err) => {
-                self.lock().take(&path);
+                self.write().take(&path);
                 return Err(err);
             }
         };
-        let meta = CachedMeta::new(&file.metadata()?);
+        let file = match std::fs::File::open(&canon) {
+            Ok(file) => file,
+            Err(err) => {
+                self.write().take(&path);
+                return Err(err);
+            }
+        };
+        let meta = CachedMeta::from_file(&file)?;
 
-        // The path became a directory between the stat and the open. `open` on a directory
-        // succeeds on Unix, and the read then fails. The backend must therefore report an
-        // error before `ServeDir` writes a head.
-        // https://man7.org/linux/man-pages/man2/open.2.html
         if meta.is_dir {
             return Err(io::Error::from(io::ErrorKind::IsADirectory));
         }
 
-        // `ServeDir` streams a file that the cache cannot store.
-        if meta.len > MAX_FILE || !self.lock().make_room(&path, meta.len, Instant::now()) {
+        // ServeDir streams a file that the cache cannot store.
+        if meta.len > MAX_FILE || !self.write().make_room(&path, meta.len, Instant::now()) {
             return Ok(Self::stream(file, meta));
         }
 
@@ -316,8 +439,8 @@ impl CachingBackend {
             // a file that grows during the read from filling the heap. The length check below
             // then discards that file.
             (&file).take(meta.len + 1).read_to_end(&mut buf)?;
-            let reread = file.metadata()?;
-            io::Result::Ok((file, buf, CachedMeta::new(&reread)))
+            let reread = CachedMeta::from_file(&file)?;
+            io::Result::Ok((file, buf, reread))
         })
         .await
         .map_err(io::Error::other)??;
@@ -326,13 +449,13 @@ impl CachingBackend {
         // metadata with the old bytes. A revalidation would compare the new metadata with
         // itself and find no change. The cache would serve the old bytes until the next write.
         if !reread.same_file(&meta) || buf.len() as u64 != meta.len {
-            self.lock().take(&path);
+            self.write().take(&path);
             file.seek(SeekFrom::Start(0))?;
             return Ok(Self::stream(file, reread));
         }
 
         let body = Bytes::from(buf);
-        self.lock().put(path, body.clone(), meta, Instant::now());
+        self.write().put(path, body.clone(), meta, Instant::now());
         Ok(CachedFile::Memory {
             cursor: Cursor::new(body),
             meta,
@@ -340,10 +463,29 @@ impl CachingBackend {
     }
 }
 
+/// Inline ready future for cache hits and boxed future for disk fills.
+pub(crate) enum CachingOpenFuture {
+    Ready(Option<io::Result<CachedFile>>),
+    Fill(Pin<Box<dyn Future<Output = io::Result<CachedFile>> + Send>>),
+}
+
+impl Future for CachingOpenFuture {
+    type Output = io::Result<CachedFile>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match self.get_mut() {
+            Self::Ready(res) => {
+                Poll::Ready(res.take().expect("CachingOpenFuture polled after ready"))
+            }
+            Self::Fill(fut) => fut.as_mut().poll(cx),
+        }
+    }
+}
+
 impl Backend for CachingBackend {
     type File = CachedFile;
     type Metadata = CachedMeta;
-    type OpenFuture = Pin<Box<dyn Future<Output = io::Result<CachedFile>> + Send>>;
+    type OpenFuture = CachingOpenFuture;
     type MetadataFuture = Ready<io::Result<CachedMeta>>;
 
     /// A stat is short. The blocking pool would cost more than the syscall, so a miss does
@@ -354,15 +496,123 @@ impl Backend for CachingBackend {
 
     fn open(&self, path: PathBuf) -> Self::OpenFuture {
         if let Some(file) = self.hit(&path) {
-            return Box::pin(ready(Ok(file)));
+            return CachingOpenFuture::Ready(Some(Ok(file)));
         }
-        Box::pin(self.clone().fill(path))
+        CachingOpenFuture::Fill(Box::pin(self.clone().fill(path)))
+    }
+}
+
+/// Read-only in-memory file served directly from the active `rapira_bundle::Vfs`.
+pub(crate) struct VfsFile {
+    cursor: Cursor<Bytes>,
+    meta: CachedMeta,
+}
+
+impl AsyncRead for VfsFile {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().cursor).poll_read(cx, buf)
+    }
+}
+
+impl AsyncSeek for VfsFile {
+    fn start_seek(self: Pin<&mut Self>, position: SeekFrom) -> io::Result<()> {
+        Pin::new(&mut self.get_mut().cursor).start_seek(position)
+    }
+
+    fn poll_complete(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<u64>> {
+        Pin::new(&mut self.get_mut().cursor).poll_complete(cx)
+    }
+}
+
+impl File for VfsFile {
+    type Metadata = CachedMeta;
+    type MetadataFuture<'a> = Ready<io::Result<CachedMeta>>;
+
+    fn metadata(&self) -> Self::MetadataFuture<'_> {
+        ready(Ok(self.meta))
+    }
+}
+
+/// Lock-free `ServeDir` backend for static roots inside the active in-memory VFS.
+#[derive(Clone)]
+pub(crate) struct VfsBackend {
+    vfs: &'static rapira_bundle::Vfs,
+    canon_root: Option<Arc<PathBuf>>,
+    forbid: Arc<[String]>,
+}
+
+impl VfsBackend {
+    pub(crate) fn new(
+        vfs: &'static rapira_bundle::Vfs,
+        root: &Path,
+        forbid: Arc<[String]>,
+    ) -> Self {
+        let canon_root = root.to_str().and_then(|s| match vfs.lookup(s, None, true) {
+            rapira_bundle::VfsLookup::Found { canonical, node } if node.meta().is_dir => {
+                Some(Arc::new(PathBuf::from(canonical)))
+            }
+            _ => None,
+        });
+        Self {
+            vfs,
+            canon_root,
+            forbid,
+        }
+    }
+
+    fn lookup_allowed(&self, path: &Path) -> io::Result<&'static rapira_bundle::VfsNode> {
+        let Some(canon_root) = &self.canon_root else {
+            return Err(io::Error::from(io::ErrorKind::NotFound));
+        };
+        let (canonical, node) = self
+            .vfs
+            .lookup_io(path)
+            .unwrap_or_else(|| Err(io::Error::from(io::ErrorKind::NotFound)))?;
+        let Ok(rel) = Path::new(canonical).strip_prefix(canon_root.as_ref()) else {
+            return Err(io::Error::from(io::ErrorKind::NotFound));
+        };
+        if !is_allowed_target(rel, &self.forbid) {
+            return Err(io::Error::from(io::ErrorKind::NotFound));
+        }
+        Ok(node)
+    }
+}
+
+impl Backend for VfsBackend {
+    type File = VfsFile;
+    type Metadata = CachedMeta;
+    type OpenFuture = Ready<io::Result<VfsFile>>;
+    type MetadataFuture = Ready<io::Result<CachedMeta>>;
+
+    fn metadata(&self, path: PathBuf) -> Self::MetadataFuture {
+        ready(
+            self.lookup_allowed(&path)
+                .map(|node| CachedMeta::from_vfs(node.meta())),
+        )
+    }
+
+    fn open(&self, path: PathBuf) -> Self::OpenFuture {
+        let res = self.lookup_allowed(&path).and_then(|node| match node {
+            rapira_bundle::VfsNode::File { data, meta } => Ok(VfsFile {
+                cursor: Cursor::new(data.clone()),
+                meta: CachedMeta::from_vfs(*meta),
+            }),
+            rapira_bundle::VfsNode::Dir { .. } => Err(io::Error::from(io::ErrorKind::IsADirectory)),
+            rapira_bundle::VfsNode::Symlink { .. } => Err(io::Error::other("symlink loop")),
+        });
+        ready(res)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
 
     #[test]
     fn full_cache_uses_the_first_possible_expiry() {
@@ -372,7 +622,8 @@ mod tests {
             replace: bool,
             attempt_ms: u64,
             fits: bool,
-            first_fresh: bool,
+            first_present: bool,
+            next_expiry_ms: u64,
         }
         let cases = [
             Case {
@@ -381,7 +632,8 @@ mod tests {
                 replace: false,
                 attempt_ms: 999,
                 fits: false,
-                first_fresh: true,
+                first_present: true,
+                next_expiry_ms: 1000,
             },
             Case {
                 name: "first expiry permits admission and keeps later entries",
@@ -389,7 +641,8 @@ mod tests {
                 replace: false,
                 attempt_ms: 1000,
                 fits: true,
-                first_fresh: false,
+                first_present: false,
+                next_expiry_ms: 1500,
             },
             Case {
                 name: "revalidation extends the first entry freshness",
@@ -397,7 +650,8 @@ mod tests {
                 replace: false,
                 attempt_ms: 1000,
                 fits: false,
-                first_fresh: true,
+                first_present: true,
+                next_expiry_ms: 1500,
             },
             Case {
                 name: "a delayed stat can lower the first expiry",
@@ -405,15 +659,17 @@ mod tests {
                 replace: false,
                 attempt_ms: 800,
                 fits: true,
-                first_fresh: false,
+                first_present: false,
+                next_expiry_ms: 1500,
             },
             Case {
-                name: "same size replacement fits and stays fresh",
+                name: "same size replacement keeps the capacity accounting",
                 revalidate_ms: None,
                 replace: true,
                 attempt_ms: 1000,
                 fits: false,
-                first_fresh: true,
+                first_present: true,
+                next_expiry_ms: 1500,
             },
         ];
         let anchor = Instant::now() + TTL;
@@ -423,6 +679,8 @@ mod tests {
             is_dir: false,
             modified: Some(UNIX_EPOCH),
             len: MAX_FILE,
+            volume_serial: 0,
+            file_index: 0,
         };
         for case in cases {
             let mut store = Store::default();
@@ -447,6 +705,7 @@ mod tests {
                 "{}",
                 case.name
             );
+            assert_eq!(store.next_expiry, Some(anchor + TTL), "{}", case.name);
             if let Some(offset) = case.revalidate_ms {
                 let checked = if offset < 0 {
                     anchor - Duration::from_millis(offset.unsigned_abs())
@@ -471,39 +730,38 @@ mod tests {
                 case.name
             );
             assert_eq!(
-                store.fresh(first, now).map(|entry| &entry.body),
-                case.first_fresh
-                    .then_some(if case.replace { &replacement } else { &body }),
+                store.map.contains_key(first),
+                case.first_present,
                 "{}",
                 case.name
             );
+            assert_eq!(store.map[other].body, body, "{}", case.name);
             assert_eq!(
-                store.fresh(other, now).map(|entry| &entry.body),
-                Some(&body),
+                store.next_expiry,
+                Some(anchor + Duration::from_millis(case.next_expiry_ms)),
                 "{}",
                 case.name
             );
-            if case.fits {
-                store.put(incoming.to_path_buf(), body.clone(), meta, now);
+            if case.first_present {
                 assert_eq!(
-                    store.fresh(incoming, now).map(|entry| &entry.body),
-                    Some(&body),
+                    &store.map[first].body,
+                    if case.replace { &replacement } else { &body },
                     "{}",
                     case.name
                 );
             }
-            assert!(store.make_room(other, MAX_FILE, now), "{}", case.name);
-            assert!(
-                !store.make_room(Path::new("more.bin"), MAX_FILE, now),
-                "{}",
-                case.name
-            );
-            assert!(
-                store.make_room(
-                    Path::new("more.bin"),
-                    MAX_FILE,
-                    anchor + Duration::from_millis(1500)
-                ),
+            if case.fits {
+                store.put(incoming.to_path_buf(), body.clone(), meta, now);
+                assert_eq!(store.map[incoming].body, body, "{}", case.name);
+            }
+            assert!(store.bytes <= MAX_TOTAL, "{}", case.name);
+            assert_eq!(
+                store.bytes,
+                store
+                    .map
+                    .iter()
+                    .map(|(path, entry)| Store::footprint(path, entry.body.len()))
+                    .sum::<usize>(),
                 "{}",
                 case.name
             );
@@ -552,8 +810,103 @@ mod tests {
                 is_dir: false,
                 modified: case.modified,
                 len: 1,
+                volume_serial: 0,
+                file_index: 0,
             };
             assert_eq!(meta.modified().ok(), case.served, "{}", case.name);
+        }
+    }
+
+    #[test]
+    fn from_vfs_handles_out_of_range_mtime() {
+        struct Case {
+            name: &'static str,
+            mtime: u64,
+            want: Option<SystemTime>,
+        }
+        let cases = [
+            Case {
+                name: "valid epoch timestamp",
+                mtime: 1_700_000_000,
+                want: Some(UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
+            },
+            Case {
+                name: "u64 max overflows SystemTime cleanly",
+                mtime: u64::MAX,
+                want: None,
+            },
+        ];
+        for case in cases {
+            let meta = CachedMeta::from_vfs(rapira_bundle::VfsMeta {
+                is_dir: false,
+                is_symlink: false,
+                size: 10,
+                mode: 0o644,
+                mtime: case.mtime,
+                ino: 2,
+            });
+            assert_eq!(meta.modified, case.want, "{}", case.name);
+        }
+    }
+
+    #[test]
+    fn is_allowed_target_checks_windows_and_dot_rules() {
+        struct Case {
+            name: &'static str,
+            rel: PathBuf,
+            allowed: bool,
+        }
+        let forbid = vec![".php".into()];
+        let unpaired = PathBuf::from(OsString::from_wide(&[0xD800, b'.' as u16, b'c' as u16]));
+        let cases = [
+            Case {
+                name: "empty root relative path",
+                rel: PathBuf::new(),
+                allowed: true,
+            },
+            Case {
+                name: "normal nested asset",
+                rel: PathBuf::from("assets/app.css"),
+                allowed: true,
+            },
+            Case {
+                name: "dotfile",
+                rel: PathBuf::from(".env"),
+                allowed: false,
+            },
+            Case {
+                name: "file in dot directory",
+                rel: PathBuf::from(".git/config"),
+                allowed: false,
+            },
+            Case {
+                name: "uppercase forbidden suffix",
+                rel: PathBuf::from("admin/Index.PHP"),
+                allowed: false,
+            },
+            Case {
+                name: "forbidden suffix with trailing dot and space",
+                rel: PathBuf::from("index.php. "),
+                allowed: false,
+            },
+            Case {
+                name: "alternate data stream colon",
+                rel: PathBuf::from("index.php:data.css"),
+                allowed: false,
+            },
+            Case {
+                name: "non-utf8 wide segment",
+                rel: unpaired,
+                allowed: false,
+            },
+        ];
+        for case in cases {
+            assert_eq!(
+                is_allowed_target(&case.rel, &forbid),
+                case.allowed,
+                "{}",
+                case.name
+            );
         }
     }
 }
