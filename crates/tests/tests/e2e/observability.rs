@@ -1,194 +1,381 @@
+//! The observability thread serves `/metrics`, `/livez` and `/readyz`.
+
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
-use rapira_sapi::Mode;
+use rapira_config::Mode;
 use tests::wire::submit;
-use tests::{Resp, drain_resp_deadline, req};
+use tests::{Resp, StatusBody, drain_resp_deadline, poll, req};
 
 use crate::harness::{
-    BOOT, Server, Spawn, diagnostics, fixture_path, free_port, http_get, http_raw,
-    wait_log_contains,
+    BOOT, Exited, Server, Spawn, diagnostics, fixture_path, free_port, http_get, http_raw,
+    php_version, rapira_version, wait_log_contains, wait_serving,
 };
 
+const REQ: Duration = Duration::from_secs(10);
+/// `/?hang=1` holds the PHP thread. Other requests get a short response.
+const HANG: &str = "lifecycle/hang-worker.php";
 const METRICS: &str = "[observability.metrics]\n[observability.probes]";
-const REQUESTS: &str = "rapira_requests_total{pool=\"http\"}";
-const QUEUED: &str = "rapira_requests_queued{pool=\"http\"}";
-const RESTARTS: &str = "rapira_script_restarts_total{pool=\"http\"}";
-const FAILED: &str = "rapira_requests_failed_total{pool=\"http\"}";
-const FULL: &str = "rapira_requests_failed_on_full_queue_total{pool=\"http\"}";
+const PROBE_TYPE: &str = "text/plain; charset=utf-8";
+const METRICS_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
+const REQUESTS: &str = r#"rapira_requests_total{pool="http"}"#;
+const CONFIGURED: &str = r#"rapira_workers_configured{pool="http"}"#;
+const QUEUED: &str = r#"rapira_requests_queued{pool="http"}"#;
+const RESTARTS: &str = r#"rapira_script_restarts_total{pool="http"}"#;
+const FAILED: &str = r#"rapira_requests_failed_total{pool="http"}"#;
+const FULL: &str = r#"rapira_requests_failed_on_full_queue_total{pool="http"}"#;
+const STATES: [&str; 4] = ["starting", "idle", "active", "draining"];
 
-fn spawn(fixture: &str, pool: &str, tables: &str) -> (Server, SocketAddr) {
-    let addr = SocketAddr::from(([127, 0, 0, 1], free_port()));
+fn workers(state: &str) -> String {
+    format!(r#"rapira_workers{{pool="http",state="{state}"}}"#)
+}
+
+/// A server and the address of its `[observability]` listener.
+struct ObservedServer {
+    srv: Server,
+    observability: SocketAddr,
+}
+
+fn wait_observability(srv: &Server, addr: SocketAddr) {
+    poll(REQ, || {
+        TcpStream::connect_timeout(&addr, Duration::from_millis(200)).ok()
+    })
+    .unwrap_or_else(|| panic!("observability listener did not open\n{}", diagnostics(srv)));
+}
+
+/// Spawns one `[http]` pool of `worker_count` workers over `fixture`, with `pool` keys in `[http.pool]` and an `[observability]` listener on a free port.
+fn spawn_workers(fixture: &str, worker_count: usize, pool: &str, tables: &str) -> ObservedServer {
+    let observability = SocketAddr::from(([127, 0, 0, 1], free_port()));
     let srv = Spawn::http(Mode::Dispatcher, fixture_path(fixture))
+        .workers(worker_count)
         .http_pool(pool)
-        .toml(&format!("[observability]\nlisten = \"{addr}\"\n{tables}"))
+        .toml(&format!(
+            "[observability]\nlisten = \"{observability}\"\n{tables}\n"
+        ))
         .spawn();
-    (srv, addr)
+    wait_observability(&srv, observability);
+    ObservedServer { srv, observability }
 }
 
+/// Spawns one `[http]` pool of one worker over `fixture`.
+fn spawn(fixture: &str, pool: &str, tables: &str) -> ObservedServer {
+    spawn_workers(fixture, 1, pool, tables)
+}
+
+/// Sends one `GET` on its own connection.
 fn get(addr: SocketAddr, path: &str) -> Resp {
-    let mut reply = submit(addr, req(path)).expect("connect to observability");
-    drain_resp_deadline(&mut reply, Instant::now() + BOOT).expect("observability response")
+    let mut rx = submit(addr, req(path)).unwrap_or_else(|e| panic!("GET {path}: {e}"));
+    drain_resp_deadline(&mut rx, Instant::now() + REQ)
+        .unwrap_or_else(|| panic!("GET {path}: no response within {REQ:?}"))
 }
 
+/// The samples of one `GET /metrics`.
 fn scrape(addr: SocketAddr) -> BTreeMap<String, u64> {
     let resp = get(addr, "/metrics");
     assert_eq!(resp.status(), 200, "{}", resp.body_string());
     assert_eq!(
         resp.header("content-type").as_deref(),
-        Some("text/plain; version=0.0.4; charset=utf-8")
+        Some(METRICS_TYPE),
+        "{}",
+        resp.body_string()
     );
     tests::metrics::samples(&resp.body_string())
 }
 
-fn until(
+/// The value of `series`. A missing series fails the test.
+fn value(samples: &BTreeMap<String, u64>, series: &str) -> u64 {
+    *samples
+        .get(series)
+        .unwrap_or_else(|| panic!("no series {series}\n{samples:#?}"))
+}
+
+/// Scrapes until `pred` holds, for at most 20 s.
+fn scrape_until(
     srv: &Server,
     addr: SocketAddr,
-    predicate: impl Fn(&BTreeMap<String, u64>) -> bool,
+    what: &str,
+    pred: impl Fn(&BTreeMap<String, u64>) -> bool,
 ) -> BTreeMap<String, u64> {
-    let end = Instant::now() + BOOT;
+    let end = Instant::now() + Duration::from_secs(20);
     loop {
-        let values = scrape(addr);
-        if predicate(&values) {
-            return values;
+        let samples = scrape(addr);
+        if pred(&samples) {
+            return samples;
         }
-        assert!(Instant::now() < end, "{values:?}\n{}", diagnostics(srv));
-        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            Instant::now() < end,
+            "no {what} within 20 s\n{samples:#?}\n{}",
+            diagnostics(srv)
+        );
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
+/// The test sends three requests to one worker. The endpoint reports them for the `http` pool and leaves out the observability pool.
 #[test]
-fn enabled_routes_and_methods() {
+fn a_scrape_reports_the_pool() {
+    let ObservedServer { srv, observability } = spawn(HANG, "", "[observability.metrics]");
+    wait_serving(&srv, "http", 1);
+    for _ in 0..3 {
+        let code = http_get(srv.addr, "/", REQ).expect("GET /").status;
+        assert_eq!(code, 200, "\n{}", diagnostics(&srv));
+    }
+    let samples = scrape_until(&srv, observability, "3 requests", |s| {
+        value(s, REQUESTS) == 3
+    });
+    assert_eq!(value(&samples, CONFIGURED), 1);
+    let total: u64 = STATES
+        .iter()
+        .map(|state| value(&samples, &workers(state)))
+        .sum();
+    assert_eq!(total, 1, "{samples:#?}");
+    assert!(
+        samples
+            .keys()
+            .all(|series| !series.contains(r#"pool="observability""#)),
+        "{samples:#?}"
+    );
+    assert!(
+        samples
+            .keys()
+            .all(|series| !series.starts_with("rapira_worker_exits_total")
+                && !series.starts_with("rapira_worker_rss_bytes")
+                && !series.starts_with("rapira_worker_pss_bytes")),
+        "{samples:#?}"
+    );
+    let build = format!(
+        r#"rapira_build_info{{version="{}",php_version="{}"}}"#,
+        rapira_version(),
+        php_version()
+    );
+    assert_eq!(value(&samples, &build), 1);
+}
+
+/// With only `[observability.metrics]`, each other route answers 404, including the probes.
+#[test]
+fn only_get_metrics_is_served() {
     struct Case {
         name: &'static str,
-        tables: &'static str,
-        path: &'static str,
-        status: u16,
+        request: &'static str,
     }
     let cases = [
         Case {
-            name: "live",
-            tables: "[observability.probes]",
-            path: "/livez",
-            status: 200,
+            name: "another path",
+            request: "GET /other HTTP/1.1\r\nHost: e2e\r\nConnection: close\r\n\r\n",
         },
         Case {
-            name: "metrics disabled",
-            tables: "[observability.probes]",
-            path: "/metrics",
-            status: 404,
+            name: "another method",
+            request: "POST /metrics HTTP/1.1\r\nHost: e2e\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
         },
         Case {
-            name: "probes disabled",
-            tables: "[observability.metrics]",
-            path: "/livez",
-            status: 404,
+            name: "livez without the probes table",
+            request: "GET /livez HTTP/1.1\r\nHost: e2e\r\nConnection: close\r\n\r\n",
         },
         Case {
-            name: "unknown path",
-            tables: METRICS,
-            path: "/other",
-            status: 404,
+            name: "readyz without the probes table",
+            request: "GET /readyz HTTP/1.1\r\nHost: e2e\r\nConnection: close\r\n\r\n",
         },
     ];
-    for case in cases {
-        let (_srv, addr) = spawn("lifecycle/metrics-worker.php", "", case.tables);
-        let resp = get(addr, case.path);
-        assert_eq!(resp.status(), case.status, "{}", case.name);
-        if case.status == 200 {
-            assert_eq!(resp.body_string(), "ok\n");
-            assert_eq!(
-                resp.header("content-type").as_deref(),
-                Some("text/plain; charset=utf-8")
-            );
-        }
-        let (status, _) = http_raw(addr, b"POST /metrics HTTP/1.1\r\nHost: e2e\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", BOOT).unwrap();
-        assert_eq!(status, 404, "{}", case.name);
+    let ObservedServer { srv, observability } = spawn(HANG, "", "[observability.metrics]");
+    for case in &cases {
+        let status = http_raw(observability, case.request.as_bytes(), REQ)
+            .expect(case.name)
+            .status;
+        assert_eq!(status, 404, "{}\n{}", case.name, diagnostics(&srv));
     }
 }
 
+/// With only `[observability.probes]`, `/livez` answers ok and `/metrics` answers 404.
 #[test]
-fn boot_and_retry_control_readiness_without_traffic() {
-    struct Case {
-        name: &'static str,
-        fixture: &'static str,
-        failed: bool,
-    }
-    let cases = [
-        Case {
-            name: "slow boot",
-            fixture: "lifecycle/slow-boot-worker.php",
-            failed: false,
-        },
-        Case {
-            name: "failed boot",
-            fixture: "lifecycle/dependency-boot-worker.php",
-            failed: true,
-        },
-    ];
-    for case in cases {
-        let (srv, addr) = spawn(case.fixture, "", METRICS);
-        if case.failed {
-            assert!(wait_log_contains(&srv, "dependency down", BOOT));
-        }
-        let resp = get(addr, "/readyz");
-        assert_eq!(
-            (resp.status(), resp.body_string()),
-            (503, "pool http: no ready worker\n".to_owned()),
-            "{}",
-            case.name
-        );
-        let values = scrape(addr);
-        assert_eq!(
-            values["rapira_workers{pool=\"http\",state=\"starting\"}"],
-            1
-        );
-        if case.failed {
-            std::fs::write(srv.dir.join("http/up.flag"), "").unwrap();
-        }
-        until(&srv, addr, |s| {
-            s["rapira_workers{pool=\"http\",state=\"idle\"}"] == 1
-        });
-        assert_eq!(get(addr, "/readyz").status(), 200);
-    }
+fn livez_answers_ok() {
+    let ObservedServer { srv, observability } = spawn(HANG, "", "[observability.probes]");
+    let resp = get(observability, "/livez");
+    assert_eq!(
+        (resp.status(), resp.body_string().as_str()),
+        (200, "ok\n"),
+        "\n{}",
+        diagnostics(&srv)
+    );
+    assert_eq!(resp.header("content-type").as_deref(), Some(PROBE_TYPE));
+    assert_eq!(get(observability, "/metrics").status(), 404);
+}
+
+/// An idle keep-alive connection closes after `keepalive_timeout_secs`, and shutdown stays bounded with an open observability peer.
+#[test]
+fn an_idle_connection_closes_after_the_keepalive_timeout() {
+    let ObservedServer {
+        mut srv,
+        observability,
+    } = spawn(
+        HANG,
+        "",
+        "keepalive_timeout_secs = 1\n[observability.metrics]",
+    );
+    let status = http_raw(
+        observability,
+        b"GET /metrics HTTP/1.1\r\nHost: e2e\r\n\r\n",
+        Duration::from_secs(5),
+    )
+    .expect("the server closes the idle connection")
+    .status;
+    assert_eq!(status, 200);
+    let _idle = TcpStream::connect(observability).expect("open idle client");
+    srv.stop();
+}
+
+/// The fixture waits for a file before its first pull. The pool becomes ready without client traffic.
+#[test]
+fn a_booting_worker_is_starting_and_not_ready_until_its_first_pull() {
+    let ObservedServer { srv, observability } =
+        spawn("lifecycle/slow-boot-worker.php", "", METRICS);
+    let resp = get(observability, "/readyz");
+    assert_eq!(
+        (resp.status(), resp.body_string().as_str()),
+        (503, "pool http: no ready worker\n"),
+        "\n{}",
+        diagnostics(&srv)
+    );
+    assert_eq!(resp.header("content-type").as_deref(), Some(PROBE_TYPE));
+    let samples = scrape(observability);
+    assert_eq!(
+        (
+            value(&samples, &workers("starting")),
+            value(&samples, &workers("idle"))
+        ),
+        (1, 0),
+        "starting and idle\n{samples:#?}\n{}",
+        diagnostics(&srv)
+    );
+    std::fs::write(srv.dir.join("http/release-boot"), "").expect("allow the first pull");
+    scrape_until(&srv, observability, "an idle worker", |s| {
+        value(s, &workers("idle")) == 1 && value(s, &workers("starting")) == 0
+    });
+    // No request reaches the worker, so it stays idle.
+    let resp = get(observability, "/readyz");
+    assert_eq!((resp.status(), resp.body_string().as_str()), (200, "ok\n"));
+}
+
+/// A worker whose boot fails stays starting, because the shed pull of the host does not count as the first pull of the app. The 503 shows that the host shed the request in its shed pull. The slot stays starting through the re-boot and the next shed pull.
+#[test]
+fn a_worker_whose_boot_fails_stays_starting() {
+    let ObservedServer { srv, observability } = spawn(
+        "lifecycle/never-loop-worker.php",
+        "max_boot_failures = 0",
+        "[observability.metrics]",
+    );
+    let code = http_get(srv.addr, "/", REQ).expect("GET /").status;
+    assert_eq!(code, 503, "\n{}", diagnostics(&srv));
+    let samples = scrape(observability);
+    assert_eq!(
+        (
+            value(&samples, &workers("starting")),
+            value(&samples, &workers("idle"))
+        ),
+        (1, 0),
+        "starting and idle\n{samples:#?}\n{}",
+        diagnostics(&srv)
+    );
+}
+
+/// A pool whose boot failed turns ready without a request when a later boot succeeds. The fixture fails its boot until up.flag exists next to it.
+#[test]
+fn a_pool_whose_boot_failed_turns_ready_without_a_request() {
+    let ObservedServer { srv, observability } = spawn(
+        "lifecycle/dependency-boot-worker.php",
+        "max_boot_failures = 0",
+        "[observability.probes]",
+    );
+    assert!(
+        wait_log_contains(&srv, "dependency down", REQ),
+        "\n{}",
+        diagnostics(&srv)
+    );
+    let resp = get(observability, "/readyz");
+    assert_eq!(
+        (resp.status(), resp.body_string().as_str()),
+        (503, "pool http: no ready worker\n"),
+        "\n{}",
+        diagnostics(&srv)
+    );
+    std::fs::write(srv.dir.join("http/up.flag"), "").expect("write up.flag");
+    // No request goes to the app port, so only the worker itself can run the boot again.
+    let resp = poll(Duration::from_secs(15), || {
+        let resp = get(observability, "/readyz");
+        (resp.status() == 200).then_some(resp)
+    })
+    .unwrap_or_else(|| {
+        panic!(
+            "the pool is not ready within 15 s after the boot can succeed\n{}",
+            diagnostics(&srv)
+        )
+    });
+    assert_eq!(resp.body_string(), "ok\n");
+}
+
+/// A failed re-boot after the app served shows starting, so the request watchdog skips the worker.
+#[test]
+fn a_failed_reboot_stays_starting() {
+    let ObservedServer { srv, observability } = spawn(
+        "lifecycle/reboot-fails-worker.php",
+        "request_terminate_timeout_secs = 1\nmax_boot_failures = 1",
+        "[observability.metrics]",
+    );
+    let StatusBody { status: code, body } = http_get(srv.addr, "/", REQ).expect("GET /");
+    assert_eq!(
+        (code, body.as_slice()),
+        (200, b"ok".as_slice()),
+        "\n{}",
+        diagnostics(&srv)
+    );
+    assert!(
+        wait_log_contains(&srv, "reboot failed", REQ),
+        "\n{}",
+        diagnostics(&srv)
+    );
+    // The sleep is longer than the 1 s limit plus the 1 s tick of the watchdog.
+    std::thread::sleep(Duration::from_millis(2500));
+    let samples = scrape(observability);
+    assert_eq!(
+        (
+            value(&samples, &workers("starting")),
+            value(&samples, &workers("active"))
+        ),
+        (1, 0),
+        "starting and active\n{samples:#?}\n{}",
+        diagnostics(&srv)
+    );
 }
 
 #[test]
 fn counters_survive_interpreter_recycling() {
-    let (srv, addr) = spawn("lifecycle/metrics-worker.php", "max_requests = 2", METRICS);
+    let ObservedServer { srv, observability } =
+        spawn("lifecycle/metrics-worker.php", "max_requests = 2", METRICS);
     for _ in 0..3 {
-        assert_eq!(http_get(srv.addr, "/", BOOT).unwrap().0, 200);
+        assert_eq!(http_get(srv.addr, "/", BOOT).unwrap().status, 200);
     }
-    until(&srv, addr, |s| s[RESTARTS] >= 1);
+    scrape_until(&srv, observability, "one restart", |s| {
+        value(s, RESTARTS) >= 1
+    });
     for _ in 0..2 {
-        assert_eq!(http_get(srv.addr, "/", BOOT).unwrap().0, 200);
+        assert_eq!(http_get(srv.addr, "/", BOOT).unwrap().status, 200);
     }
-    let values = until(&srv, addr, |s| s[REQUESTS] == 5);
-    assert_eq!(values["rapira_workers_configured{pool=\"http\"}"], 1);
-    assert_eq!(values["rapira_requests_failed_total{pool=\"http\"}"], 0);
-    assert!(
-        values
-            .iter()
-            .any(|(key, &value)| key.starts_with("rapira_build_info{") && value == 1)
-    );
-    assert!(
-        values
-            .keys()
-            .all(|key| !key.starts_with("rapira_worker_exits_")
-                && !key.starts_with("rapira_worker_rss_")
-                && !key.starts_with("rapira_worker_pss_"))
-    );
+    let samples = scrape_until(&srv, observability, "5 requests", |s| {
+        value(s, REQUESTS) == 5
+    });
+    assert_eq!(value(&samples, CONFIGURED), 1);
+    assert_eq!(value(&samples, FAILED), 0);
 }
 
 #[test]
 fn a_shared_queue_counts_each_pending_request_once() {
-    let addr = SocketAddr::from(([127, 0, 0, 1], free_port()));
-    let srv = Spawn::http(Mode::Dispatcher, fixture_path("lifecycle/metrics-worker.php"))
-        .processes(2, 0)
-        .toml(&format!("[observability]\nlisten = \"{addr}\"\n{METRICS}\n[supervisor]\nprocess_control_timeout_secs = 1"))
-        .spawn();
+    let ObservedServer { srv, observability } = spawn_workers(
+        "lifecycle/metrics-worker.php",
+        2,
+        "",
+        &format!("{METRICS}\n[server]\nstop_timeout_secs = 1"),
+    );
     let mut clients = Vec::new();
     for _ in 0..2 {
         let mut client = TcpStream::connect(srv.addr).unwrap();
@@ -197,8 +384,8 @@ fn a_shared_queue_counts_each_pending_request_once() {
             .unwrap();
         clients.push(client);
     }
-    until(&srv, addr, |s| {
-        s["rapira_workers{pool=\"http\",state=\"active\"}"] == 2
+    scrape_until(&srv, observability, "2 active workers", |s| {
+        value(s, &workers("active")) == 2
     });
     for _ in 0..3 {
         let mut client = TcpStream::connect(srv.addr).unwrap();
@@ -207,116 +394,139 @@ fn a_shared_queue_counts_each_pending_request_once() {
             .unwrap();
         clients.push(client);
     }
-    until(&srv, addr, |s| s[QUEUED] == 3);
+    scrape_until(&srv, observability, "3 queued requests", |s| {
+        value(s, QUEUED) == 3
+    });
 }
 
 #[test]
 fn a_failed_reboot_removes_readiness() {
-    let (srv, addr) = spawn("lifecycle/reboot-fails-worker.php", "", METRICS);
-    assert_eq!(http_get(srv.addr, "/", BOOT).unwrap().0, 200);
+    let ObservedServer { srv, observability } = spawn(
+        "lifecycle/reboot-fails-worker.php",
+        "max_boot_failures = 0",
+        METRICS,
+    );
+    assert_eq!(http_get(srv.addr, "/", BOOT).unwrap().status, 200);
     assert!(wait_log_contains(&srv, "reboot failed", BOOT));
-    let values = until(&srv, addr, |s| s[REQUESTS] == 1);
-    assert_eq!(
-        values["rapira_workers{pool=\"http\",state=\"starting\"}"],
-        1
-    );
-    assert_eq!(get(addr, "/readyz").status(), 503);
-    assert_eq!(http_get(srv.addr, "/", BOOT).unwrap().0, 503);
-    let values = until(&srv, addr, |s| s[FAILED] == 1);
-    assert_eq!(values[REQUESTS], 2);
-    assert_eq!(
-        values["rapira_workers{pool=\"http\",state=\"starting\"}"],
-        1
-    );
+    let samples = scrape_until(&srv, observability, "1 request", |s| {
+        value(s, REQUESTS) == 1
+    });
+    assert_eq!(value(&samples, &workers("starting")), 1);
+    assert_eq!(get(observability, "/readyz").status(), 503);
+    assert_eq!(http_get(srv.addr, "/", BOOT).unwrap().status, 503);
+    let samples = scrape_until(&srv, observability, "1 failed request", |s| {
+        value(s, FAILED) == 1
+    });
+    assert_eq!(value(&samples, REQUESTS), 2);
+    assert_eq!(value(&samples, &workers("starting")), 1);
 }
 
 #[test]
 fn full_queue_cancellation_and_timeout_have_distinct_totals() {
-    let (srv, addr) = spawn(
+    let ObservedServer { srv, observability } = spawn(
         "lifecycle/metrics-worker.php",
         "",
-        &format!("{METRICS}\n[supervisor]\nprocess_control_timeout_secs = 1"),
+        &format!("{METRICS}\n[server]\nstop_timeout_secs = 1"),
     );
     let _held = submit(srv.addr, req("/hold")).unwrap();
-    until(&srv, addr, |s| {
-        s["rapira_workers{pool=\"http\",state=\"active\"}"] == 1
+    scrape_until(&srv, observability, "1 active worker", |s| {
+        value(s, &workers("active")) == 1
     });
     let mut queued = Vec::new();
     for _ in 0..1024 {
         queued.push(submit(srv.addr, req("/")).unwrap());
     }
-    until(&srv, addr, |s| s[QUEUED] == 1024);
+    scrape_until(&srv, observability, "1024 queued requests", |s| {
+        value(s, QUEUED) == 1024
+    });
     let cancelled = submit(srv.addr, req("/")).unwrap();
-    until(&srv, addr, |s| s[QUEUED] == 1025);
+    scrape_until(&srv, observability, "1025 queued requests", |s| {
+        value(s, QUEUED) == 1025
+    });
     drop(cancelled);
-    let values = until(&srv, addr, |s| s[QUEUED] == 1024 && s[FULL] == 1);
-    assert_eq!((values[REQUESTS], values[FAILED]), (0, 0));
+    let samples = scrape_until(&srv, observability, "cancelled drop", |s| {
+        value(s, QUEUED) == 1024 && value(s, FULL) == 1
+    });
+    assert_eq!((value(&samples, REQUESTS), value(&samples, FAILED)), (0, 0));
     let mut timed_out = submit(srv.addr, req("/")).unwrap();
     let response =
         drain_resp_deadline(&mut timed_out, Instant::now() + Duration::from_secs(40)).unwrap();
     assert_eq!(response.status(), 503);
-    let values = until(&srv, addr, |s| s[FULL] == 2);
+    let samples = scrape_until(&srv, observability, "2 full rejections", |s| {
+        value(s, FULL) == 2
+    });
     assert_eq!(
-        (values[REQUESTS], values[FAILED], values[QUEUED]),
+        (
+            value(&samples, REQUESTS),
+            value(&samples, FAILED),
+            value(&samples, QUEUED)
+        ),
         (1, 1, 1024)
     );
 }
 
 #[test]
 fn readiness_checks_every_plugin_pool() {
-    let addr = SocketAddr::from(([127, 0, 0, 1], free_port()));
+    let observability = SocketAddr::from(([127, 0, 0, 1], free_port()));
     let srv = Spawn::http(
         Mode::Dispatcher,
         fixture_path("lifecycle/metrics-worker.php"),
     )
     .with_grpc(fixture_path("lifecycle/dependency-boot-worker.php"))
-    .toml(&format!("[observability]\nlisten = \"{addr}\"\n{METRICS}"))
+    .grpc_pool("max_boot_failures = 0")
+    .toml(&format!(
+        "[observability]\nlisten = \"{observability}\"\n{METRICS}"
+    ))
     .spawn();
+    wait_observability(&srv, observability);
     assert!(wait_log_contains(&srv, "dependency down", BOOT));
-    until(&srv, addr, |s| {
-        s["rapira_workers{pool=\"http\",state=\"idle\"}"] == 1
+    scrape_until(&srv, observability, "idle http worker", |s| {
+        value(s, &workers("idle")) == 1
     });
     assert_eq!(
-        get(addr, "/readyz").body_string(),
+        get(observability, "/readyz").body_string(),
         "pool grpc: no ready worker\n"
     );
     std::fs::write(srv.dir.join("grpc/up.flag"), "").unwrap();
-    until(&srv, addr, |s| {
-        s["rapira_workers{pool=\"grpc\",state=\"idle\"}"] == 1
+    scrape_until(&srv, observability, "idle grpc worker", |s| {
+        value(s, r#"rapira_workers{pool="grpc",state="idle"}"#) == 1
     });
-    assert_eq!(get(addr, "/readyz").status(), 200);
+    assert_eq!(get(observability, "/readyz").status(), 200);
 }
 
+/// The HTTP and observability listeners cannot share an address.
 #[test]
-fn observability_keepalive_and_shutdown_are_bounded() {
-    let (mut srv, addr) = spawn(
-        "lifecycle/metrics-worker.php",
+fn an_observability_listener_on_the_http_address_fails_the_boot() {
+    let tcp = SocketAddr::from(([127, 0, 0, 1], free_port()));
+    let Exited { status, log } = Spawn::http(Mode::Dispatcher, fixture_path(HANG))
+        .http_listen(tcp)
+        .toml(&format!(
+            "[observability]\nlisten = \"{tcp}\"\n[observability.metrics]\n"
+        ))
+        .boot_failure();
+    assert_eq!(status.code(), Some(1), "{log}");
+    assert!(log.contains(&format!("bind {tcp}")), "{log}");
+}
+
+/// The held request occupies the only PHP thread. The next two requests wait in the pool queue.
+#[test]
+fn requests_behind_a_held_worker_count_as_queued() {
+    let ObservedServer { srv, observability } = spawn(
+        HANG,
         "",
-        "keepalive_timeout_secs = 1\n[observability.probes]",
+        "[observability.metrics]\n[observability.probes]\n[server]\nstop_timeout_secs = 1",
     );
-    let (status, _) = http_raw(
-        addr,
-        b"GET /livez HTTP/1.1\r\nHost: e2e\r\n\r\n",
-        Duration::from_secs(5),
-    )
-    .unwrap();
-    assert_eq!(status, 200);
-    let _idle = TcpStream::connect(addr).unwrap();
-    srv.stop();
-}
-
-#[test]
-fn observability_bind_failure_stops_boot() {
-    let addr = SocketAddr::from(([127, 0, 0, 1], free_port()));
-    let (status, log) = Spawn::http(
-        Mode::Dispatcher,
-        fixture_path("lifecycle/metrics-worker.php"),
-    )
-    .http_listen(addr)
-    .toml(&format!(
-        "[observability]\nlisten = \"{addr}\"\n[observability.metrics]"
-    ))
-    .boot_failure();
-    assert!(!status.success(), "{log}");
-    assert!(log.contains(&format!("bind {addr}")), "{log}");
+    let addr = srv.addr;
+    // These clients never get an answer. Their threads end when the server stops at the end of the test and the connections close.
+    std::thread::spawn(move || http_get(addr, "/?hang=1", Duration::from_secs(60)));
+    scrape_until(&srv, observability, "an active worker", |s| {
+        value(s, &workers("active")) == 1
+    });
+    assert_eq!(get(observability, "/readyz").status(), 200);
+    for _ in 0..2 {
+        std::thread::spawn(move || http_get(addr, "/", Duration::from_secs(60)));
+    }
+    scrape_until(&srv, observability, "2 queued requests", |s| {
+        value(s, QUEUED) == 2
+    });
 }

@@ -2,10 +2,10 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use http::Method;
-use rapira_sapi::Mode;
+use rapira_config::Mode;
 use serde_json::Value;
-use tests::fixture;
 use tests::grpc::{Conn, ECHO_PATH, Wire};
+use tests::{StatusBody, fixture};
 
 use crate::harness::{Spawn, http_get, listen};
 
@@ -26,7 +26,7 @@ async fn interpreter_state_is_local_to_each_plugin_and_generation() -> anyhow::R
     for (mode, name) in [(Mode::Worker, "Worker"), (Mode::Dispatcher, "Dispatcher")] {
         let mut srv = Spawn::http(mode, fixture("multi_pool/http/http.php"))
             .with_grpc(fixture("multi_pool/grpc/grpc.php"))
-            .processes(2, 2)
+            .workers(2)
             .http_pool("max_requests = 2")
             .grpc_pool("max_requests = 2")
             .spawn();
@@ -37,7 +37,8 @@ async fn interpreter_state_is_local_to_each_plugin_and_generation() -> anyhow::R
                 let mut tokens = BTreeSet::new();
                 for request in 0..12 {
                     let input = format!("/?producer={producer}&request={request}");
-                    let (status, body) = http_get(addr, &input, Duration::from_secs(10)).unwrap();
+                    let StatusBody { status, body } =
+                        http_get(addr, &input, Duration::from_secs(10)).unwrap();
                     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
                     tokens.insert(check(&body, "http", name, &input));
                 }

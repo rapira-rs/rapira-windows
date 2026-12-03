@@ -1,14 +1,15 @@
 use std::time::{Duration, Instant};
 
-use rapira_sapi::Mode;
-use tests::fixture;
+use rapira_config::Mode;
+use tests::{StatusBody, fixture};
 
 use super::harness::{
-    Conn, Spawn, assert_exit_code, diagnostics, http_get, send_ctrl_break, wait_log_contains,
+    Conn, Spawn, assert_exit_code, diagnostics, http_get, send_ctrl_break, toml_string,
+    wait_log_contains,
 };
 
 const T: Duration = Duration::from_secs(10);
-const DRAINING: &str = "shutdown requested; draining plugins";
+const DRAINING: &str = "stopping server";
 
 #[test]
 fn servers_have_separate_opcode_caches() {
@@ -21,26 +22,38 @@ fn servers_have_separate_opcode_caches() {
     };
     let first = spawn();
     let response = http_get(first.addr, "/compile", T).unwrap();
-    if response.1 == b"skip" {
+    if response.body == b"skip" {
         tests::assert_skip_allowed("opcache");
         return;
     }
-    assert_eq!(response, (200, b"cached".to_vec()));
+    assert_eq!(
+        response,
+        StatusBody {
+            status: 200,
+            body: b"cached".to_vec()
+        }
+    );
     let second = spawn();
     assert_eq!(
         http_get(second.addr, "/", T).unwrap(),
-        (200, b"missing".to_vec())
+        StatusBody {
+            status: 200,
+            body: b"missing".to_vec()
+        }
     );
     assert_eq!(
         http_get(first.addr, "/", T).unwrap(),
-        (200, b"cached".to_vec())
+        StatusBody {
+            status: 200,
+            body: b"cached".to_vec()
+        }
     );
 }
 
 fn server(budget: u64) -> super::harness::Server {
     Spawn::http(Mode::Worker, fixture("windows_lifecycle/http.php"))
         .toml(&format!(
-            "[supervisor]\nprocess_control_timeout_secs = {budget}\npidfile = 'server.pid'"
+            "[server]\nstop_timeout_secs = {budget}\npidfile = 'server.pid'"
         ))
         .spawn()
 }
@@ -59,11 +72,11 @@ fn a_blocked_native_call_exits_within_the_shutdown_budget() {
     let start = Instant::now();
     send_ctrl_break(srv.pid());
     let status = srv.wait_exit(Duration::from_secs(5));
-    assert_exit_code(status, 1, &srv);
+    assert_exit_code(status, 0, &srv);
     assert!(start.elapsed() < Duration::from_secs(5));
     assert!(
-        srv.dir.join("server.pid").is_file(),
-        "forced termination leaves the pidfile"
+        !srv.dir.join("server.pid").exists(),
+        "forced termination removes the pidfile"
     );
 }
 
@@ -88,7 +101,10 @@ fn a_second_ctrl_break_forces_exit_during_drain_and_php_join() {
         let _conn = if case.join {
             assert_eq!(
                 http_get(srv.addr, "/?join=1", T).unwrap(),
-                (200, b"done".to_vec())
+                StatusBody {
+                    status: 200,
+                    body: b"done".to_vec()
+                }
             );
             assert!(wait_log_contains(&srv, "lifecycle-join-blocked", T));
             None
@@ -112,7 +128,7 @@ fn a_second_ctrl_break_forces_exit_during_drain_and_php_join() {
         send_ctrl_break(srv.pid());
         let status = srv.wait_exit(Duration::from_secs(3));
         assert_exit_code(status, 130, &srv);
-        assert!(srv.dir.join("server.pid").is_file());
+        assert!(!srv.dir.join("server.pid").exists());
     }
 }
 
@@ -124,14 +140,20 @@ fn clean_shutdown_finishes_the_response_and_removes_the_locked_pidfile() {
         std::fs::read_to_string(&pidfile).unwrap().trim(),
         srv.pid().to_string()
     );
-    let (status, log) = Spawn::http(Mode::Worker, fixture("windows_lifecycle/http.php"))
-        .toml(&format!("[supervisor]\npidfile = '{}'", pidfile.display()))
+    let exited = Spawn::http(Mode::Worker, fixture("windows_lifecycle/http.php"))
+        .toml(&format!(
+            "[server]\npidfile = {}",
+            toml_string(&pidfile.display().to_string())
+        ))
         .boot_failure();
-    assert_eq!(status.code(), Some(1), "{log}");
+    assert_eq!(exited.status.code(), Some(1), "{}", exited.log);
     assert!(pidfile.is_file());
     assert_eq!(
         http_get(srv.addr, "/", T).unwrap(),
-        (200, b"ready".to_vec())
+        StatusBody {
+            status: 200,
+            body: b"ready".to_vec()
+        }
     );
     let mut conn = Conn::open(srv.addr, T).unwrap();
     conn.send(b"GET /?drain=1 HTTP/1.1\r\nHost: e2e\r\n\r\n")
@@ -140,7 +162,7 @@ fn clean_shutdown_finishes_the_response_and_removes_the_locked_pidfile() {
     send_ctrl_break(srv.pid());
     assert!(wait_log_contains(&srv, DRAINING, T));
     std::fs::write(srv.dir.join("http/release-drain"), b"go").unwrap();
-    assert_eq!(conn.read_head(T).unwrap().0, 200);
+    assert_eq!(conn.read_head(T).unwrap().status, 200);
     assert_eq!(conn.read_n(8, T).unwrap(), b"finished");
     let status = srv.wait_exit(T);
     assert_exit_code(status, 0, &srv);

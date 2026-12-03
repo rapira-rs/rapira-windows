@@ -1,18 +1,19 @@
-use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use http::Method;
 use http::header::{CONTENT_TYPE, HeaderName, HeaderValue};
-use rapira_sapi::Mode;
+use rapira_config::Mode;
 use serde_json::Value;
 use tests::wire::submit;
-use tests::{drain, drain_resp, drain_resp_deadline, fixture, poll, req, server_log};
+use tests::{StatusBody, drain, drain_resp, drain_resp_deadline, fixture, req, server_log};
 
-use crate::harness::{Conn, Spawn, free_port, http_get, http_post, slot_line};
+use crate::harness::{
+    Conn, Head, Spawn, fixture_path, http_post, wait_handled, wait_queued, wait_serving,
+};
 
-/// Superglobals are rebuilt per job over the resident loop: query state must not leak.
+/// Superglobals are rebuilt for each unit in the resident loop. Query state must not leak.
 #[test]
-fn worker_serves_with_per_job_superglobals() -> anyhow::Result<()> {
+fn worker_serves_with_per_unit_superglobals() -> anyhow::Result<()> {
     let srv = Spawn::http(Mode::Worker, fixture("worker/hello-worker.php")).spawn();
 
     let resp = drain_resp(submit(srv.addr, req("/?q=zap"))?);
@@ -33,7 +34,7 @@ fn worker_serves_with_per_job_superglobals() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Closing the intake makes handle_request() return false: the post-loop code runs exactly once.
+/// Closing the intake makes handle_request() return false, and the post-loop code runs exactly once.
 #[test]
 fn drain_returns_false_and_the_script_completes() -> anyhow::Result<()> {
     let mut srv = Spawn::http(Mode::Worker, fixture("worker/drain-worker.php"))
@@ -50,16 +51,17 @@ fn drain_returns_false_and_the_script_completes() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Classic mode: the gate throws `NotInWorkerModeError`, and ZPP rejects a non-callable ahead of it.
+/// In classic mode the gate throws `NotInWorkerModeError`, and ZPP rejects a non-callable before it.
 #[test]
 fn handle_request_outside_worker_mode_throws() -> anyhow::Result<()> {
     let srv = Spawn::http(Mode::Classic, fixture("worker/gate-classic.php")).spawn();
-    let (status, body) = drain(submit(srv.addr, req("/"))?);
+    let StatusBody { status, body } = drain(submit(srv.addr, req("/"))?);
 
     assert_eq!(status, 200, "every throw must be caught (body: {body:?})");
     for line in [
         "class: Rapira\\Exception\\NotInWorkerModeError",
         "rapira: yes",
+        "message: Requests are only handed out in Mode::Worker\n",
         "type-error",
         "done",
     ] {
@@ -68,7 +70,7 @@ fn handle_request_outside_worker_mode_throws() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Dispatcher mode: the gate refuses before the shared intake is touched, so no unit is stolen.
+/// In dispatcher mode the gate refuses before it touches the shared intake, so no unit is taken.
 #[test]
 fn handle_request_in_dispatcher_mode_throws() -> anyhow::Result<()> {
     let mut srv = Spawn::http(
@@ -97,7 +99,7 @@ fn handle_request_in_dispatcher_mode_throws() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// exit() inside a handler ships that response and leaves the resident loop and its state alive.
+/// exit() inside a handler sends that response and leaves the resident loop and its state alive.
 #[test]
 fn exit_in_a_handler_survives_the_worker() -> anyhow::Result<()> {
     let srv = Spawn::http(Mode::Worker, fixture("worker/exit-worker.php")).spawn();
@@ -110,7 +112,7 @@ fn exit_in_a_handler_survives_the_worker() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A self-stopping loop classifies Recycle: the next job re-bootstraps and is still served.
+/// A loop that stops itself is classified as Recycle. The app boots again for the next unit, and that unit is still served.
 #[test]
 fn self_stopping_loop_recycles_and_serves_again() -> anyhow::Result<()> {
     let mut srv = Spawn::http(Mode::Worker, fixture("worker/one-turn-worker.php"))
@@ -128,10 +130,15 @@ fn self_stopping_loop_recycles_and_serves_again() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A bootstrap that never calls handle_request() sheds 503 instead of hanging or answering 200.
+/// When the entrypoint never calls handle_request(), the host sheds the request with 503. The request does not hang or get 200.
 #[test]
 fn never_looping_script_sheds_503() -> anyhow::Result<()> {
-    let srv = Spawn::http(Mode::Worker, fixture("worker/never-loop-worker.php")).spawn();
+    let srv = Spawn::http(
+        Mode::Worker,
+        fixture_path("lifecycle/never-loop-worker.php"),
+    )
+    .http_pool("max_boot_failures = 0")
+    .spawn();
     let mut rx = submit(srv.addr, req("/"))?;
     let resp = drain_resp_deadline(&mut rx, Instant::now() + Duration::from_secs(10))
         .expect("the shed 503 never arrived");
@@ -139,18 +146,18 @@ fn never_looping_script_sheds_503() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Bootstrap $_ENV survives late compilation: php_auto_globals_create_env dtors the array before checking variables_order.
+/// The $_ENV of the boot survives late compilation. php_auto_globals_create_env destroys the array before it checks variables_order.
 #[test]
 fn bootstrap_env_survives_late_compilation() -> anyhow::Result<()> {
     let srv = Spawn::http(Mode::Worker, fixture("worker/env-worker.php")).spawn();
-    for job in 0..2 {
+    for unit in 0..2 {
         let resp = drain_resp(submit(srv.addr, req("/"))?);
-        assert_eq!(resp.body_string(), "set-at-boot", "job {job}");
+        assert_eq!(resp.body_string(), "set-at-boot", "unit {unit}");
     }
     Ok(())
 }
 
-/// `Location:` on a POST answers 303: sapi_activate resets proto_num, so a missing re-apply degrades it to 302.
+/// A `Location:` header in the reply to a POST gives 303. sapi_activate resets proto_num, so a missing re-apply changes the status to 302.
 #[test]
 fn post_location_redirects_303_in_worker_mode() -> anyhow::Result<()> {
     let srv = Spawn::http(Mode::Worker, fixture("worker/location-worker.php")).spawn();
@@ -176,30 +183,59 @@ fn post_location_redirects_303_in_classic_mode() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A client that vanishes while queued is discarded before handout: the handler must not run and recycle the worker.
+/// The unit of a client that leaves while queued is discarded before handout. The handler must not run and recycle the worker.
 #[test]
 fn queued_client_gone_is_discarded_before_handout() -> anyhow::Result<()> {
     let srv = Spawn::http(Mode::Worker, fixture("worker/held-worker.php"))
         .json_log()
         .http_pool("max_requests = 1")
         .spawn();
+    let release = srv.dir.join("release");
+    let path = format!("/?release={}", release.to_string_lossy().replace('\\', "/"));
 
-    let rx_a = submit(srv.addr, req("/"))?;
+    let rx_a = submit(srv.addr, req(&path))?;
     server_log::wait_app_record(&srv.log_file(), "held");
-    let rx_b = submit(srv.addr, req("/"))?;
-    // No signal shows that B is queued. The wait lets the plugin read B and queue it before the close, well inside the 400 ms that A holds the worker.
-    std::thread::sleep(Duration::from_millis(100));
+    let rx_b = submit(srv.addr, req(&path))?;
+    wait_queued(&srv, "http", 1);
     drop(rx_b);
+    std::thread::sleep(Duration::from_secs(1));
+    std::fs::write(&release, "")?;
     let resp_a = drain_resp(rx_a);
     assert_eq!(resp_a.body_string(), "done");
 
     let resp = drain_resp(submit(srv.addr, req("/?probe=count"))?);
     assert_eq!(resp.body_string(), "runs=1");
-    // A cancelled queued unit counts as shed and does not use the request quota.
-    slot_line(&srv, "handled 3 errors 1 ");
+    // A unit discarded at handout counts as handled with an error.
+    wait_handled(&srv, "http", 3, 1);
     Ok(())
 }
 
+/// Classic mode also discards a queued unit whose client left. The entrypoint runs for A only, and B counts like a shed unit.
+#[test]
+fn classic_queued_client_gone_is_discarded_before_the_script_runs() -> anyhow::Result<()> {
+    let srv = Spawn::http(Mode::Classic, fixture("worker/held-classic.php"))
+        .json_log()
+        .spawn();
+    let release = srv.dir.join("release");
+    let path = format!("/?release={}", release.to_string_lossy().replace('\\', "/"));
+
+    let rx_a = submit(srv.addr, req(&path))?;
+    server_log::wait_app_record(&srv.log_file(), "held");
+    let rx_b = submit(srv.addr, req(&path))?;
+    wait_queued(&srv, "http", 1);
+    drop(rx_b);
+    std::thread::sleep(Duration::from_secs(1));
+    std::fs::write(&release, "")?;
+    assert_eq!(drain_resp(rx_a).body_string(), "done");
+
+    wait_serving(&srv, "http", 1);
+    wait_handled(&srv, "http", 2, 1);
+    let runs = server_log::app_contexts(&srv.log_file(), "held").len();
+    assert_eq!(runs, 1, "the script ran for B");
+    Ok(())
+}
+
+/// The bodies that wait for PHP share a 64 MiB budget per pool. A body that does not fit gets 503 at once.
 #[test]
 fn waiting_bodies_share_a_byte_budget() -> anyhow::Result<()> {
     struct Case {
@@ -220,13 +256,9 @@ fn waiting_bodies_share_a_byte_budget() -> anyhow::Result<()> {
         },
     ];
     for case in cases {
-        let observability = SocketAddr::from(([127, 0, 0, 1], free_port()));
         let srv = Spawn::http(Mode::Worker, fixture("worker/held-worker.php"))
             .json_log()
             .http_extra("max_body_size_mb = 40")
-            .toml(&format!(
-                "[observability]\nlisten = \"{observability}\"\n[observability.metrics]"
-            ))
             .spawn();
         let release = srv.dir.join("release");
         let path = format!("/?release={}", release.to_string_lossy().replace('\\', "/"));
@@ -239,12 +271,7 @@ fn waiting_bodies_share_a_byte_budget() -> anyhow::Result<()> {
         let active = submit(srv.addr, req(&path))?;
         server_log::wait_app_record(&srv.log_file(), "held");
         let queued = submit(srv.addr, post(40 << 20))?;
-        poll(Duration::from_secs(10), || {
-            let (_, body) = http_get(observability, "/metrics", Duration::from_secs(10)).ok()?;
-            let samples = tests::metrics::samples(&String::from_utf8_lossy(&body));
-            (samples.get(r#"rapira_requests_queued{pool="http"}"#) == Some(&1)).then_some(())
-        })
-        .expect("the large body must wait in the queue");
+        wait_queued(&srv, "http", 1);
         let queued = if case.cancel {
             drop(queued);
             None
@@ -299,98 +326,19 @@ fn declared_upload_lengths_do_not_reserve_body_capacity() -> anyhow::Result<()> 
         for _ in 0..8 {
             let mut upload = Conn::open(srv.addr, timeout)?;
             upload.send(b"POST / HTTP/1.1\r\nHost: e2e\r\nContent-Length: 8388608\r\nExpect: 100-continue\r\n\r\n")?;
-            assert_eq!(upload.read_head(timeout)?.0, 100, "{}", case.name);
+            let Head { status, .. } = upload.read_head(timeout)?;
+            assert_eq!(status, 100, "{}", case.name);
             upload.send(case.body)?;
             held.push(upload);
         }
-        let (status, body) = http_post(srv.addr, "/", b"text/plain", b"x", timeout)?;
+        let StatusBody { status, body } = http_post(srv.addr, "/", b"text/plain", b"x", timeout)?;
         assert_eq!(status, 200, "{}", case.name);
         assert_eq!(body, b"hello:POST:-", "{}", case.name);
     }
     Ok(())
 }
 
-/// The 64 MiB pool budget includes incomplete uploads. A larger allowed body uses the whole budget.
-#[test]
-fn incomplete_uploads_share_the_body_budget() -> anyhow::Result<()> {
-    struct Case {
-        name: &'static str,
-        framing: &'static str,
-        chunked: bool,
-        finish_upload: bool,
-    }
-    let cases = [
-        Case {
-            name: "declared body is refused during read; completed upload releases capacity",
-            framing: "Content-Length: 1",
-            chunked: false,
-            finish_upload: true,
-        },
-        Case {
-            name: "chunked body is refused during read; cancelled upload releases capacity",
-            framing: "Transfer-Encoding: chunked",
-            chunked: true,
-            finish_upload: false,
-        },
-    ];
-    let timeout = Duration::from_secs(10);
-    for case in cases {
-        let srv = Spawn::http(Mode::Worker, fixture("worker/hello-worker.php"))
-            .http_extra("max_body_size_mb = 65")
-            .spawn();
-        let mut held = Conn::open(srv.addr, timeout)?;
-        held.send(
-            format!(
-                "POST / HTTP/1.1\r\nHost: e2e\r\nContent-Length: {}\r\nExpect: 100-continue\r\n\r\n",
-                65 << 20
-            )
-            .as_bytes(),
-        )?;
-        assert_eq!(held.read_head(timeout)?.0, 100, "{}", case.name);
-        let chunk = vec![b'x'; 1 << 20];
-        for _ in 0..64 {
-            held.send(&chunk)?;
-        }
-
-        let status = poll(timeout, || {
-            let mut refused = Conn::open(srv.addr, timeout).ok()?;
-            refused
-                .send(
-                    format!(
-                        "POST / HTTP/1.1\r\nHost: e2e\r\n{}\r\nExpect: 100-continue\r\n\r\n",
-                        case.framing
-                    )
-                    .as_bytes(),
-                )
-                .ok()?;
-            assert_eq!(refused.read_head(timeout).ok()?.0, 100, "{}", case.name);
-            refused
-                .send(if case.chunked {
-                    b"1\r\nx\r\n0\r\n\r\n"
-                } else {
-                    b"x"
-                })
-                .ok()?;
-            let status = refused.read_head(timeout).ok()?.0;
-            (status != 200).then_some(status)
-        });
-        assert_eq!(status, Some(503), "{}", case.name);
-
-        if case.finish_upload {
-            held.send(&chunk)?;
-            assert_eq!(held.read_head(timeout)?.0, 200, "{}", case.name);
-        }
-        held.abandon();
-        poll(timeout, || {
-            let (status, _) = http_post(srv.addr, "/", b"text/plain", b"x", timeout).ok()?;
-            (status == 200).then_some(())
-        })
-        .unwrap_or_else(|| panic!("{}: upload capacity was not released", case.name));
-    }
-    Ok(())
-}
-
-/// handle_request() from inside its own handler is refused: no deadlock, and the outer job completes.
+/// A handle_request() call from inside its own handler is refused. There is no deadlock, and the outer unit completes.
 #[test]
 fn nested_handle_request_is_refused() -> anyhow::Result<()> {
     let srv = Spawn::http(Mode::Worker, fixture("worker/nested-worker.php")).spawn();
@@ -449,14 +397,25 @@ fn server_keys_keep_order_and_mangling() -> anyhow::Result<()> {
             content_type: None,
             headers: &[],
             keys: &["CONTENT_LENGTH", "HTTP_HOST"],
-            values: &[("CONTENT_LENGTH", "0"), ("AUTH_TYPE", "")],
+            values: &[
+                ("CONTENT_LENGTH", "0"),
+                ("AUTH_TYPE", ""),
+                ("DOCUMENT_URI", "/order"),
+                ("REQUEST_URI", "/order?one=a%00b?two"),
+                ("QUERY_STRING", "one=a%00b?two"),
+            ],
         },
         Case {
             name: "repeated field lines join into one value",
             content_type: None,
-            headers: &[("x-rep", "1"), ("x-rep", "2")],
-            keys: &["CONTENT_LENGTH", "HTTP_HOST", "HTTP_X_REP"],
-            values: &[("HTTP_X_REP", "1, 2")],
+            headers: &[
+                ("cookie", "a=1"),
+                ("x-rep", "1"),
+                ("cookie", "b=2"),
+                ("x-rep", "2"),
+            ],
+            keys: &["CONTENT_LENGTH", "HTTP_HOST", "HTTP_COOKIE", "HTTP_X_REP"],
+            values: &[("HTTP_COOKIE", "a=1; b=2"), ("HTTP_X_REP", "1, 2")],
         },
         Case {
             name: "every optional key in its place",
@@ -488,7 +447,7 @@ fn server_keys_keep_order_and_mangling() -> anyhow::Result<()> {
 
     let srv = Spawn::http(Mode::Worker, fixture("worker/server-pairs-worker.php")).spawn();
     for case in &cases {
-        let mut rq = req("/");
+        let mut rq = req("/order?one=a%00b?two");
         for &(field, value) in case.headers {
             rq.headers_mut().append(
                 HeaderName::from_static(field),

@@ -1,9 +1,9 @@
-use rapira_sapi::Mode;
+use rapira_config::Mode;
 use tests::{fixture, server_log};
 
 use crate::harness::{BOOT, Spawn, diagnostics, wait_log_contains};
 
-// Expected values come from the Rapira\Grpc contract classes, and the Metadata messages from the userland body of its constructor.
+// Expected values come from the Rapira\Grpc contract classes, and the Metadata messages from the PHP body of its constructor.
 const CASES: &[(&str, &str)] = &[
     (
         "metadata rejects an empty key",
@@ -63,20 +63,39 @@ const CASES: &[(&str, &str)] = &[
     ("count() counts keys", "2"),
     ("getIterator() walks the entries", "x-a,x-b-bin"),
     (
-        "protocol lists supported transports",
-        "grpc,grpc-web,connect",
-    ),
-    (
         "method kind axes",
         "unary:00 server-streaming:01 client-streaming:10 bidi-streaming:11",
     ),
+    (
+        "protocol cases",
+        "Grpc:grpc GrpcWeb:grpc-web Connect:connect Rest:rest",
+    ),
     ("grpc exception carries its status", "NotFound|nf|nf|0"),
     ("grpc exception subclass calls the parent", "Aborted"),
+    (
+        "error detail keeps its pair",
+        "type.googleapis.com/google.rpc.RetryInfo|v",
+    ),
+    ("status keeps its triple", "NotFound|nf|t"),
+    (
+        "method info keeps its four values",
+        "m|in|out|server-streaming",
+    ),
+    ("service info keeps its methods", "s|2"),
     ("status needs its constructor", "ReflectionException"),
     ("metadata needs its constructor", "ReflectionException"),
+    ("dispatcher needs the host", "ReflectionException"),
+    (
+        "HeadersAlreadyCommittedError is an Error and a RapiraThrowable",
+        "Error|true",
+    ),
     (
         "context rejects a remote that is not an address",
         "TypeError",
+    ),
+    (
+        "context keeps its seven values",
+        "rapira.test.v1.EchoService/Echo|2|2.5|203.0.113.7|NULL|grpc-web|1722700000.25",
     ),
     ("context keeps a null tls", "NULL"),
 ];
@@ -87,7 +106,7 @@ fn value_types_follow_the_contract() {
     let mut srv = Spawn::http(Mode::Dispatcher, fixture("grpc/values.php"))
         .json_log()
         .spawn();
-    // The worker runs the script once when it starts. The stop comes after the last case of the script, so the log holds every record.
+    // The worker runs the entrypoint once when it starts. The stop comes after the last case, so the log holds every record.
     let last = "context keeps a null tls";
     assert!(
         wait_log_contains(&srv, last, BOOT),

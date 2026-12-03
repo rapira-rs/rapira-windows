@@ -12,5 +12,3 @@ pdo_pgsql
 ffi
 gettext
 intl
-igbinary
-redis

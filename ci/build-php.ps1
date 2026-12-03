@@ -12,6 +12,12 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'build-common.ps1')
 
+if ($PhpVersion -notmatch '^8\.(4|5|6)\.\d+$') {
+    throw "Unsupported PHP version '$PhpVersion'; expected an exact 8.4.x, 8.5.x, or 8.6.x version."
+}
+$isPhp84 = $PhpVersion.StartsWith('8.4.', [StringComparison]::Ordinal)
+$isPhp86 = $PhpVersion.StartsWith('8.6.', [StringComparison]::Ordinal)
+
 $requiredModules = @(
     'bcmath',
     'calendar',
@@ -39,12 +45,11 @@ $requiredModules = @(
 )
 $requiredExtensionModules = @(Get-Content (Join-Path $PSScriptRoot 'windows-extensions.txt') |
     ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -notmatch '^#' })
+if (-not $isPhp86) {
+    $requiredExtensionModules += 'igbinary'
+}
 $requiredModules += $requiredExtensionModules
 $requiredExtensions = (($requiredModules | ForEach-Object { $_.ToLowerInvariant().Replace('zend opcache', 'opcache') } | Sort-Object -Unique) -join ',')
-
-if ($PhpVersion -notmatch '^8\.(4|5)\.\d+$') {
-    throw "Unsupported PHP version '$PhpVersion'; expected an exact 8.4.x or 8.5.x version."
-}
 if ($SourceSha256 -notmatch '^[0-9a-fA-F]{64}$') {
     throw 'SourceSha256 is not a SHA256 digest.'
 }
@@ -317,7 +322,7 @@ Get-VerifiedSource -Uri $sourceUri -Path $sourceArchive -ExpectedSha256 $SourceS
 
 $workRoot = Join-Path $workParent "$PhpVersion-$($architecture.Name)-$([Guid]::NewGuid().ToString('N'))"
 $extractRoot = Join-Path $workRoot 'extract'
-$dependencyRoot = if ($architecture.Name -eq 'arm64') {
+$dependencyRoot = if ($architecture.Name -eq 'arm64' -and -not $isPhp86) {
     Join-Path $tempRoot 'rapira-php-dependencies\arm64'
 } else {
     Join-Path $workRoot 'dependencies'
@@ -327,11 +332,14 @@ New-Item -ItemType Directory -Path $extractRoot, $dependencyRoot, $stageRoot -Fo
 $buildSucceeded = $false
 
 try {
-    if ($architecture.Name -eq 'x86_64') {
-        $dependencies = Get-Content (Join-Path $PSScriptRoot 'php-dependencies-x64.json') -Raw | ConvertFrom-Json -AsHashtable
+    if ($isPhp86 -or $architecture.Name -eq 'x86_64') {
+        $depSeries = if ($isPhp86) { 'vs18' } else { 'vs17' }
+        $vsArch = if ($architecture.Name -eq 'arm64') { 'arm64' } else { 'x64' }
+        $manifestName = if ($isPhp86) { "php-dependencies-vs18-$vsArch.json" } else { 'php-dependencies-x64.json' }
+        $dependencies = Get-Content (Join-Path $PSScriptRoot $manifestName) -Raw | ConvertFrom-Json -AsHashtable
         foreach ($entry in $dependencies.GetEnumerator()) {
             $archive = Join-Path $archiveDirectory $entry.Key
-            Get-VerifiedSource -Uri "https://downloads.php.net/~windows/php-sdk/deps/vs17/x64/$($entry.Key)" -Path $archive -ExpectedSha256 $entry.Value
+            Get-VerifiedSource -Uri "https://downloads.php.net/~windows/php-sdk/deps/$depSeries/$vsArch/$($entry.Key)" -Path $archive -ExpectedSha256 $entry.Value
             & $nativeTar -xf $archive -C $dependencyRoot
             if ($LASTEXITCODE) { throw "Cannot extract $archive" }
         }
@@ -349,7 +357,11 @@ try {
         throw "PHP source archive did not contain 'php-$PhpVersion'."
     }
 
-    $extensions = Get-Content (Join-Path $PSScriptRoot 'php-extensions.json') -Raw | ConvertFrom-Json -AsHashtable
+    $extensions = if ($isPhp86) {
+        @{}
+    } else {
+        Get-Content (Join-Path $PSScriptRoot 'php-extensions.json') -Raw | ConvertFrom-Json -AsHashtable
+    }
     foreach ($entry in $extensions.GetEnumerator()) {
         $stem = "$($entry.Key)-$($entry.Value.version)"
         $archive = Join-Path $archiveDirectory "$stem.tgz"
@@ -371,7 +383,7 @@ try {
     $checkFunctionWithBypass = $checkFunction + $newline + $tab + 'return;'
     Replace-RequiredText -Path $confUtils -Before $checkFunction -After $checkFunctionWithBypass -Description 'binary tools SDK bypass'
 
-    if ($PhpVersion.StartsWith('8.4.', [StringComparison]::Ordinal)) {
+    if ($isPhp84) {
         $exifBefore = @(
             "if(PHP_EXIF != 'no')",
             '{',
@@ -394,12 +406,13 @@ try {
     }
 
     if ($architecture.Name -eq 'arm64') {
-        Replace-RequiredText (Join-Path $sourceRoot 'ext\ffi\config.w32') `
-            '/DZEND_ENABLE_STATIC_TSRMLS_CACHE=1' '/DZEND_ENABLE_STATIC_TSRMLS_CACHE=1 /DFFI_STATIC_BUILD' 'static ARM64 libffi linkage'
+        if (-not $isPhp86) {
+            Replace-RequiredText (Join-Path $sourceRoot 'ext\ffi\config.w32') `
+                '/DZEND_ENABLE_STATIC_TSRMLS_CACHE=1' '/DZEND_ENABLE_STATIC_TSRMLS_CACHE=1 /DFFI_STATIC_BUILD' 'static ARM64 libffi linkage'
+        }
         # The ARM64 OpenSSL target does not use the Applink adapter.
         # https://docs.openssl.org/3.5/man3/OPENSSL_Applink/
-        # PHP 8.4 and 8.5 only. Do not apply this patch to PHP master.
-        # Remove this patch when PHP 8.6 is released.
+        # PHP 8.4, 8.5, and 8.6 still include openssl/applink.c in php_cli.c.
         Replace-RequiredText (Join-Path $sourceRoot 'sapi\cli\php_cli.c') `
             '#if defined(PHP_WIN32) && defined(HAVE_OPENSSL_EXT)' `
             '#if defined(PHP_WIN32) && defined(HAVE_OPENSSL_EXT) && !defined(_M_ARM64)' 'ARM64 OpenSSL CLI include'
@@ -425,12 +438,12 @@ try {
     Replace-RequiredText -Path $configureJs -Before ($tab + $tab + "ERROR('sed is required')") -After ($tab + $tab + "DEFINE('SED', '')") -Description 'missing sed fallback'
     Replace-RequiredText -Path $configureJs -Before ($tab + $tab + "ERROR('re2c is required')") -After ($tab + $tab + "DEFINE('RE2C', '')") -Description 'missing re2c fallback'
 
-    if ($PhpVersion.StartsWith('8.5.', [StringComparison]::Ordinal) -and $architecture.Name -eq 'arm64') {
+    if (-not $isPhp84 -and $architecture.Name -eq 'arm64') {
         $before = '#elif defined(__aarch64__) || defined(_M_ARM64)'
         $after = '#elif (defined(__aarch64__) || defined(_M_ARM64)) && !defined(_MSC_VER)'
-        Replace-RequiredText -Path (Join-Path $sourceRoot 'Zend\zend_simd.h') -Before $before -After $after -Description 'PHP 8.5 MSVC ARM64 SIMD fallback'
+        Replace-RequiredText -Path (Join-Path $sourceRoot 'Zend\zend_simd.h') -Before $before -After $after -Description 'MSVC ARM64 SIMD fallback'
         Replace-RequiredText (Join-Path $sourceRoot 'ext\bcmath\libbcmath\src\xsse.h') `
-            '#ifndef XSSE_H' '#if !defined(XSSE_H) && !(defined(_MSC_VER) && defined(_M_ARM64))' 'PHP 8.5 MSVC ARM64 BCMath fallback'
+            '#ifndef XSSE_H' '#if !defined(XSSE_H) && !(defined(_MSC_VER) && defined(_M_ARM64))' 'MSVC ARM64 BCMath fallback'
     }
 
     Invoke-Batch -NativeCmd $nativeCmd -WorkingDirectory $workRoot -Name 'tool-probe' -Lines @(
@@ -463,8 +476,11 @@ try {
     if (@($configureFlags | Where-Object { $_ -eq '--with-php-build={PHP_BUILD}' }).Count -ne 1) {
         throw "Expected one --with-php-build={PHP_BUILD} entry in '$flagFile'."
     }
-    if ($PhpVersion.StartsWith('8.5.', [StringComparison]::Ordinal)) {
+    if (-not $isPhp84) {
         $configureFlags = @($configureFlags | Where-Object { $_ -ne '--enable-opcache' })
+    }
+    if (-not $isPhp86) {
+        $configureFlags += '--enable-igbinary=shared'
     }
     $quotedFlags = $configureFlags |
         ForEach-Object { '"' + $_.Replace('{PHP_BUILD}', '%RAPIRA_PHP_BUILD%') + '"' }

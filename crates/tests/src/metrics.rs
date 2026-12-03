@@ -1,7 +1,8 @@
-//! Read Prometheus samples from the observability endpoint.
+//! A reader for the Prometheus text format of the `[observability.metrics]` endpoint.
 
 use std::collections::BTreeMap;
 
+/// The samples of `text`, keyed by the series as the endpoint writes it, for example `rapira_workers{pool="http",state="idle"}`. Comment lines are skipped.
 pub fn samples(text: &str) -> BTreeMap<String, u64> {
     text.lines()
         .filter(|line| !line.is_empty() && !line.starts_with('#'))

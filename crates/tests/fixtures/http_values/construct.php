@@ -14,6 +14,10 @@ $tls = new Tls('TLSv1.3', 'TLS_AES_128_GCM_SHA256', 'h2', 'example.test', null, 
 echo 'tls-class: ', $tls::class, "\n";
 $field = new FormField('note', 'hello', ['content-type' => ['text/plain']]);
 $file = new UploadedFile('avatar', 'me.png', 'image/png', [], '/tmp/spool-1', 512);
+$untyped = new UploadedFile('blob', 'a.bin', null, [], '/tmp/spool-2', 0);
+echo 'media-type=', var_export($untyped->clientMediaType, true), "\n";
+$unix = new UnixAddress('/run/x.sock');
+echo 'unix-path=', $unix->path, "\n";
 $body = new Multipart([$field], [$file]);
 
 $req = new Request(
@@ -38,7 +42,7 @@ echo $req->body->files[0]->clientFilename, ' ', $req->body->files[0]->size, "\n"
 echo $req->tls->negotiatedProtocol, ' ', var_export($req->tls->certSerial, true), "\n";
 echo $req->authority, ' ', $req->receivedAt, "\n";
 
-// tls: null is a legal Request (plain-HTTP listener) - must construct, not crash.
+// A null tls is legal for a Request from a plain-HTTP listener, so the constructor must accept it and not crash.
 $plain = new Request('GET', '/', '/', null, 'HTTP/1.1', [], '', $remote, $server, null, 1.0);
 echo 'tls-null: ', var_export($plain->tls, true), "\n";
 
@@ -49,7 +53,7 @@ try {
     echo "readonly: enforced\n";
 }
 
-// the arity rejection is what proves the constructor exists at all
+// the arity error proves that the constructor exists
 try {
     new Request('GET');
     echo "partial accepted\n";
@@ -60,8 +64,8 @@ try {
 try {
     new Request('GET', '/', '/', null, 'HTTP/1.1', [], '', 'nope', $server, null, 0.0);
     echo "union accepted\n";
-} catch (\TypeError) {
-    echo "union: enforced\n";
+} catch (\TypeError $e) {
+    echo 'union: ', $e->getMessage(), "\n";
 }
 
 echo 'done';

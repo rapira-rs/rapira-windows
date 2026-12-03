@@ -13,7 +13,7 @@ $arch = switch ((Get-CimInstance Win32_Processor | Select-Object -First 1).Archi
     default { throw 'The installer test requires native x64 or ARM64 Windows.' }
 }
 $version = (Get-Content (Join-Path $Bundle 'PHP_VERSION.txt') -Raw).Trim()
-if ($version -notmatch '^(8\.[45])\.') { throw "Expected a PHP 8.4 or 8.5 bundle, got $version." }
+if ($version -notmatch '^(8\.[456])\.') { throw "Expected a PHP 8.4, 8.5, or 8.6 bundle, got $version." }
 $minor = $Matches[1]
 $temp = Join-Path ([IO.Path]::GetTempPath()) "rapira install $([Guid]::NewGuid().ToString('N'))"
 $environment = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
@@ -25,7 +25,7 @@ $savedLocalAppData = $env:LOCALAPPDATA
 $savedRapiraBin = $env:RAPIRA_BIN
 $cases = @(
     @{ name = 'expandable PATH'; path = '%USERPROFILE%\bin;%LOCALAPPDATA%\Programs\other'; kind = 'ExpandString'; defaults = $false; failure = $null },
-    @{ name = "PHP $minor installation"; path = 'C:\existing one;C:\existing two'; kind = 'String'; defaults = ($minor -eq '8.5'); failure = $null },
+    @{ name = "PHP $minor installation"; path = 'C:\existing one;C:\existing two'; kind = 'String'; defaults = ($minor -eq '8.6'); failure = $null },
     @{ name = 'literal PATH'; path = '%USERPROFILE%\literal'; kind = 'String'; defaults = $false; failure = $null },
     @{ name = 'absent PATH'; path = $null; kind = 'String'; defaults = $false; failure = $null },
     @{ name = 'existing PATH entry'; path = '%USERPROFILE%\bin'; kind = 'ExpandString'; defaults = $false; failure = $null },

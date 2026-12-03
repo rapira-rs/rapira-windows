@@ -1,12 +1,18 @@
 use std::time::Duration;
 
-use crate::harness::{http_get, spawn_with_config, wait_workers};
+use rapira_config::Mode;
+use tests::StatusBody;
+
+use crate::harness::{Spawn, fixture_path, http_get, wait_serving};
 
 /// Concurrent producers over a worker pool must never get another request's body.
 #[test]
 fn concurrent_unique_requests_never_mix() {
-    let srv = spawn_with_config("lifecycle/fiber-worker.php", 4, "");
-    wait_workers(&srv, Duration::from_secs(20), "4 workers", |p| p.len() == 4);
+    const WORKERS: usize = 4;
+    let srv = Spawn::http(Mode::Dispatcher, fixture_path("lifecycle/fiber-worker.php"))
+        .workers(WORKERS)
+        .spawn();
+    wait_serving(&srv, "http", WORKERS);
 
     let addr = srv.addr;
     let producers: Vec<_> = (0..8u32)
@@ -14,13 +20,14 @@ fn concurrent_unique_requests_never_mix() {
             std::thread::spawn(move || {
                 for i in 0..50u32 {
                     let n = t * 1000 + i;
-                    let (code, body) = http_get(addr, &format!("/?n={n}"), Duration::from_secs(10))
-                        .unwrap_or_else(|e| panic!("GET /?n={n}: {e}"));
+                    let StatusBody { status: code, body } =
+                        http_get(addr, &format!("/?n={n}"), Duration::from_secs(10))
+                            .unwrap_or_else(|e| panic!("GET /?n={n}: {e}"));
                     assert_eq!(code, 200, "n={n}");
                     assert_eq!(
                         String::from_utf8_lossy(&body),
                         format!("r={}", n + 1),
-                        "response must answer exactly its own request (n={n})"
+                        "response must match its own request (n={n})"
                     );
                 }
             })

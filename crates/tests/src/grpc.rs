@@ -11,6 +11,8 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 
 pub const ECHO_SERVICE: &str = "rapira.test.v1.EchoService";
 pub const ECHO_PATH: &str = "/rapira.test.v1.EchoService/Echo";
+/// The server-streaming method of the echo service.
+pub const WATCH_PATH: &str = "/rapira.test.v1.EchoService/Watch";
 
 /// The type URL of the detail that a failed call usually carries.
 pub const ERROR_INFO: &str = "type.googleapis.com/google.rpc.ErrorInfo";
@@ -23,7 +25,7 @@ pub const HI_FRAME: &[u8] = &[0x00, 0x00, 0x00, 0x00, 0x04, 0x0a, 0x02, 0x68, 0x
 
 pub use crate::{Fields, fields};
 
-/// The `google.rpc.Status` of NOT_FOUND `no invoice` with one detail: `url` packing `0a 01 78`.
+/// The `google.rpc.Status` of NOT_FOUND `no invoice` with one detail. The detail is an `Any` with the type URL `url` and the value `0a 01 78`.
 ///
 /// Sources: `google/rpc/status.proto` (code 1, message 2, details 3) and `google/protobuf/any.proto` (type_url 1, value 2).
 pub fn status_bytes(url: &str) -> Vec<u8> {
@@ -82,7 +84,8 @@ impl Response {
         self.field("grpc-message")
     }
 
-    fn field(&self, name: &str) -> Option<&str> {
+    /// The trailer `name`, or the header of a trailers-only response.
+    pub fn field(&self, name: &str) -> Option<&str> {
         self.trailers
             .get(name)
             .or_else(|| self.headers.get(name))
@@ -176,6 +179,29 @@ pub fn envelope(message: &[u8]) -> Vec<u8> {
     let mut out = vec![0];
     out.extend_from_slice(&(message.len() as u32).to_be_bytes());
     out.extend_from_slice(message);
+    out
+}
+
+/// One length-prefixed message of a gRPC, gRPC-Web or Connect streaming body.
+#[derive(Debug, PartialEq)]
+pub struct Envelope {
+    pub flags: u8,
+    pub message: Bytes,
+}
+
+/// The envelopes of `body`, in order. A flags byte and a 4-byte big-endian length come before each message.
+pub fn envelopes(mut body: &[u8]) -> Vec<Envelope> {
+    let mut out = Vec::new();
+    while !body.is_empty() {
+        assert!(body.len() >= 5, "a partial envelope prefix: {body:?}");
+        let len = u32::from_be_bytes([body[1], body[2], body[3], body[4]]) as usize;
+        let (message, rest) = body[5..].split_at(len);
+        out.push(Envelope {
+            flags: body[0],
+            message: Bytes::copy_from_slice(message),
+        });
+        body = rest;
+    }
     out
 }
 

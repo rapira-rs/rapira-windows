@@ -1,10 +1,10 @@
-use rapira_sapi::Mode;
+use rapira_config::Mode;
 use tests::wire::submit;
 use tests::{drain, fixture, req};
 
 use crate::harness::Spawn;
 
-/// Teardown must close observer frames the save-handler bailout longjmp skipped, or the cycle-end walk hits freed VM-stack slots.
+/// Teardown must close observer frames that a save-handler bailout skipped, or the cycle-end walk accesses freed VM-stack slots.
 #[test]
 fn bailing_save_handler_leaves_no_dangling_observer_frame() -> anyhow::Result<()> {
     let ini = std::fs::read_to_string(concat!(
@@ -16,7 +16,7 @@ fn bailing_save_handler_leaves_no_dangling_observer_frame() -> anyhow::Result<()
         .spawn();
 
     for _ in 0..3 {
-        let (_, body) = drain(submit(srv.addr, req("/"))?);
+        let body = drain(submit(srv.addr, req("/"))?).body;
         assert!(
             body.contains("sid="),
             "worker must keep serving (got {body:?})"

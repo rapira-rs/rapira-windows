@@ -1,6 +1,6 @@
 <?php
 
-// Probe toggles ride on the request target: this mode has no superglobals.
+// The request target carries the probe toggles, because this mode has no superglobals.
 
 use Rapira\Exception\ClosedException;
 use Rapira\Exception\WorkDiscardedException;
@@ -39,11 +39,14 @@ try {
             continue;
         }
         if ($probe === 'discard') {
-            \Rapira\log('discard-held'); // the unit is out; the test may drop the receiver
-            usleep(200_000);
+            \Rapira\log('discard-held'); // the app holds the unit, and the test may drop the receiver after this record
+            for ($i = 0; $i < 1000 && !$ex->isCancelled(); $i++) {
+                usleep(10_000);
+            }
             try {
                 $ex->writeBody('into the void', eos: false);
                 \Rapira\log('discard', context: ['class' => 'none']);
+                $ex->writeBody('', eos: true);
             } catch (WorkDiscardedException $e) {
                 \Rapira\log('discard', context: [
                     'class' => $e::class,
@@ -55,15 +58,6 @@ try {
         }
         if ($probe === 'sendfile') {
             $ex->sendFile($req->headers['x-path'][0] ?? '');
-            continue;
-        }
-        if ($probe === 'sendfile-over-cl') {
-            $ex->writeHead(200, ['content-length' => ['5']]);
-            try {
-                $ex->sendFile($req->headers['x-path'][0], (int) ($q['offset'] ?? 0), isset($q['length']) ? (int) $q['length'] : null);
-            } catch (\Rapira\Http\Exception\ContentLengthExceededError) {
-                $ex->writeBody('fixed');
-            }
             continue;
         }
         if ($probe === 'sendfile-slice') {
@@ -78,6 +72,20 @@ try {
             } catch (FileNotSendableException) {
                 $ex->writeHead(403);
                 $ex->writeBody('denied');
+            } catch (\ValueError $e) {
+                $ex->writeHead(400);
+                $ex->writeBody($e::class . ': ' . $e->getMessage());
+            }
+            continue;
+        }
+        if ($probe === 'sendfile-over-cl') {
+            // The error comes before this call writes anything, so the handler can still send the 5 declared bytes.
+            $ex->writeHead(200, ['content-length' => ['5']]);
+            $length = isset($q['length']) ? (int) $q['length'] : null;
+            try {
+                $ex->sendFile($req->headers['x-path'][0] ?? '', (int) ($q['offset'] ?? 0), $length);
+            } catch (ContentLengthExceededError) {
+                $ex->writeBody('fixed');
             }
             continue;
         }
@@ -97,7 +105,7 @@ try {
             try {
                 $ex->sendFile('/definitely/not/here');
             } catch (FileNotSendableException) {
-                // raised before anything was written: a 404 is still possible
+                // sendFile() throws before it writes anything, so a 404 is still possible
                 $ex->writeHead(404);
                 $ex->writeBody('nope');
             }
@@ -110,6 +118,14 @@ try {
                 $ex->writeHead(403);
                 $ex->writeBody('denied');
             }
+            continue;
+        }
+        if ($probe === 'sendfile-cwd') {
+            // A relative path resolves against the cwd of PHP.
+            if (isset($q['nested'])) {
+                chdir(__DIR__ . '/nested');
+            }
+            $ex->sendFile('same');
             continue;
         }
         if ($probe === 'trailers') {
@@ -142,7 +158,7 @@ try {
         }
         if ($probe === 'declared-cl') {
             $ex->writeHead(200, ['content-length' => ['10']]);
-            // under-run: legal here, the plugin closes the connection
+            // a body shorter than the declared length is legal here, and the plugin closes the connection
             $ex->writeBody('abc');
             continue;
         }

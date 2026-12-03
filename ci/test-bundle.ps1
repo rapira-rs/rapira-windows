@@ -8,6 +8,9 @@ New-Item -ItemType Directory $smoke | Out-Null
 $expectedVersion = (Get-Content (Join-Path $Bundle 'PHP_VERSION.txt') -Raw).Trim()
 $extensions = @(Get-Content (Join-Path $PSScriptRoot 'windows-extensions.txt') |
     ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -notmatch '^#' })
+if ($expectedVersion -match '^8\.[45]\.') {
+    $extensions += 'igbinary'
+}
 ConvertTo-Json -InputObject $extensions | Set-Content (Join-Path $smoke 'extensions.json')
 @'
 <?php
@@ -37,7 +40,7 @@ $grpcPort = Free-Port
 [http]
 listen = "127.0.0.1:$httpPort"
 [http.pool]
-processes = 2
+workers = 2
 mode = "worker"
 entrypoint = "worker.php"
 [grpc]
@@ -45,7 +48,7 @@ listen = "127.0.0.1:$grpcPort"
 descriptor_set = "echo.binpb"
 services = ["rapira.test.v1.EchoService"]
 [grpc.pool]
-processes = 2
+workers = 2
 entrypoint = "grpc.php"
 "@ | Set-Content (Join-Path $smoke 'rapira.toml') -Encoding ascii
 

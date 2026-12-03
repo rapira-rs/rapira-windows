@@ -7,13 +7,13 @@ use serde_json::json;
 use tests::fixture;
 use tests::grpc::{Conn, ECHO_PATH, HI, HI_FRAME, Wire, envelope, web_trailers};
 
-use crate::harness::{Spawn, calls, listen, scratch_dir, stop};
+use crate::harness::{Exited, Spawn, calls, listen, scratch_dir, stop, toml_string};
 
 /// The `[grpc]` lines that enable `auth` with the tokens file `tokens`.
 fn auth(tokens: &Path) -> String {
     format!(
-        "interceptors = [\"auth\"]\n[grpc.auth]\ntokens_file = \"{}\"",
-        tokens.display().to_string().replace('\\', "/")
+        "interceptors = [\"auth\"]\n[grpc.auth]\ntokens_file = {}",
+        toml_string(&tokens.display().to_string())
     )
 }
 
@@ -337,13 +337,15 @@ async fn auth_covers_the_plugin_routes() {
     stop(srv).await;
 }
 
-/// The boot thread reads the tokens file before PHP starts.
+/// The server reads the tokens file at boot. A read error stops the server with exit code 1.
 #[test]
 fn a_missing_tokens_file_fails_the_boot() {
-    let tokens = scratch_dir().join("missing-tokens");
-    let (status, log) = Spawn::grpc(fixture("grpc/wire-worker.php"))
+    let dir = scratch_dir();
+    let tokens = dir.join("missing-tokens");
+    let Exited { status, log } = Spawn::grpc(fixture("grpc/wire-worker.php"))
         .grpc_extra(&auth(&tokens))
         .boot_failure();
+    let _ = std::fs::remove_dir_all(dir);
     assert_eq!(status.code(), Some(1), "{log}");
     assert!(log.contains("reading grpc.auth.tokens_file"), "{log}");
 }

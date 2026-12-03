@@ -10,6 +10,9 @@ $runtime = Join-Path $PhpInstall 'runtime'
 $identity = Get-Content (Join-Path $PhpInstall '.rapira-php.json') -Raw | ConvertFrom-Json
 $extensions = @(Get-Content (Join-Path $PSScriptRoot 'windows-extensions.txt') |
     ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -notmatch '^#' })
+if (([string] $identity.php_version) -match '^8\.[45]\.') {
+    $extensions += 'igbinary'
+}
 $ext = Join-Path $Destination 'ext'
 New-Item -ItemType Directory $ext -Force | Out-Null
 Copy-Item $Binary (Join-Path $Destination 'rapira.exe')

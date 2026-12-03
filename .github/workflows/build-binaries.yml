@@ -52,6 +52,7 @@ jobs:
         outputs:
             php_84: ${{ steps.php84.outputs.spec }}
             php_85: ${{ steps.php85.outputs.spec }}
+            php_86: ${{ steps.php86.outputs.spec }}
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
               with:
@@ -71,6 +72,13 @@ jobs:
                   $spec = pwsh -NoProfile -File .\ci\resolve-php.ps1 -Branch 8.5
                   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
                   "spec=$spec" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
+            - id: php86
+              name: Resolve PHP 8.6
+              shell: pwsh
+              run: |
+                  $spec = pwsh -NoProfile -File .\ci\resolve-php.ps1 -Branch 8.6
+                  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                  "spec=$spec" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
 
     build:
         needs: prepare
@@ -83,13 +91,15 @@ jobs:
         strategy:
             fail-fast: false
             matrix:
-                php_branch: ['8.4', '8.5']
+                php_branch: ['8.4', '8.5', '8.6']
                 asset_arch: [x86_64, arm64]
                 include:
                     - php_branch: "8.4"
                       spec: ${{ needs.prepare.outputs.php_84 }}
                     - php_branch: "8.5"
                       spec: ${{ needs.prepare.outputs.php_85 }}
+                    - php_branch: "8.6"
+                      spec: ${{ needs.prepare.outputs.php_86 }}
                     - asset_arch: x86_64
                       runner: windows-latest
                       target: x86_64-pc-windows-msvc
@@ -127,7 +137,7 @@ jobs:
                   key: ${{ fromJSON(matrix.spec).source_cache_key }}-${{ matrix.asset_arch }}-${{ hashFiles('ci/build-php.ps1', 'ci/build-common.ps1', 'ci/php-*', 'ci/*dependencies*', 'ci/windows-extensions.txt') }}
 
             - name: Restore ARM64 dependencies
-              if: matrix.asset_arch == 'arm64' && steps.sourcephpcache.outputs.cache-hit != 'true'
+              if: matrix.asset_arch == 'arm64' && matrix.php_branch != '8.6' && steps.sourcephpcache.outputs.cache-hit != 'true'
               id: deps-cache
               uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
               with:
@@ -135,12 +145,12 @@ jobs:
                   key: php-dependencies-arm64-${{ hashFiles('ci/build-dependencies.ps1', 'ci/build-common.ps1', 'ci/php-dependencies-arm64.json') }}
 
             - name: Build ARM64 dependencies
-              if: matrix.asset_arch == 'arm64' && steps.sourcephpcache.outputs.cache-hit != 'true'
+              if: matrix.asset_arch == 'arm64' && matrix.php_branch != '8.6' && steps.sourcephpcache.outputs.cache-hit != 'true'
               shell: pwsh
               run: ./ci/build-dependencies.ps1 -InstallDirectory "$env:RUNNER_TEMP\rapira-php-dependencies\arm64"
 
             - name: Save ARM64 dependencies
-              if: matrix.asset_arch == 'arm64' && steps.sourcephpcache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true'
+              if: matrix.asset_arch == 'arm64' && matrix.php_branch != '8.6' && steps.sourcephpcache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true'
               uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
               with:
                   path: ${{ runner.temp }}/rapira-php-dependencies/arm64
@@ -221,8 +231,8 @@ jobs:
                   cp incoming/*.zip dist/
                   for arch in x86_64 arm64; do
                       files=(dist/rapira-v"${VERSION}"-php*-windows-"${arch}".zip)
-                      if [ "${#files[@]}" -ne 2 ]; then
-                          echo "::error::expected two Windows ${arch} archives, found ${#files[@]}"
+                      if [ "${#files[@]}" -ne 3 ]; then
+                          echo "::error::expected three Windows ${arch} archives, found ${#files[@]}"
                           exit 1
                       fi
                       ( cd dist && sha256sum rapira-v"${VERSION}"-php*-windows-"${arch}".zip > "rapira-v${VERSION}-windows-${arch}-SHA256SUMS.txt" )

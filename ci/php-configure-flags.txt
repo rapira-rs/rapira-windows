@@ -37,9 +37,6 @@
 --with-ffi=shared
 --with-gettext=shared
 --enable-intl=shared
---enable-igbinary=shared
---enable-redis=shared
---enable-redis-igbinary
 --enable-opcache
 --disable-opcache-jit
 --with-php-build={PHP_BUILD}

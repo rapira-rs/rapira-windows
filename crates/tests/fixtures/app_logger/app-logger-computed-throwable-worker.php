@@ -1,18 +1,18 @@
 <?php
 
-// Reports memory growth after 1000 logs with computed Throwable properties.
+// Logs a Throwable whose message the engine computes into a temporary zval, then writes the memory_get_usage() growth of 1000 more log calls.
 
 class GetMessage extends \Exception
 {
     public function __construct()
     {
         parent::__construct();
-        unset($this->message);
+        unset($this->message); // a read of message now calls __get
     }
 
     public function __get($name)
     {
-        // Create a new string for each property read.
+        // The string is built at run time, because opcache folds a constant string into an interned string, which has no refcount to leak.
         return "computed $name";
     }
 }
@@ -33,7 +33,7 @@ try {
             'get' => new GetMessage(),
             'hook' => new HookedMessage('m'),
         };
-        // The first call allocates state that later calls reuse.
+        // The first call allocates state that later calls reuse, so it runs before the measurement.
         \Rapira\log('probe', \Rapira\LogLevel::Error, ['e' => $e]);
         $before = memory_get_usage();
         for ($i = 0; $i < 1000; $i++) {
