@@ -124,8 +124,8 @@ jobs:
           ./dev.ps1 -Task build -Release -Devel $env:PHP_DEVEL_DIR -Runtime $env:PHP_RUNTIME
           $target = if ('${{ matrix.arch }}' -eq 'arm64') { 'aarch64-pc-windows-msvc' } else { 'x86_64-pc-windows-msvc' }
           ./ci/package.ps1 -Binary "target\$target\release\rapira.exe" -PhpInstall $env:PHP_INSTALL_DIR -Destination "$env:RUNNER_TEMP\bundle"
-          $profileArgs = if ('${{ matrix.arch }}' -eq 'arm64') { @() } else { @('--release') }
-          $e2e = @(cargo test --locked -p tests --test e2e --features e2e --target $target @profileArgs --no-run --message-format=json |
+          $profile = if ('${{ matrix.arch }}' -eq 'arm64') { 'dev' } else { 'release' }
+          $e2e = @(cargo test --locked -p tests --test e2e --features e2e --target $target --profile $profile --no-run --message-format=json |
             ForEach-Object { $_ | ConvertFrom-Json } |
             Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'e2e' -and $_.executable } |
             ForEach-Object { $_.executable })
