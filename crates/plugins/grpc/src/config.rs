@@ -1,16 +1,21 @@
+//! The `[grpc]` settings, boot checks, interceptors and listener preparation.
+
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
+use connectrpc::{ConnectionConfig, DeadlinePolicy};
+use connectrpc_reflection::Reflector;
 use rapira_config::{
-    PoolSection, PoolSettings, check_entrypoint, nonzero_timeout, opt_path, parse_listen,
-    resolve_pool,
+    Mode, PoolSection, PoolSettings, Stage, check_entrypoint, check_stages, nonzero_timeout,
+    opt_path, parse_listen, resolve_pool,
 };
 use serde::Deserialize;
 
-use crate::{Config, Schema, Server};
+use crate::schema::Source;
+use crate::{Schema, Server};
 
 /// The `[grpc]` table.
 #[derive(Debug, Deserialize)]
@@ -34,28 +39,25 @@ pub struct Section {
 #[derive(Debug)]
 pub struct Settings {
     pub listen: SocketAddr,
-    pub descriptor_set: PathBuf,
+    pub descriptor_set: Source,
     /// The services to serve out of the set; None serves the services of the files that no other file of the set imports.
     pub services: Option<Vec<String>>,
     pub reflection: bool,
-    /// Deadline for a call that sends no timeout.
+    /// The deadline for a call that sends no timeout.
     pub default_timeout: Option<Duration>,
-    /// Upper bound on the deadline a client asks for.
+    /// The upper bound on the deadline that a client asks for.
     pub max_timeout: Option<Duration>,
     /// Idle time before the listener sends an HTTP/2 PING.
     pub keepalive_interval: Duration,
-    /// Wait for the PING ACK before the listener closes the connection.
+    /// The wait for the PING ACK before the listener closes the connection, and the idle limit between request body reads.
     pub keepalive_timeout: Duration,
-    pub interceptors: Vec<Interceptor>,
+    /// The configured order. The first interceptor runs first.
+    pub interceptors: Vec<String>,
+    pub auth: Option<rapira_grpc_auth::Settings>,
     pub pool: PoolSettings,
 }
 
-#[derive(Debug)]
-pub enum Interceptor {
-    Auth(rapira_grpc_auth::Settings),
-}
-
-/// Boot checks run here: entrypoint file.
+/// Resolves `section` and runs the boot check of the entrypoint file.
 pub fn resolve(section: Section, dir: &Path) -> Result<Settings> {
     let settings = settings(section, dir)?;
     check_entrypoint("grpc.pool", &settings.pool.entrypoint)?;
@@ -63,15 +65,19 @@ pub fn resolve(section: Section, dir: &Path) -> Result<Settings> {
 }
 
 /// The settings of `section`. Reads no file.
-fn settings(section: Section, dir: &Path) -> Result<Settings> {
+pub fn settings(section: Section, dir: &Path) -> Result<Settings> {
     let listen = parse_listen(
         "grpc",
         section.listen.as_deref(),
         SocketAddr::from((Ipv4Addr::LOCALHOST, 50051)),
     )?;
 
-    let Some(descriptor_set) = opt_path(dir, section.descriptor_set.as_deref())? else {
-        bail!("grpc.descriptor_set is required");
+    let descriptor_set = match section.descriptor_set {
+        Some(url) if url.starts_with("http://") || url.starts_with("https://") => Source::Url(url),
+        path => match opt_path(dir, path.as_deref())? {
+            Some(path) => Source::File(path),
+            None => bail!("grpc.descriptor_set is required"),
+        },
     };
 
     let services = section.services;
@@ -105,8 +111,25 @@ fn settings(section: Section, dir: &Path) -> Result<Settings> {
         .auth
         .map(|s| rapira_grpc_auth::resolve(s, dir))
         .transpose()?;
-    let interceptors = resolve_interceptors(section.interceptors, auth)?;
+    check_stages(
+        "grpc",
+        "interceptors",
+        "interceptors",
+        &section.interceptors,
+        &[Stage {
+            name: "auth",
+            configured: auth.is_some(),
+            requires_table: true,
+        }],
+    )?;
+
     let pool = resolve_pool(section.pool, "grpc.pool", dir)?;
+    if pool.mode != Mode::Dispatcher {
+        bail!(
+            "grpc.pool.mode = {}: this plugin serves dispatcher",
+            pool.mode
+        );
+    }
 
     Ok(Settings {
         listen,
@@ -117,7 +140,8 @@ fn settings(section: Section, dir: &Path) -> Result<Settings> {
         max_timeout,
         keepalive_interval,
         keepalive_timeout,
-        interceptors,
+        interceptors: section.interceptors,
+        auth,
         pool,
     })
 }
@@ -127,74 +151,69 @@ fn optional_timeout(key: &str, secs: Option<u64>) -> Result<Option<Duration>> {
         .transpose()
 }
 
-fn resolve_interceptors(
-    list: Vec<String>,
-    mut auth: Option<rapira_grpc_auth::Settings>,
-) -> Result<Vec<Interceptor>> {
-    for (i, name) in list.iter().enumerate() {
-        if list[..i].contains(name) {
-            bail!("grpc.interceptors lists \"{name}\" twice");
-        }
-    }
-    let mut interceptors = Vec::with_capacity(list.len());
-    for name in list {
-        match name.as_str() {
-            "auth" => match auth.take() {
-                Some(settings) => interceptors.push(Interceptor::Auth(settings)),
-                None => bail!("grpc.interceptors lists \"auth\" but [grpc.auth] is missing"),
-            },
-            other => bail!(
-                "grpc.interceptors entry \"{other}\" is unknown; known interceptors: \"auth\""
-            ),
-        }
-    }
-    if auth.is_some() {
-        bail!("[grpc.auth] is configured but grpc.interceptors does not list \"auth\"");
-    }
-    Ok(interceptors)
-}
-
 impl Server {
-    /// Loads the schema and token files before PHP starts.
+    /// Loads the schema and the interceptors, binds the listener and prepares the routes before PHP starts.
     pub fn from_settings(settings: Settings) -> Result<Self> {
+        let mut interceptors: Vec<Arc<dyn connectrpc::Interceptor>> =
+            Vec::with_capacity(settings.interceptors.len());
+        let mut auth = settings.auth;
+        for name in &settings.interceptors {
+            match name.as_str() {
+                "auth" => {
+                    let cfg = auth
+                        .take()
+                        .context("grpc.interceptors lists \"auth\" but [grpc.auth] is missing")?;
+                    interceptors.push(Arc::new(rapira_grpc_auth::Auth::load(&cfg)?));
+                }
+                other => bail!("unknown grpc interceptor `{other}`"),
+            }
+        }
         let schema = Arc::new(Schema::load(
             &settings.descriptor_set,
             settings.services.as_deref(),
         )?);
-        let mut interceptors: Vec<Arc<dyn connectrpc::Interceptor>> =
-            Vec::with_capacity(settings.interceptors.len());
-        for interceptor in &settings.interceptors {
-            match interceptor {
-                Interceptor::Auth(s) => {
-                    interceptors.push(Arc::new(rapira_grpc_auth::Auth::load(s)?))
-                }
-            }
+        let mut deadlines = DeadlinePolicy::new();
+        if let Some(timeout) = settings.default_timeout {
+            deadlines = deadlines.with_default_timeout(timeout);
         }
+        if let Some(max) = settings.max_timeout {
+            deadlines = deadlines.with_max(max);
+        }
+
+        let listener = rapira_net::bind(&settings.listen).context("plugin grpc: prepare failed")?;
+        let (mut router, health) =
+            crate::health::install(schema.services().map(|s| s.full_name().to_owned()));
+        if settings.reflection {
+            let reflector = Reflector::from_descriptor_pool(Arc::clone(schema.pool()))
+                .map_err(|e| anyhow!("building grpc reflection: {e}"))
+                .context("plugin grpc: prepare failed")?
+                .with_services(schema.services().map(|s| s.full_name()));
+            router = connectrpc_reflection::install(router, reflector);
+        }
+        tracing::info!(target: "grpc", "listening on {}", listener.addr());
         Ok(Self {
-            config: Config {
-                listen: settings.listen,
-                schema,
-                reflection: settings.reflection,
-                default_timeout: settings.default_timeout,
-                max_timeout: settings.max_timeout,
-                keepalive_interval: settings.keepalive_interval,
-                keepalive_timeout: settings.keepalive_timeout,
-                interceptors,
-            },
-            prepared: None,
+            listener,
+            schema,
+            router,
+            health,
+            deadlines,
+            connection: ConnectionConfig::new()
+                .with_http2_keepalive_interval(settings.keepalive_interval)
+                .with_http2_keepalive_timeout(settings.keepalive_timeout),
+            interceptors,
         })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::path::PathBuf;
 
     use super::*;
 
     struct Want {
         listen: SocketAddr,
-        descriptor_set: &'static str,
+        descriptor_set: Source,
         services: Option<Vec<String>>,
         reflection: bool,
         default_timeout: Option<Duration>,
@@ -221,7 +240,7 @@ mod tests {
     fn base() -> Want {
         Want {
             listen: SocketAddr::from(([127, 0, 0, 1], 50051)),
-            descriptor_set: "C:/w/a.binpb",
+            descriptor_set: Source::File("C:/w/a.binpb".into()),
             services: None,
             reflection: false,
             default_timeout: None,
@@ -232,10 +251,167 @@ mod tests {
     }
 
     #[test]
+    fn grpc_table_resolves_and_validates() {
+        let cases = [
+            Case {
+                name: "grpc only",
+                toml: toml(""),
+                expected: Ok(base()),
+            },
+            Case {
+                name: "services narrow the set",
+                toml: toml("services = [\"p.S\"]\n"),
+                expected: Ok(Want {
+                    services: Some(vec!["p.S".into()]),
+                    ..base()
+                }),
+            },
+            Case {
+                name: "reflection on",
+                toml: toml("reflection = true\n"),
+                expected: Ok(Want {
+                    reflection: true,
+                    ..base()
+                }),
+            },
+            Case {
+                name: "descriptor_set missing",
+                toml: "[pool]\nentrypoint = \"g.php\"\n".into(),
+                expected: Err("grpc.descriptor_set is required"),
+            },
+            Case {
+                name: "https URL stays as written",
+                toml: "descriptor_set = \"https://example.com/sets/api.binpb\"\n[pool]\nentrypoint = \"g.php\"\n".into(),
+                expected: Ok(Want {
+                    descriptor_set: Source::Url("https://example.com/sets/api.binpb".into()),
+                    ..base()
+                }),
+            },
+            Case {
+                name: "http URL stays as written",
+                toml: "descriptor_set = \"http://example.com/sets/api.binpb\"\n[pool]\nentrypoint = \"g.php\"\n".into(),
+                expected: Ok(Want {
+                    descriptor_set: Source::Url("http://example.com/sets/api.binpb".into()),
+                    ..base()
+                }),
+            },
+            Case {
+                name: "another scheme is a path",
+                toml: "descriptor_set = \"ftp://example.com/api.binpb\"\n[pool]\nentrypoint = \"g.php\"\n".into(),
+                expected: Ok(Want {
+                    descriptor_set: Source::File("C:/w/ftp://example.com/api.binpb".into()),
+                    ..base()
+                }),
+            },
+            Case {
+                name: "services empty",
+                toml: toml("services = []\n"),
+                expected: Err("grpc.services must name at least one service; leave the key out"),
+            },
+            Case {
+                name: "bad listen",
+                toml: toml("listen = \"x\"\n"),
+                expected: Err("invalid grpc.listen `x`"),
+            },
+            Case {
+                name: "zero default timeout",
+                toml: toml("default_timeout_secs = 0\n"),
+                expected: Err("grpc.default_timeout_secs must be at least 1"),
+            },
+            Case {
+                name: "max timeout above the cap",
+                toml: toml("max_timeout_secs = 100000\n"),
+                expected: Err("grpc.max_timeout_secs 100000 is too large (max 86400)"),
+            },
+            Case {
+                name: "default above max",
+                toml: toml("default_timeout_secs = 60\nmax_timeout_secs = 10\n"),
+                expected: Err("grpc.default_timeout_secs (60) exceeds grpc.max_timeout_secs (10)"),
+            },
+            Case {
+                name: "timeouts resolve",
+                toml: toml("default_timeout_secs = 5\nmax_timeout_secs = 30\n"),
+                expected: Ok(Want {
+                    default_timeout: Some(Duration::from_secs(5)),
+                    max_timeout: Some(Duration::from_secs(30)),
+                    ..base()
+                }),
+            },
+            Case {
+                name: "keepalive keys resolve",
+                toml: toml("keepalive_interval_secs = 30\nkeepalive_timeout_secs = 5\n"),
+                expected: Ok(Want {
+                    keepalive_interval: Duration::from_secs(30),
+                    keepalive_timeout: Duration::from_secs(5),
+                    ..base()
+                }),
+            },
+            Case {
+                name: "zero keepalive interval",
+                toml: toml("keepalive_interval_secs = 0\n"),
+                expected: Err("grpc.keepalive_interval_secs must be at least 1"),
+            },
+            Case {
+                name: "zero keepalive timeout",
+                toml: toml("keepalive_timeout_secs = 0\n"),
+                expected: Err("grpc.keepalive_timeout_secs must be at least 1"),
+            },
+            Case {
+                name: "keepalive interval above the cap",
+                toml: toml("keepalive_interval_secs = 86401\n"),
+                expected: Err("grpc.keepalive_interval_secs 86401 is too large (max 86400)"),
+            },
+            Case {
+                name: "unix listen",
+                toml: toml("listen = \"unix:/run/g.sock\"\n"),
+                expected: Err("invalid grpc.listen"),
+            },
+            Case {
+                name: "unknown key",
+                toml: toml("foo = 1\n"),
+                expected: Err("unknown field `foo`"),
+            },
+            Case {
+                name: "worker mode",
+                toml: "descriptor_set = \"a.binpb\"\n[pool]\nentrypoint = \"g.php\"\nmode = \"worker\"\n".into(),
+                expected: Err("grpc.pool.mode = worker: this plugin serves dispatcher"),
+            },
+        ];
+        for case in cases {
+            let got = toml::from_str::<Section>(&case.toml)
+                .map_err(anyhow::Error::from)
+                .and_then(|section| settings(section, Path::new("C:/w")));
+            match (got, case.expected) {
+                (Ok(g), Ok(want)) => {
+                    assert_eq!(g.listen, want.listen, "{}", case.name);
+                    assert_eq!(g.descriptor_set, want.descriptor_set, "{}", case.name);
+                    assert_eq!(g.services, want.services, "{}", case.name);
+                    assert_eq!(g.reflection, want.reflection, "{}", case.name);
+                    assert_eq!(g.default_timeout, want.default_timeout, "{}", case.name);
+                    assert_eq!(g.max_timeout, want.max_timeout, "{}", case.name);
+                    assert_eq!(
+                        g.keepalive_interval, want.keepalive_interval,
+                        "{}",
+                        case.name
+                    );
+                    assert_eq!(g.keepalive_timeout, want.keepalive_timeout, "{}", case.name);
+                }
+                (Err(err), Err(want)) => {
+                    let err = err.to_string();
+                    assert!(err.contains(want), "{}: {err}", case.name);
+                }
+                (got, _) => panic!("{}: unexpected {got:?}", case.name),
+            }
+        }
+    }
+
+    /// Expected values: the four list-and-table rules of `[http].middleware`, applied to `[grpc].interceptors`. The rules cover a duplicate, an unknown name, an entry without a table and a table without an entry.
+    #[test]
     fn interceptor_list_and_tables_must_agree() {
         struct Case {
             name: &'static str,
             toml: String,
+            /// Ok holds the tokens file of each auth interceptor, in list order.
             expected: Result<&'static [&'static str], &'static str>,
         }
         let cases = [
@@ -314,150 +490,62 @@ mod tests {
                 .and_then(|section| settings(section, Path::new("C:/w")));
             match (got, case.expected) {
                 (Ok(g), Ok(want)) => {
-                    let files: Vec<_> = g
+                    let files: Vec<PathBuf> = g
                         .interceptors
-                        .into_iter()
-                        .map(|i| match i {
-                            Interceptor::Auth(s) => s.tokens_file,
+                        .iter()
+                        .map(|name| match name.as_str() {
+                            "auth" => g
+                                .auth
+                                .as_ref()
+                                .expect("auth configured")
+                                .tokens_file
+                                .clone(),
+                            other => panic!("unexpected interceptor {other}"),
                         })
                         .collect();
-                    let want: Vec<_> = want.iter().map(PathBuf::from).collect();
+                    let want: Vec<PathBuf> = want.iter().map(PathBuf::from).collect();
                     assert_eq!(files, want, "{}", case.name);
                 }
-                (Err(e), Err(want)) => assert!(e.to_string().contains(want), "{}: {e}", case.name),
-                (got, _) => panic!("{}: unexpected {got:?}", case.name),
+                (Err(e), Err(want)) => {
+                    assert!(format!("{e:#}").contains(want), "{}: {e:#}", case.name)
+                }
+                (got, want) => panic!("{}: got {got:?}, want {want:?}", case.name),
             }
         }
     }
 
     #[test]
-    fn grpc_table_resolves_and_validates() {
+    fn from_settings_rejects_unvalidated_interceptors() {
+        struct Case {
+            name: &'static str,
+            interceptors: Vec<String>,
+            want_err: &'static str,
+        }
         let cases = [
             Case {
-                name: "grpc only",
-                toml: toml(""),
-                expected: Ok(base()),
+                name: "auth listed without auth settings",
+                interceptors: vec!["auth".into()],
+                want_err: "grpc.interceptors lists \"auth\" but [grpc.auth] is missing",
             },
             Case {
-                name: "services narrow the set",
-                toml: toml("services = [\"p.S\"]\n"),
-                expected: Ok(Want {
-                    services: Some(vec!["p.S".into()]),
-                    ..base()
-                }),
-            },
-            Case {
-                name: "reflection on",
-                toml: toml("reflection = true\n"),
-                expected: Ok(Want {
-                    reflection: true,
-                    ..base()
-                }),
-            },
-            Case {
-                name: "descriptor_set missing",
-                toml: "[pool]\nentrypoint = \"g.php\"\n".into(),
-                expected: Err("grpc.descriptor_set is required"),
-            },
-            Case {
-                name: "services empty",
-                toml: toml("services = []\n"),
-                expected: Err("grpc.services must name at least one service; leave the key out"),
-            },
-            Case {
-                name: "bad listen",
-                toml: toml("listen = \"x\"\n"),
-                expected: Err("invalid grpc.listen `x`"),
-            },
-            Case {
-                name: "zero default timeout",
-                toml: toml("default_timeout_secs = 0\n"),
-                expected: Err("grpc.default_timeout_secs must be at least 1"),
-            },
-            Case {
-                name: "max timeout above the cap",
-                toml: toml("max_timeout_secs = 100000\n"),
-                expected: Err("grpc.max_timeout_secs 100000 is too large (max 86400)"),
-            },
-            Case {
-                name: "default above max",
-                toml: toml("default_timeout_secs = 60\nmax_timeout_secs = 10\n"),
-                expected: Err("grpc.default_timeout_secs (60) exceeds grpc.max_timeout_secs (10)"),
-            },
-            Case {
-                name: "timeouts resolve",
-                toml: toml("default_timeout_secs = 5\nmax_timeout_secs = 30\n"),
-                expected: Ok(Want {
-                    default_timeout: Some(Duration::from_secs(5)),
-                    max_timeout: Some(Duration::from_secs(30)),
-                    ..base()
-                }),
-            },
-            Case {
-                name: "keepalive keys resolve",
-                toml: toml("keepalive_interval_secs = 30\nkeepalive_timeout_secs = 5\n"),
-                expected: Ok(Want {
-                    keepalive_interval: Duration::from_secs(30),
-                    keepalive_timeout: Duration::from_secs(5),
-                    ..base()
-                }),
-            },
-            Case {
-                name: "zero keepalive interval",
-                toml: toml("keepalive_interval_secs = 0\n"),
-                expected: Err("grpc.keepalive_interval_secs must be at least 1"),
-            },
-            Case {
-                name: "zero keepalive timeout",
-                toml: toml("keepalive_timeout_secs = 0\n"),
-                expected: Err("grpc.keepalive_timeout_secs must be at least 1"),
-            },
-            Case {
-                name: "keepalive interval above the cap",
-                toml: toml("keepalive_interval_secs = 86401\n"),
-                expected: Err("grpc.keepalive_interval_secs 86401 is too large (max 86400)"),
-            },
-            Case {
-                name: "unix listen",
-                toml: toml("listen = \"unix:/run/g.sock\"\n"),
-                expected: Err("invalid grpc.listen"),
-            },
-            Case {
-                name: "unknown key",
-                toml: toml("foo = 1\n"),
-                expected: Err("unknown field `foo`"),
+                name: "unknown interceptor name",
+                interceptors: vec!["bogus".into()],
+                want_err: "unknown grpc interceptor `bogus`",
             },
         ];
         for case in cases {
-            let got = toml::from_str::<Section>(&case.toml)
-                .map_err(anyhow::Error::from)
-                .and_then(|section| settings(section, Path::new("C:/w")));
-            match (got, case.expected) {
-                (Ok(g), Ok(want)) => {
-                    assert_eq!(g.listen, want.listen, "{}", case.name);
-                    assert_eq!(
-                        g.descriptor_set,
-                        Path::new(want.descriptor_set),
-                        "{}",
-                        case.name
-                    );
-                    assert_eq!(g.services, want.services, "{}", case.name);
-                    assert_eq!(g.reflection, want.reflection, "{}", case.name);
-                    assert_eq!(g.default_timeout, want.default_timeout, "{}", case.name);
-                    assert_eq!(g.max_timeout, want.max_timeout, "{}", case.name);
-                    assert_eq!(
-                        g.keepalive_interval, want.keepalive_interval,
-                        "{}",
-                        case.name
-                    );
-                    assert_eq!(g.keepalive_timeout, want.keepalive_timeout, "{}", case.name);
-                }
-                (Err(err), Err(want)) => {
-                    let err = err.to_string();
-                    assert!(err.contains(want), "{}: {err}", case.name);
-                }
-                (got, _) => panic!("{}: unexpected {got:?}", case.name),
-            }
+            let section: Section = toml::from_str(
+                "descriptor_set = \"unused.binpb\"\n[pool]\nentrypoint = \"a.php\"\n",
+            )
+            .unwrap();
+            let mut cfg = settings(section, Path::new("C:/w")).unwrap();
+            cfg.interceptors = case.interceptors;
+            cfg.auth = None;
+            let err = match Server::from_settings(cfg) {
+                Ok(_) => panic!("{}: expected Err", case.name),
+                Err(e) => format!("{e:#}"),
+            };
+            assert!(err.contains(case.want_err), "{}: {err}", case.name);
         }
     }
 }

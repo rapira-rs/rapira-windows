@@ -1,5 +1,4 @@
 #include "rapira_grpc.h"
-
 #include "rapira_grpc_arginfo.h"
 
 zend_class_entry *rapira_ce_grpc_status_code;
@@ -12,33 +11,17 @@ zend_class_entry *rapira_ce_grpc_method_info;
 zend_class_entry *rapira_ce_grpc_service_info;
 zend_class_entry *rapira_ce_grpc_context;
 zend_class_entry *rapira_ce_grpc_exception;
-zend_class_entry *rapira_ce_internal_grpc_dispatcher;
-zend_class_entry *rapira_ce_internal_grpc_dispatcher_info;
-zend_class_entry *rapira_ce_internal_grpc_unary_call;
-zend_class_entry *rapira_ce_internal_grpc_response_metadata;
+zend_class_entry *rapira_ce_grpc_headers_already_committed_error;
+// the unit classes; CallState::class returns the one of the method kind
+// (src/php/call.rs)
+zend_class_entry *rapira_ce_grpc_unary_call;
+zend_class_entry *rapira_ce_grpc_server_streaming_call;
 
-// own copies: std_object_handlers is shared engine state
-static zend_object_handlers rapira_grpc_call_handlers;
-static zend_object_handlers rapira_grpc_metadata_handlers;
-
-// state is a Rust Box; free_obj hands it back to Rust to drop. receive()
-// allocates the object before the pull, so state is NULL when no call came.
-static void rapira_grpc_call_free(zend_object *std) {
-    rapira_grpc_call_obj *obj = rapira_grpc_call_from(std);
-    // a kept ResponseMetadata object must not reach the freed state
-    if (Z_TYPE(obj->metadata) == IS_OBJECT) {
-        rapira_grpc_metadata_from(Z_OBJ(obj->metadata))->state = NULL;
-    }
-    if (obj->state != NULL) {
-        rapira_rs_grpc_drop(obj->state);
-    }
-    // no-op on IS_UNDEF
-    zval_ptr_dtor(&obj->message);
-    zval_ptr_dtor(&obj->context);
-    zval_ptr_dtor(&obj->metadata);
-
-    zend_object_std_dtor(std);
-}
+// the plugin record; Plugin::dispatcher() returns its address (src/lib.rs)
+rapira_plugin rapira_grpc_plugin = {
+    .busy = "this worker holds one unit at a time, and its call is "
+            "unfinalized; finalize it first",
+};
 
 void rapira_grpc_register_classes(void) {
     rapira_ce_grpc_status_code = register_class_Rapira_Grpc_StatusCode();
@@ -48,7 +31,8 @@ void rapira_grpc_register_classes(void) {
     rapira_ce_grpc_status = register_class_Rapira_Grpc_Status();
     rapira_ce_grpc_metadata = register_class_Rapira_Grpc_Metadata(
         zend_ce_countable, zend_ce_aggregate);
-    // The host requires properties initialized by these constructors.
+    // The host reads the properties that the constructor sets. Reflection does
+    // not skip the constructor of a final class with create_object.
     rapira_ce_grpc_status->create_object = rapira_object_create;
     rapira_ce_grpc_metadata->create_object = rapira_object_create;
     rapira_ce_grpc_method_info = register_class_Rapira_Grpc_MethodInfo();
@@ -69,8 +53,9 @@ void rapira_grpc_register_classes(void) {
         register_class_Rapira_Grpc_StreamingResponder(grpc_responder);
     zend_class_entry *grpc_unary_call = register_class_Rapira_Grpc_UnaryCall(
         grpc_unary_request, grpc_unary_responder);
-    register_class_Rapira_Grpc_ServerStreamingCall(grpc_unary_request,
-                                                   grpc_streaming_responder);
+    zend_class_entry *grpc_server_streaming_call =
+        register_class_Rapira_Grpc_ServerStreamingCall(
+            grpc_unary_request, grpc_streaming_responder);
     register_class_Rapira_Grpc_ClientStreamingCall(grpc_streaming_request,
                                                    grpc_unary_responder);
     register_class_Rapira_Grpc_BidiStreamingCall(grpc_streaming_request,
@@ -86,42 +71,20 @@ void rapira_grpc_register_classes(void) {
     rapira_ce_grpc_exception =
         register_class_Rapira_Grpc_Exception_GrpcException(
             spl_ce_RuntimeException, rapira_ce_throwable);
-    register_class_Rapira_Grpc_Exception_HeadersAlreadyCommittedError(
-        zend_ce_error, rapira_ce_throwable);
+    rapira_ce_grpc_headers_already_committed_error =
+        register_class_Rapira_Grpc_Exception_HeadersAlreadyCommittedError(
+            zend_ce_error, rapira_ce_throwable);
 
-    rapira_ce_internal_grpc_dispatcher =
+    rapira_grpc_plugin.dispatcher =
         register_class_Rapira_Internal_Grpc_Dispatcher(grpc_dispatcher);
-    rapira_ce_internal_grpc_dispatcher_info =
+    rapira_grpc_plugin.info =
         register_class_Rapira_Internal_Grpc_DispatcherInfo(grpc_info);
-    rapira_ce_internal_grpc_unary_call =
-        register_class_Rapira_Internal_Grpc_UnaryCall(grpc_unary_call);
-    rapira_ce_internal_grpc_response_metadata =
-        register_class_Rapira_Internal_Grpc_ResponseMetadata(
-            grpc_response_metadata);
-
-    rapira_ce_internal_grpc_dispatcher->default_object_handlers =
-        &rapira_dispatcher_handlers;
-
-    rapira_ce_internal_grpc_dispatcher_info->create_object =
-        rapira_object_create;
-    rapira_ce_internal_grpc_dispatcher_info->default_object_handlers =
-        &rapira_info_handlers;
-
-    rapira_grpc_call_handlers = std_object_handlers;
-    rapira_grpc_call_handlers.clone_obj = NULL;
-    rapira_grpc_call_handlers.offset = offsetof(rapira_grpc_call_obj, std);
-    rapira_grpc_call_handlers.free_obj = rapira_grpc_call_free;
-    rapira_ce_internal_grpc_unary_call->create_object = rapira_object_create;
-    rapira_ce_internal_grpc_unary_call->default_object_handlers =
-        &rapira_grpc_call_handlers;
-
-    // the standard free_obj: the metadata object owns nothing
-    rapira_grpc_metadata_handlers = std_object_handlers;
-    rapira_grpc_metadata_handlers.clone_obj = NULL;
-    rapira_grpc_metadata_handlers.offset =
-        offsetof(rapira_grpc_metadata_obj, std);
-    rapira_ce_internal_grpc_response_metadata->create_object =
-        rapira_object_create;
-    rapira_ce_internal_grpc_response_metadata->default_object_handlers =
-        &rapira_grpc_metadata_handlers;
+    rapira_ce_grpc_unary_call = register_class_Rapira_Internal_Grpc_UnaryCall(
+        grpc_unary_call, grpc_response_metadata);
+    rapira_ce_grpc_server_streaming_call =
+        register_class_Rapira_Internal_Grpc_ServerStreamingCall(
+            grpc_server_streaming_call, grpc_response_metadata);
+    rapira_plugin_wire(&rapira_grpc_plugin);
+    rapira_unit_wire(rapira_ce_grpc_unary_call);
+    rapira_unit_wire(rapira_ce_grpc_server_streaming_call);
 }

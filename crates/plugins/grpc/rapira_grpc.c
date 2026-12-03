@@ -1,47 +1,31 @@
 #include "rapira_grpc.h"
 #include "ext/spl/spl_array.h"
-#include "zend_API.h"
-#include "zend_enum.h"
-#include "zend_types.h"
+#include <Zend/zend_generators.h>
 
-// Rust glue: constructors return false with a PHP exception pending.
-// kind_streams returns the answer.
-extern bool rapira_rs_ctor_grpc_error_detail(zend_object *obj,
-                                             zend_string *type_url,
-                                             zend_string *value);
-extern bool rapira_rs_ctor_grpc_status(zend_object *obj, zval *code,
-                                       zend_string *message, zval *details);
+// rust glue (src/php/values.rs); returns false with a PHP exception pending
 extern bool rapira_rs_ctor_grpc_metadata(zend_object *obj, zval *entries);
-extern bool rapira_rs_ctor_grpc_method_info(zend_object *obj, zend_string *name,
-                                            zend_string *input_type,
-                                            zend_string *output_type,
-                                            zval *kind);
-extern bool rapira_rs_ctor_grpc_service_info(zend_object *obj,
-                                             zend_string *name, zval *methods);
-extern bool rapira_rs_ctor_grpc_context(zend_object *obj, zend_string *method,
-                                        zval *metadata, const double *deadline,
-                                        zval *remote, zval *tls, zval *protocol,
-                                        double received_at);
-extern bool rapira_rs_ctor_grpc_exception(zend_object *obj, zval *code,
-                                          zend_string *message, zval *details);
-extern bool rapira_rs_grpc_kind_streams(const char *value, size_t len,
-                                        bool request);
 
-// The state queries return plain values. Other calls return false with a PHP exception pending.
+// rust glue (src/php/call.rs); message returns a plain value, and the
+// others return false with a PHP exception pending
 extern bool rapira_rs_grpc_services(zval *rv);
-extern bool rapira_rs_grpc_is_finalized(const void *state);
-extern bool rapira_rs_grpc_is_cancelled(const void *state);
-extern const char *rapira_rs_grpc_message(const void *state, size_t *len);
-extern bool rapira_rs_grpc_context(rapira_grpc_call_obj *call, zval *rv);
-extern bool rapira_rs_grpc_response_metadata(rapira_grpc_call_obj *call,
-                                             zval *rv);
-extern bool rapira_rs_grpc_respond(void *state, const char *message,
+extern const char *rapira_rs_grpc_message(const rapira_held *held, size_t *len);
+extern bool rapira_rs_grpc_context(const rapira_held *held, zval *memo);
+extern bool rapira_rs_grpc_respond(const rapira_held *held, const char *message,
                                    size_t len);
-extern bool rapira_rs_grpc_fail(void *state, zend_object *status);
-extern bool rapira_rs_grpc_add(void *state, bool trailer, bool binary,
-                               const char *name, size_t name_len,
+extern bool rapira_rs_grpc_fail(const rapira_held *held, zend_long code,
+                                const zend_string *message, HashTable *details);
+extern bool rapira_rs_grpc_add(const rapira_held *held, bool trailer,
+                               bool binary, const char *name, size_t name_len,
                                const char *value, size_t value_len);
-extern bool rapira_rs_grpc_snapshot(const void *state, bool trailer, zval *rv);
+extern bool rapira_rs_grpc_snapshot(const rapira_held *held, bool trailer,
+                                    zval *rv);
+extern bool rapira_rs_grpc_stream_begin(const rapira_held *held);
+// throws nothing; returns false when the host closed the call
+extern bool rapira_rs_grpc_stream_send(const rapira_held *held,
+                                       const char *message, size_t len);
+// throws nothing
+extern void rapira_rs_grpc_stream_end(const rapira_held *held);
+extern void rapira_rs_grpc_stream_leave(const rapira_held *held);
 
 // $entries is property slot 0 and the constructor always sets it.
 static zend_always_inline zval *
@@ -49,18 +33,27 @@ rapira_grpc_metadata_entries(zend_object *metadata) {
     return OBJ_PROP_NUM(metadata, 0);
 }
 
+// client and bidi streaming stream the request; server and bidi streaming
+// stream the response
+static bool grpc_kind_streams(zval *this_ptr, bool request) {
+    zend_string *kind = Z_STR_P(zend_enum_fetch_case_value(Z_OBJ_P(this_ptr)));
+    if (zend_string_equals_literal(kind, "bidi-streaming")) {
+        return true;
+    }
+    if (request) {
+        return zend_string_equals_literal(kind, "client-streaming");
+    }
+    return zend_string_equals_literal(kind, "server-streaming");
+}
+
 ZEND_METHOD(Rapira_Grpc_MethodKind, isStreamingRequest) {
     ZEND_PARSE_PARAMETERS_NONE();
-    zval *value = zend_enum_fetch_case_value(Z_OBJ_P(ZEND_THIS));
-    RETURN_BOOL(rapira_rs_grpc_kind_streams(Z_STRVAL_P(value),
-                                            Z_STRLEN_P(value), true));
+    RETURN_BOOL(grpc_kind_streams(ZEND_THIS, true));
 }
 
 ZEND_METHOD(Rapira_Grpc_MethodKind, isStreamingResponse) {
     ZEND_PARSE_PARAMETERS_NONE();
-    zval *value = zend_enum_fetch_case_value(Z_OBJ_P(ZEND_THIS));
-    RETURN_BOOL(rapira_rs_grpc_kind_streams(Z_STRVAL_P(value),
-                                            Z_STRLEN_P(value), false));
+    RETURN_BOOL(grpc_kind_streams(ZEND_THIS, false));
 }
 
 ZEND_METHOD(Rapira_Grpc_ErrorDetail, __construct) {
@@ -70,16 +63,39 @@ ZEND_METHOD(Rapira_Grpc_ErrorDetail, __construct) {
     Z_PARAM_STR(value)
     ZEND_PARSE_PARAMETERS_END();
 
-    RAPIRA_RETURN_THROWS_UNLESS(
-        rapira_rs_ctor_grpc_error_detail(Z_OBJ_P(ZEND_THIS), type_url, value),
-        "ErrorDetail construction");
+    zend_object *obj = Z_OBJ_P(ZEND_THIS);
+    zend_update_property_str(obj->ce, obj, ZEND_STRL("typeUrl"), type_url);
+    zend_update_property_str(obj->ce, obj, ZEND_STRL("value"), value);
+}
+
+// writes the (StatusCode, message, details) triple to a Status object
+static void grpc_status_props(zend_object *obj, zval *code,
+                              zend_string *message, zval *details) {
+    zend_class_entry *ce = obj->ce;
+    zend_update_property(ce, obj, ZEND_STRL("code"), code);
+    zend_update_property_str(ce, obj, ZEND_STRL("message"), message);
+    zend_update_property(ce, obj, ZEND_STRL("details"), details);
+}
+
+// Writes message in the exception base scope, as Exception::__construct does.
+// Writes the readonly status in the GrpcException scope, so a subclass in
+// the app can call parent::__construct().
+static void grpc_exception_props(zend_object *obj, zval *code,
+                                 zend_string *message, zval *details) {
+    zend_update_property_str(zend_get_exception_base(obj), obj,
+                             ZEND_STRL("message"), message);
+    zval status;
+    object_init_ex(&status, rapira_ce_grpc_status);
+    grpc_status_props(Z_OBJ(status), code, message, details);
+    zend_update_property(rapira_ce_grpc_exception, obj, ZEND_STRL("status"),
+                         &status);
+    zval_ptr_dtor(&status);
 }
 
 // Status and GrpcException take the same (StatusCode, message, details) triple.
 static void grpc_status_ctor(INTERNAL_FUNCTION_PARAMETERS,
-                             bool (*ctor)(zend_object *, zval *, zend_string *,
-                                          zval *),
-                             const char *what) {
+                             void (*props)(zend_object *, zval *, zend_string *,
+                                           zval *)) {
     zval *code;
     zend_string *message = ZSTR_EMPTY_ALLOC();
     zval empty;
@@ -92,13 +108,11 @@ static void grpc_status_ctor(INTERNAL_FUNCTION_PARAMETERS,
     Z_PARAM_ARRAY(details)
     ZEND_PARSE_PARAMETERS_END();
 
-    RAPIRA_RETURN_THROWS_UNLESS(
-        ctor(Z_OBJ_P(ZEND_THIS), code, message, details), what);
+    props(Z_OBJ_P(ZEND_THIS), code, message, details);
 }
 
 ZEND_METHOD(Rapira_Grpc_Status, __construct) {
-    grpc_status_ctor(INTERNAL_FUNCTION_PARAM_PASSTHRU,
-                     rapira_rs_ctor_grpc_status, "Status construction");
+    grpc_status_ctor(INTERNAL_FUNCTION_PARAM_PASSTHRU, grpc_status_props);
 }
 
 ZEND_METHOD(Rapira_Grpc_Metadata, __construct) {
@@ -156,10 +170,12 @@ ZEND_METHOD(Rapira_Grpc_MethodInfo, __construct) {
     Z_PARAM_OBJECT_OF_CLASS(kind, rapira_ce_grpc_method_kind)
     ZEND_PARSE_PARAMETERS_END();
 
-    RAPIRA_RETURN_THROWS_UNLESS(
-        rapira_rs_ctor_grpc_method_info(Z_OBJ_P(ZEND_THIS), name, input_type,
-                                        output_type, kind),
-        "MethodInfo construction");
+    zend_object *obj = Z_OBJ_P(ZEND_THIS);
+    zend_class_entry *ce = obj->ce;
+    zend_update_property_str(ce, obj, ZEND_STRL("name"), name);
+    zend_update_property_str(ce, obj, ZEND_STRL("inputType"), input_type);
+    zend_update_property_str(ce, obj, ZEND_STRL("outputType"), output_type);
+    zend_update_property(ce, obj, ZEND_STRL("kind"), kind);
 }
 
 ZEND_METHOD(Rapira_Grpc_ServiceInfo, __construct) {
@@ -170,9 +186,9 @@ ZEND_METHOD(Rapira_Grpc_ServiceInfo, __construct) {
     Z_PARAM_ARRAY(methods)
     ZEND_PARSE_PARAMETERS_END();
 
-    RAPIRA_RETURN_THROWS_UNLESS(
-        rapira_rs_ctor_grpc_service_info(Z_OBJ_P(ZEND_THIS), name, methods),
-        "ServiceInfo construction");
+    zend_object *obj = Z_OBJ_P(ZEND_THIS);
+    zend_update_property_str(obj->ce, obj, ZEND_STRL("name"), name);
+    zend_update_property(obj->ce, obj, ZEND_STRL("methods"), methods);
 }
 
 ZEND_METHOD(Rapira_Grpc_Call_Context, __construct) {
@@ -190,23 +206,26 @@ ZEND_METHOD(Rapira_Grpc_Call_Context, __construct) {
     Z_PARAM_DOUBLE(received_at)
     ZEND_PARSE_PARAMETERS_END();
 
-    RAPIRA_RETURN_THROWS_UNLESS(
-        rapira_rs_ctor_grpc_context(Z_OBJ_P(ZEND_THIS), method, metadata,
-                                    !deadline_null ? &deadline : NULL, remote,
-                                    tls, protocol, received_at),
-        "Context construction");
+    if (!rapira_address_arg(remote, 4)) {
+        RETURN_THROWS();
+    }
+    zend_object *obj = Z_OBJ_P(ZEND_THIS);
+    zend_class_entry *ce = obj->ce;
+    zend_update_property_str(ce, obj, ZEND_STRL("method"), method);
+    zend_update_property(ce, obj, ZEND_STRL("metadata"), metadata);
+    if (deadline_null) {
+        zend_update_property_null(ce, obj, ZEND_STRL("deadline"));
+    } else {
+        zend_update_property_double(ce, obj, ZEND_STRL("deadline"), deadline);
+    }
+    zend_update_property(ce, obj, ZEND_STRL("remote"), remote);
+    rapira_prop_obj_or_null(ce, obj, ZEND_STRL("tls"), tls);
+    zend_update_property(ce, obj, ZEND_STRL("protocol"), protocol);
+    zend_update_property_double(ce, obj, ZEND_STRL("receivedAt"), received_at);
 }
 
 ZEND_METHOD(Rapira_Grpc_Exception_GrpcException, __construct) {
-    grpc_status_ctor(INTERNAL_FUNCTION_PARAM_PASSTHRU,
-                     rapira_rs_ctor_grpc_exception,
-                     "GrpcException construction");
-}
-
-ZEND_METHOD(Rapira_Internal_Grpc_Dispatcher, name) {
-    ZEND_PARSE_PARAMETERS_NONE();
-    // the plugin's root TOML section
-    RETURN_STRING("grpc");
+    grpc_status_ctor(INTERNAL_FUNCTION_PARAM_PASSTHRU, grpc_exception_props);
 }
 
 ZEND_METHOD(Rapira_Internal_Grpc_Dispatcher, getServices) {
@@ -215,51 +234,32 @@ ZEND_METHOD(Rapira_Internal_Grpc_Dispatcher, getServices) {
                                 "getServices");
 }
 
-// receive() sets state before PHP code can reach the object
-static void *grpc_call_state(zval *this_ptr) {
-    void *state = rapira_grpc_call_from(Z_OBJ_P(this_ptr))->state;
-    ZEND_ASSERT(state != NULL);
-    return state;
-}
-
-ZEND_METHOD(Rapira_Internal_Grpc_UnaryCall, isFinalized) {
-    ZEND_PARSE_PARAMETERS_NONE();
-    RETURN_BOOL(rapira_rs_grpc_is_finalized(grpc_call_state(ZEND_THIS)));
-}
-
-ZEND_METHOD(Rapira_Internal_Grpc_UnaryCall, isCancelled) {
-    ZEND_PARSE_PARAMETERS_NONE();
-    RETURN_BOOL(rapira_rs_grpc_is_cancelled(grpc_call_state(ZEND_THIS)));
-}
-
-// getMessage() copies the message into one zend_string on its first call.
+// getMessage() copies the message into memo slot 0 on its first call.
 // Later calls return the same zend_string.
 ZEND_METHOD(Rapira_Internal_Grpc_UnaryCall, getMessage) {
     ZEND_PARSE_PARAMETERS_NONE();
-    rapira_grpc_call_obj *call = rapira_grpc_call_from(Z_OBJ_P(ZEND_THIS));
-    if (Z_ISUNDEF(call->message)) {
+    rapira_unit_obj *call = rapira_unit_from(Z_OBJ_P(ZEND_THIS));
+    if (Z_ISUNDEF(call->memos[0])) {
         size_t len = 0;
-        const char *message =
-            rapira_rs_grpc_message(grpc_call_state(ZEND_THIS), &len);
-        ZVAL_STRINGL(&call->message, message, len);
+        const char *message = rapira_rs_grpc_message(&call->held, &len);
+        ZVAL_STRINGL(&call->memos[0], message, len);
     }
-    RETURN_COPY(&call->message);
+    RETURN_COPY(&call->memos[0]);
 }
 
 ZEND_METHOD(Rapira_Internal_Grpc_UnaryCall, getContext) {
     ZEND_PARSE_PARAMETERS_NONE();
-    RAPIRA_RETURN_THROWS_UNLESS(
-        rapira_rs_grpc_context(rapira_grpc_call_from(Z_OBJ_P(ZEND_THIS)),
-                               return_value),
-        "getContext");
+    rapira_unit_obj *call = rapira_unit_from(Z_OBJ_P(ZEND_THIS));
+    if (Z_ISUNDEF(call->memos[1])) {
+        RAPIRA_RETURN_THROWS_UNLESS(
+            rapira_rs_grpc_context(&call->held, &call->memos[1]), "getContext");
+    }
+    RETURN_COPY(&call->memos[1]);
 }
 
 ZEND_METHOD(Rapira_Internal_Grpc_UnaryCall, getResponseMetadata) {
     ZEND_PARSE_PARAMETERS_NONE();
-    RAPIRA_RETURN_THROWS_UNLESS(
-        rapira_rs_grpc_response_metadata(
-            rapira_grpc_call_from(Z_OBJ_P(ZEND_THIS)), return_value),
-        "getResponseMetadata");
+    RETURN_OBJ_COPY(Z_OBJ_P(ZEND_THIS));
 }
 
 ZEND_METHOD(Rapira_Internal_Grpc_UnaryCall, respond) {
@@ -269,9 +269,84 @@ ZEND_METHOD(Rapira_Internal_Grpc_UnaryCall, respond) {
     ZEND_PARSE_PARAMETERS_END();
 
     RAPIRA_RETURN_THROWS_UNLESS(
-        rapira_rs_grpc_respond(grpc_call_state(ZEND_THIS), ZSTR_VAL(message),
-                               ZSTR_LEN(message)),
+        rapira_rs_grpc_respond(rapira_held_of(Z_OBJ_P(ZEND_THIS)),
+                               ZSTR_VAL(message), ZSTR_LEN(message)),
         "respond");
+}
+
+// Sends one value that the generator of respond() yielded (argument 1).
+static bool grpc_stream_send(const rapira_held *held, zval *value) {
+    if (Z_TYPE_P(value) != IS_STRING) {
+        zend_argument_type_error(1, "must yield strings, %s yielded",
+                                 zend_zval_value_name(value));
+        return false;
+    }
+    return rapira_rs_grpc_stream_send(held, ZSTR_VAL(Z_STR_P(value)),
+                                      ZSTR_LEN(Z_STR_P(value)));
+}
+
+// Runs a generator to completion below this C frame so a PHP bailout crosses no
+// Rust frame. Returns true when the generator ended with the call open.
+static bool grpc_run_generator(zend_object *generator,
+                               const rapira_held *held) {
+    zend_generator *gen = (zend_generator *)generator;
+    bool open = true;
+
+    // A generator that has not run advances to its first yield, as
+    // zend_generator_ensure_initialized does:
+    // https://github.com/php/php-src/blob/php-8.5.12/Zend/zend_generators.c#L908-L914
+    if (Z_TYPE(gen->value) == IS_UNDEF && gen->execute_data &&
+        gen->node.parent == NULL) {
+        zend_generator_resume(gen);
+        gen->flags |= ZEND_GENERATOR_AT_FIRST_YIELD;
+    }
+    while (!EG(exception) && gen->execute_data) {
+        if (open) {
+            // During a yield from, the current generator holds the value.
+            zval *value = &zend_generator_get_current(gen)->value;
+            ZVAL_DEREF(value);
+            if (grpc_stream_send(held, value)) {
+                zend_generator_resume(gen);
+                continue;
+            }
+            if (EG(exception)) {
+                return false;
+            }
+            open = false;
+        }
+        zval discarded;
+        object_init_ex(&discarded, rapira_ce_work_discarded_exception);
+        zend_update_property_string(rapira_ce_work_discarded_exception,
+                                    Z_OBJ(discarded), ZEND_STRL("message"),
+                                    "the host closed the work first");
+        zend_call_method_with_1_params(generator, zend_ce_generator, NULL,
+                                       "throw", NULL, &discarded);
+        zval_ptr_dtor(&discarded);
+    }
+    if (EG(exception)) {
+        return false;
+    }
+    return open;
+}
+
+// Sends each yielded string as one message.
+ZEND_METHOD(Rapira_Internal_Grpc_ServerStreamingCall, respond) {
+    zend_object *messages;
+    ZEND_PARSE_PARAMETERS_START(1, 1)
+    Z_PARAM_OBJ_OF_CLASS(messages, zend_ce_generator)
+    ZEND_PARSE_PARAMETERS_END();
+
+    rapira_held *held = rapira_held_of(Z_OBJ_P(ZEND_THIS));
+    // a call that the host closed does not start the generator
+    RAPIRA_RETURN_THROWS_UNLESS(rapira_rs_grpc_stream_begin(held), "respond");
+    // False needs no action. With an exception pending, a call that the host
+    // did not close stays unfinalized, and fail() can end it. With none, the
+    // host closed the call, so no outcome goes out.
+    if (grpc_run_generator(messages, held)) {
+        rapira_rs_grpc_stream_end(held);
+    } else {
+        rapira_rs_grpc_stream_leave(held);
+    }
 }
 
 ZEND_METHOD(Rapira_Internal_Grpc_UnaryCall, fail) {
@@ -280,13 +355,17 @@ ZEND_METHOD(Rapira_Internal_Grpc_UnaryCall, fail) {
     Z_PARAM_OBJECT_OF_CLASS(status, rapira_ce_grpc_status)
     ZEND_PARSE_PARAMETERS_END();
 
+    // The constructor always sets $code, $message and $details in slots 0 to 2.
+    zend_object *obj = Z_OBJ_P(status);
+    zend_object *code = Z_OBJ_P(OBJ_PROP_NUM(obj, 0));
     RAPIRA_RETURN_THROWS_UNLESS(
-        rapira_rs_grpc_fail(grpc_call_state(ZEND_THIS), Z_OBJ_P(status)),
+        rapira_rs_grpc_fail(rapira_held_of(Z_OBJ_P(ZEND_THIS)),
+                            Z_LVAL_P(zend_enum_fetch_case_value(code)),
+                            Z_STR_P(OBJ_PROP_NUM(obj, 1)),
+                            Z_ARRVAL_P(OBJ_PROP_NUM(obj, 2))),
         "fail");
 }
 
-// state is NULL after the call object is gone; Rust then throws
-// AlreadyFinalizedError
 static void grpc_add(INTERNAL_FUNCTION_PARAMETERS, bool trailer, bool binary,
                      const char *what) {
     zend_string *name, *value;
@@ -295,42 +374,42 @@ static void grpc_add(INTERNAL_FUNCTION_PARAMETERS, bool trailer, bool binary,
     Z_PARAM_STR(value)
     ZEND_PARSE_PARAMETERS_END();
 
-    void *state = rapira_grpc_metadata_from(Z_OBJ_P(ZEND_THIS))->state;
     RAPIRA_RETURN_THROWS_UNLESS(
-        rapira_rs_grpc_add(state, trailer, binary, ZSTR_VAL(name),
-                           ZSTR_LEN(name), ZSTR_VAL(value), ZSTR_LEN(value)),
+        rapira_rs_grpc_add(rapira_held_of(Z_OBJ_P(ZEND_THIS)), trailer, binary,
+                           ZSTR_VAL(name), ZSTR_LEN(name), ZSTR_VAL(value),
+                           ZSTR_LEN(value)),
         what);
 }
 
-ZEND_METHOD(Rapira_Internal_Grpc_ResponseMetadata, addHeader) {
+ZEND_METHOD(Rapira_Internal_Grpc_UnaryCall, addHeader) {
     grpc_add(INTERNAL_FUNCTION_PARAM_PASSTHRU, false, false, "addHeader");
 }
 
-ZEND_METHOD(Rapira_Internal_Grpc_ResponseMetadata, addBinaryHeader) {
+ZEND_METHOD(Rapira_Internal_Grpc_UnaryCall, addBinaryHeader) {
     grpc_add(INTERNAL_FUNCTION_PARAM_PASSTHRU, false, true, "addBinaryHeader");
 }
 
-ZEND_METHOD(Rapira_Internal_Grpc_ResponseMetadata, addTrailer) {
+ZEND_METHOD(Rapira_Internal_Grpc_UnaryCall, addTrailer) {
     grpc_add(INTERNAL_FUNCTION_PARAM_PASSTHRU, true, false, "addTrailer");
 }
 
-ZEND_METHOD(Rapira_Internal_Grpc_ResponseMetadata, addBinaryTrailer) {
+ZEND_METHOD(Rapira_Internal_Grpc_UnaryCall, addBinaryTrailer) {
     grpc_add(INTERNAL_FUNCTION_PARAM_PASSTHRU, true, true, "addBinaryTrailer");
 }
 
-// state is NULL after the call object is gone; the snapshot is then empty
 static void grpc_snapshot(INTERNAL_FUNCTION_PARAMETERS, bool trailer,
                           const char *what) {
     ZEND_PARSE_PARAMETERS_NONE();
-    void *state = rapira_grpc_metadata_from(Z_OBJ_P(ZEND_THIS))->state;
     RAPIRA_RETURN_THROWS_UNLESS(
-        rapira_rs_grpc_snapshot(state, trailer, return_value), what);
+        rapira_rs_grpc_snapshot(rapira_held_of(Z_OBJ_P(ZEND_THIS)), trailer,
+                                return_value),
+        what);
 }
 
-ZEND_METHOD(Rapira_Internal_Grpc_ResponseMetadata, headers) {
+ZEND_METHOD(Rapira_Internal_Grpc_UnaryCall, headers) {
     grpc_snapshot(INTERNAL_FUNCTION_PARAM_PASSTHRU, false, "headers");
 }
 
-ZEND_METHOD(Rapira_Internal_Grpc_ResponseMetadata, trailers) {
+ZEND_METHOD(Rapira_Internal_Grpc_UnaryCall, trailers) {
     grpc_snapshot(INTERNAL_FUNCTION_PARAM_PASSTHRU, true, "trailers");
 }

@@ -1,58 +1,72 @@
+//! The accept loop, one connectrpc connection per socket, and the drain at the stop.
+
 use std::convert::Infallible;
 use std::io;
+use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::task::{Context, Poll, ready};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use bytes::Bytes;
-use connectrpc::http;
-use connectrpc::http_body::{Body, Frame, SizeHint};
 use connectrpc::server::serve_connection;
 use connectrpc::{
-    Chain, CompressionRegistry, ConnectError, ConnectRpcBody, ConnectRpcService, ConnectionConfig,
-    ConnectionInfo, DeadlinePolicy, GzipProvider, Limits, Router,
+    Chain, CompressionRegistry, ConnectError, ConnectRpcService, ConnectionConfig, ConnectionInfo,
+    GzipProvider, Limits, Router, http,
 };
-use connectrpc_health::StaticChecker;
-use http_body_util::BodyExt as _;
+use connectrpc_health::Status;
+use http_body::{Body, Frame, SizeHint};
 use hyper::body::Incoming;
-use rapira_net::{Acceptor, Serve};
-use rapira_sapi::plugin::Worker;
+use rapira_net::{Connections, Serve};
 use rapira_sapi::work::Intake;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{OwnedSemaphorePermit, watch};
-use tower::ServiceExt as _;
+use tokio::sync::{Notify, watch};
+use tokio_util::io::InspectWriter;
+use tower::Service as _;
 
-use crate::dispatch::PhpDispatcher;
-use crate::{Config, Prepared};
+use crate::Server;
+use crate::dispatch::{InFlight, PhpDispatcher};
 
-/// Everything the accept loop hands to a connection, and the drain that follows it.
-struct Serving {
-    service: ConnectRpcService<Chain<Router, PhpDispatcher>>,
-    connection: ConnectionConfig,
-    health: Arc<StaticChecker>,
-    /// Each connection holds a receiver until it ends, so `closed()` resolves when the last connection is gone.
-    shutdown: watch::Sender<bool>,
-    inflight: Arc<AtomicUsize>,
-    http2: Arc<AtomicUsize>,
-}
+/// Maximum decoded message size (4 MiB). Framed protocols add a 5-byte envelope on the wire.
+const MAX_MESSAGE_SIZE: usize = 4 * 1024 * 1024;
 
-pub(crate) struct RequestBudget {
-    pub(crate) held: Option<OwnedSemaphorePermit>,
-    error: Option<ConnectError>,
-}
+const IDLE_ARMED: u8 = 0;
+const IDLE_DISARMED: u8 = 1;
+const IDLE_TIMED_OUT: u8 = 2;
 
-struct RequestBody {
-    body: Incoming,
-    intake: Intake,
-    budget: Arc<Mutex<RequestBudget>>,
+/// Wraps an incoming request body to enforce an idle read timeout between non-empty data frames.
+struct IdleBody<B> {
+    body: B,
     idle_timeout: Duration,
-    idle: Pin<Box<tokio::time::Sleep>>,
+    idle: Option<Pin<Box<tokio::time::Sleep>>>,
+    state: Arc<AtomicU8>,
 }
 
-impl Body for RequestBody {
+impl<B> IdleBody<B> {
+    fn new(body: B, idle_timeout: Duration, state: Arc<AtomicU8>) -> Self {
+        Self {
+            body,
+            idle_timeout,
+            idle: Some(Box::pin(tokio::time::sleep(idle_timeout))),
+            state,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.idle = None;
+        let _ = self
+            .state
+            .compare_exchange(IDLE_ARMED, IDLE_DISARMED, Relaxed, Relaxed);
+    }
+}
+
+impl<B> Body for IdleBody<B>
+where
+    B: Body<Data = Bytes> + Unpin,
+    B::Error: std::error::Error + Send + Sync + 'static,
+{
     type Data = Bytes;
     type Error = io::Error;
 
@@ -61,30 +75,42 @@ impl Body for RequestBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
         let this = self.get_mut();
-        let mut budget = this.budget.lock().expect("request budget lock");
-        if budget.held.is_some() && this.idle.as_mut().poll(cx).is_ready() {
-            budget.error = Some(ConnectError::deadline_exceeded("request body idle timeout"));
-            return Poll::Ready(Some(Err(io::ErrorKind::TimedOut.into())));
+        if this.state.load(Relaxed) != IDLE_ARMED {
+            this.idle = None;
         }
-        let frame = match ready!(Pin::new(&mut this.body).poll_frame(cx)) {
-            Some(Ok(frame)) => frame,
-            Some(Err(error)) => return Poll::Ready(Some(Err(io::Error::other(error)))),
-            None => return Poll::Ready(None),
-        };
-        if let Some(data) = frame.data_ref()
-            && !data.is_empty()
-            && let Some(held) = budget.held.as_mut()
-        {
-            let bytes = held.num_permits() + data.len();
-            if let Err(error) = this.intake.grow_body(held, bytes) {
-                budget.error = Some(ConnectError::unavailable(error.to_string()));
-                return Poll::Ready(Some(Err(io::Error::other(error))));
+        match Pin::new(&mut this.body).poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let Some(idle) = this.idle.as_mut()
+                    && frame.data_ref().is_some_and(|data| !data.is_empty())
+                {
+                    idle.as_mut()
+                        .reset(tokio::time::Instant::now() + this.idle_timeout);
+                }
+                Poll::Ready(Some(Ok(frame)))
             }
-            this.idle
-                .as_mut()
-                .reset(tokio::time::Instant::now() + this.idle_timeout);
+            Poll::Ready(Some(Err(err))) => {
+                this.disarm();
+                Poll::Ready(Some(Err(io::Error::other(err))))
+            }
+            Poll::Ready(None) => {
+                this.disarm();
+                Poll::Ready(None)
+            }
+            Poll::Pending => {
+                if let Some(idle) = this.idle.as_mut()
+                    && idle.as_mut().poll(cx).is_ready()
+                {
+                    this.idle = None;
+                    let _ =
+                        this.state
+                            .compare_exchange(IDLE_ARMED, IDLE_TIMED_OUT, Relaxed, Relaxed);
+                    if this.state.load(Relaxed) == IDLE_TIMED_OUT {
+                        return Poll::Ready(Some(Err(io::ErrorKind::TimedOut.into())));
+                    }
+                }
+                Poll::Pending
+            }
         }
-        Poll::Ready(Some(Ok(frame)))
     }
 
     fn is_end_stream(&self) -> bool {
@@ -96,195 +122,102 @@ impl Body for RequestBody {
     }
 }
 
-struct InFlight(Arc<AtomicUsize>);
-
-impl InFlight {
-    fn start(count: &Arc<AtomicUsize>) -> Self {
-        count.fetch_add(1, Relaxed);
-        Self(Arc::clone(count))
-    }
-}
-
-impl Drop for InFlight {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Relaxed);
-    }
-}
-
-struct CountedBytes {
-    data: Bytes,
-    _counted: Arc<InFlight>,
-}
-
-impl AsRef<[u8]> for CountedBytes {
-    fn as_ref(&self) -> &[u8] {
-        &self.data
-    }
+/// Everything the accept loop hands to a connection, and the drain that follows it.
+#[derive(Clone)]
+struct Serving {
+    service: ConnectRpcService<Chain<Router, PhpDispatcher>>,
+    connection: ConnectionConfig,
+    health_rx: watch::Receiver<Status>,
+    health: Arc<Mutex<Option<watch::Sender<Status>>>>,
+    connections: Arc<Connections>,
+    /// The calls whose response is not complete: a unary call until its response is ready, and a stream of PHP until its body ends.
+    inflight: Arc<AtomicUsize>,
 }
 
 impl Serving {
-    fn start(intake: Intake, config: &Config, router: Router, health: Arc<StaticChecker>) -> Self {
-        tracing::info!(target: "grpc", "listening on {}", config.listen);
-        let mut deadlines = DeadlinePolicy::new();
-        if let Some(timeout) = config.default_timeout {
-            deadlines = deadlines.with_default_timeout(timeout);
-        }
-        if let Some(max) = config.max_timeout {
-            deadlines = deadlines.with_max(max);
-        }
-        let dispatcher = PhpDispatcher {
-            schema: Arc::clone(&config.schema),
-            intake,
-        };
-        // The plugin routes come first, so a configured service cannot hide health or reflection.
-        let mut service = ConnectRpcService::new(Chain(router, dispatcher))
-            .with_limits(
-                Limits::default()
-                    .with_max_message_size(4 * 1024 * 1024)
-                    .with_max_request_body_size(4 * 1024 * 1024 + 5),
-            )
-            .with_deadline_policy(deadlines)
-            // The default registry offers every codec that the build compiles, zstd included.
-            .with_compression(CompressionRegistry::new().register(GzipProvider::default()));
-        for interceptor in &config.interceptors {
-            service = service.with_interceptor_arc(Arc::clone(interceptor));
-        }
-        Self {
-            service,
-            connection: ConnectionConfig::new()
-                .with_http2_keepalive_interval(config.keepalive_interval)
-                .with_http2_keepalive_timeout(config.keepalive_timeout),
-            health,
-            shutdown: watch::Sender::new(false),
-            inflight: Arc::new(AtomicUsize::new(0)),
-            http2: Arc::new(AtomicUsize::new(0)),
-        }
-    }
-
     fn spawn<I>(&self, io: I, info: ConnectionInfo)
     where
         I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let open = self.shutdown.subscribe();
-        let mut stop = open.clone();
-        let draining = open.clone();
-        let http1 = Arc::new(AtomicBool::new(false));
-        let (mark, close) = (Arc::clone(&http1), Arc::clone(&http1));
+        let mut stop = self.health_rx.clone();
+        let draining = stop.clone();
+        // Trigger hyper's graceful_shutdown only for HTTP/2 (whose first server write starts with the 0 byte of the initial SETTINGS frame length: https://www.rfc-editor.org/rfc/rfc9113#section-3.4).
+        // HTTP/1.1 keep-alive connections stay open to serve one final request with `Connection: close`.
+        let h2 = Arc::new(Notify::new());
+        let mut first = Some(Arc::clone(&h2));
+        let io = InspectWriter::new(io, move |bytes| {
+            if let Some(h2) = first.take()
+                && bytes.first() == Some(&0)
+            {
+                h2.notify_one();
+            }
+        });
         let inflight = Arc::clone(&self.inflight);
-        let http2 = Arc::new(OnceLock::new());
-        let counted_http2 = Arc::clone(&http2);
-        let http2_connections = Arc::clone(&self.http2);
-        let rpc = self.service.clone();
-        let intake = rpc.dispatcher().1.intake.clone();
         let idle_timeout = self.connection.http2_keepalive_timeout();
-        let service = tower::service_fn(move |mut request: http::Request<Incoming>| {
-            let rpc = rpc.clone();
-            let intake = intake.clone();
+        let mut service = self.service.clone();
+        let service = tower::service_fn(move |req: http::Request<Incoming>| {
+            let http1 = req.version() < http::Version::HTTP_2;
+            let draining = draining.clone();
+            let counted = InFlight::start(&inflight);
+            let headers = req.headers().clone();
+            let idle_state = Arc::new(AtomicU8::new(IDLE_ARMED));
+            let req = req.map(|body| IdleBody::new(body, idle_timeout, Arc::clone(&idle_state)));
+            let call = service.call(req);
             async move {
-                let headers = request.headers().clone();
-                let held = match intake.reserve_body(0) {
-                    Ok(held) => held,
-                    Err(error) => {
-                        return Ok(ConnectError::unavailable(error.to_string())
-                            .into_http_response(&headers));
-                    }
+                let response = call.await?;
+                // Disarm on return so long-lived bidi streams (reflection) are not cut between messages.
+                let timed_out = idle_state
+                    .compare_exchange(IDLE_ARMED, IDLE_DISARMED, Relaxed, Relaxed)
+                    .is_err()
+                    && idle_state.load(Relaxed) == IDLE_TIMED_OUT;
+                let mut response = if timed_out {
+                    ConnectError::deadline_exceeded("request body idle timeout")
+                        .into_http_response(&headers)
+                } else {
+                    response
                 };
-                let budget = Arc::new(Mutex::new(RequestBudget {
-                    held: Some(held),
-                    error: None,
-                }));
-                request.extensions_mut().insert(Arc::clone(&budget));
-                let request = request.map(|body| RequestBody {
-                    body,
-                    intake,
-                    budget: Arc::clone(&budget),
-                    idle_timeout,
-                    idle: Box::pin(tokio::time::sleep(idle_timeout)),
-                });
-                let response = rpc.oneshot(request).await?;
-                let error = {
-                    let mut budget = budget.lock().expect("request budget lock");
-                    // Reflection streams keep their per-message limit after service setup.
-                    drop(budget.held.take());
-                    budget.error.take()
-                };
-                Ok::<_, Infallible>(match error {
-                    Some(error) => error.into_http_response(&headers),
-                    None => response,
-                })
-            }
-        })
-        .map_request(move |req: http::Request<_>| {
-            mark.store(req.version() < http::Version::HTTP_2, Relaxed);
-            if req.version() == http::Version::HTTP_2 {
-                counted_http2.get_or_init(|| InFlight::start(&http2_connections));
-            }
-            req
-        })
-        .map_response(move |response| {
-            let mut response = status_in_trailers(response);
-            if close.load(Relaxed) && *draining.borrow() {
-                response.headers_mut().insert(
-                    http::header::CONNECTION,
-                    http::HeaderValue::from_static("close"),
-                );
-            }
-            response
-        })
-        .map_future(move |call| {
-            let counted = Arc::new(InFlight::start(&inflight));
-            async move {
-                call.await.map(|response| {
-                    response.map(|body| {
-                        body.map_frame(move |frame| {
-                            // Transport buffers can retain data after the body is dropped.
-                            frame.map_data(|data| {
-                                Bytes::from_owner(CountedBytes {
-                                    data,
-                                    _counted: Arc::clone(&counted),
-                                })
-                            })
-                        })
-                    })
-                })
+                status_in_trailers(response.headers_mut());
+                if http1 && *draining.borrow() == Status::NotServing {
+                    response.headers_mut().insert(
+                        http::header::CONNECTION,
+                        http::HeaderValue::from_static("close"),
+                    );
+                }
+                drop(counted);
+                Ok::<_, Infallible>(response)
             }
         });
         let connection = serve_connection(io, info, service, self.connection.clone(), async move {
-            let _ = stop.wait_for(|stop| *stop).await;
-            if http1.load(Relaxed) {
-                std::future::pending::<()>().await;
-            }
+            let _ = stop.changed().await;
+            h2.notified().await;
         });
-        tokio::spawn(async move {
-            // The shutdown future drops its receiver when shutdown starts, and the calls in flight continue after that. `open` keeps `closed()` pending until the connection ends.
+        self.connections.spawn(async move {
             let closed = connection.await;
-            drop(http2);
-            drop(open);
             tracing::debug!(target: "grpc", "connection closed: {:?}", closed.reason());
         });
     }
 
-    /// Waits out the connections in flight. The acceptor is already gone.
-    async fn drain(self, fatal: Option<anyhow::Error>, grace: Duration) -> Result<()> {
-        // `StaticChecker::shutdown` only sets NOT_SERVING. A `Watch` stream ends only when its service is removed, and an open stream holds its connection until the grace ends.
-        self.health.shutdown();
-        for name in self.health.services() {
-            self.health.remove_service(&name);
+    /// Waits for the open connections after the listener stops or fails.
+    async fn drain(self, run: Result<()>, grace: Duration) -> Result<()> {
+        if let Some(health) = self.health.lock().expect("health lock").take() {
+            health.send_replace(Status::NotServing);
+            drop(health);
         }
         tracing::info!(target: "grpc", "draining open connections");
-        self.shutdown.send_replace(true);
-        let drained = tokio::time::timeout(grace, self.shutdown.closed())
-            .await
-            .is_ok();
-        if let Some(e) = fatal {
-            return Err(e);
-        }
+        let drained = self.connections.drain(grace).await;
+        // An HTTP/1.1 connection that stays idle until the deadline holds no call, so only a call in flight fails the drain.
         let cut = self.inflight.load(Relaxed);
-        let http2 = self.http2.load(Relaxed);
-        if !drained && (cut > 0 || http2 > 0) {
-            return Err(anyhow!(
-                "grpc drain timed out after {grace:?}; {cut} call(s) and {http2} HTTP/2 connection(s) remain"
-            ));
+        let drain_err = (!drained && cut > 0).then(|| {
+            anyhow!("grpc drain timed out after {grace:?}; {cut} call(s) in flight were cut")
+        });
+        if let Err(err) = run {
+            if let Some(drain_err) = drain_err {
+                tracing::warn!(target: "grpc", "{drain_err}");
+            }
+            return Err(err);
+        }
+        if let Some(drain_err) = drain_err {
+            return Err(drain_err);
         }
         tracing::info!(target: "grpc", "drained cleanly; accept loop stopped");
         Ok(())
@@ -292,33 +225,436 @@ impl Serving {
 }
 
 impl Serve for Serving {
-    fn spawn_tcp(&self, stream: tokio::net::TcpStream, peer: std::net::SocketAddr) {
-        let mut info = ConnectionInfo::new().with_peer_addr(peer);
-        info.extensions_mut().insert(peer);
-        self.spawn(stream, info);
+    fn spawn_tcp(&self, stream: std::net::TcpStream, peer: SocketAddr) {
+        match tokio::net::TcpStream::from_std(stream) {
+            Ok(stream) => {
+                let mut info = ConnectionInfo::new().with_peer_addr(peer);
+                info.extensions_mut().insert(peer);
+                self.spawn(stream, info);
+            }
+            Err(e) => {
+                tracing::debug!(target: "grpc", "registering tcp connection from {peer}: {e}");
+            }
+        }
     }
 }
 
-/// A gRPC error carries its whole status in the trailers. connectrpc also copies the code and the message into the head, and a client that takes the status from the head, such as tonic, then drops the details and the trailers: https://github.com/connectrpc/connect-rust/issues/286. Only that copy puts these fields in a head, because PHP cannot set a `grpc-` field.
-fn status_in_trailers(
-    mut response: http::Response<ConnectRpcBody>,
-) -> http::Response<ConnectRpcBody> {
-    let headers = response.headers_mut();
+/// A gRPC error carries its whole status in the trailers. connectrpc also copies the code and the message into the head. A client that takes the status from the head, such as tonic, then drops the details and the trailers. See https://github.com/connectrpc/connect-rust/issues/286. Only that copy puts these fields in a head, because PHP cannot set a `grpc-` field.
+fn status_in_trailers(headers: &mut http::HeaderMap) {
     headers.remove("grpc-status");
     headers.remove("grpc-message");
-    response
 }
 
-/// Runs the accept loop on the calling thread until the stop flag, then drains the connections.
-pub(crate) fn serve(config: Config, prepared: Prepared, worker: Worker) -> Result<()> {
-    let Worker {
-        handle,
+pub(crate) async fn serve(
+    server: Server,
+    intake: Intake,
+    stop: watch::Receiver<bool>,
+    drain_grace: Duration,
+) -> Result<()> {
+    let inflight = Arc::new(AtomicUsize::new(0));
+    let dispatcher = PhpDispatcher {
+        schema: server.schema,
         intake,
-        stop,
-        drain_grace,
-    } = worker;
-    let acceptor = Acceptor::adopt(prepared.listener, stop, &handle)?;
-    let serving = Serving::start(intake, &config, prepared.router, prepared.health);
-    let fatal = acceptor.run(&handle, &serving);
-    handle.block_on(serving.drain(fatal, drain_grace))
+        inflight: Arc::clone(&inflight),
+    };
+    // The plugin routes come first, so a configured service cannot hide health or reflection.
+    let mut service = ConnectRpcService::new(Chain(server.router, dispatcher))
+        .with_limits(
+            Limits::default()
+                .with_max_message_size(MAX_MESSAGE_SIZE)
+                .with_max_request_body_size(MAX_MESSAGE_SIZE + 5),
+        )
+        .with_deadline_policy(server.deadlines)
+        // The default registry offers every codec that the build compiles, zstd included.
+        // The default policy compresses a reply of 1 KiB or more for a client that accepts gzip. The dispatcher turns it off per reply.
+        .with_compression(CompressionRegistry::new().register(GzipProvider::default()));
+    // Interceptors cover GET and POST requests to every route: PHP, health, reflection and unknown paths.
+    for interceptor in server.interceptors {
+        service = service.with_interceptor_arc(interceptor);
+    }
+    let health_rx = server.health.subscribe();
+    let serving = Serving {
+        service,
+        connection: server.connection,
+        health_rx,
+        health: Arc::new(Mutex::new(Some(server.health))),
+        connections: Arc::new(Connections::default()),
+        inflight,
+    };
+    let run = server.listener.run(stop, serving.clone()).await;
+    serving.drain(run, drain_grace).await
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{HashMap, VecDeque};
+    use std::sync::atomic::AtomicBool;
+
+    use buffa_descriptor::DescriptorPool;
+    use rapira_sapi::queue::PoolQueue;
+
+    use super::*;
+    use crate::schema::Schema;
+
+    fn test_serving() -> (Serving, watch::Receiver<Status>, Arc<AtomicUsize>) {
+        let (_queue, intake) = PoolQueue::new();
+        let schema = Arc::new(Schema {
+            pool: Arc::new(DescriptorPool::decode(&[]).expect("empty descriptor pool")),
+            methods: HashMap::new(),
+            services: Vec::new(),
+        });
+        let inflight = Arc::new(AtomicUsize::new(0));
+        let dispatcher = PhpDispatcher {
+            schema,
+            intake,
+            inflight: Arc::clone(&inflight),
+        };
+        let service = ConnectRpcService::new(Chain(Router::new(), dispatcher));
+        let (health_tx, health_rx) = watch::channel(Status::Serving);
+        let serving = Serving {
+            service,
+            connection: ConnectionConfig::default(),
+            health_rx: health_rx.clone(),
+            health: Arc::new(Mutex::new(Some(health_tx))),
+            connections: Arc::new(Connections::default()),
+            inflight: Arc::clone(&inflight),
+        };
+        (serving, health_rx, inflight)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn drain_runs_after_listener_error_and_preserves_primary_error() {
+        struct Case {
+            name: &'static str,
+            run_err: Option<&'static str>,
+            connection_finishes: bool,
+            want_err_contains: Option<&'static str>,
+        }
+        let cases = [
+            Case {
+                name: "clean stop drains active connection and returns Ok",
+                run_err: None,
+                connection_finishes: true,
+                want_err_contains: None,
+            },
+            Case {
+                name: "listener error drains active connection before returning listener error",
+                run_err: Some("listener failed"),
+                connection_finishes: true,
+                want_err_contains: Some("listener failed"),
+            },
+            Case {
+                name: "listener error with stuck inflight call drains for grace and returns listener error",
+                run_err: Some("listener failed"),
+                connection_finishes: false,
+                want_err_contains: Some("listener failed"),
+            },
+            Case {
+                name: "clean stop with stuck inflight call returns drain timeout error",
+                run_err: None,
+                connection_finishes: false,
+                want_err_contains: Some("grpc drain timed out"),
+            },
+        ];
+
+        for case in cases {
+            let (serving, mut health_rx, inflight) = test_serving();
+            let finished = Arc::new(AtomicBool::new(false));
+            let finished_clone = Arc::clone(&finished);
+            let inflight_clone = Arc::clone(&inflight);
+            let mut conn_health = health_rx.clone();
+            let finishes = case.connection_finishes;
+            serving.connections.spawn(async move {
+                let _guard = InFlight::start(&inflight_clone);
+                if finishes {
+                    let _ = conn_health.wait_for(|&s| s == Status::NotServing).await;
+                    finished_clone.store(true, Relaxed);
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            });
+            tokio::task::yield_now().await;
+
+            let run = match case.run_err {
+                Some(msg) => Err(anyhow!(msg)),
+                None => Ok(()),
+            };
+            let got = serving.drain(run, Duration::from_millis(30)).await;
+            assert_eq!(
+                *health_rx.borrow_and_update(),
+                Status::NotServing,
+                "{}",
+                case.name
+            );
+            assert_eq!(
+                finished.load(Relaxed),
+                case.connection_finishes,
+                "{}",
+                case.name
+            );
+            match case.want_err_contains {
+                None => assert!(got.is_ok(), "{}: got={got:?}", case.name),
+                Some(needle) => {
+                    let msg = format!("{:#}", got.expect_err(case.name));
+                    assert!(msg.contains(needle), "{}: msg={msg}", case.name);
+                }
+            }
+        }
+    }
+
+    enum BodyEvent {
+        Data(&'static [u8]),
+        Wait(Duration),
+        Err,
+        End,
+    }
+
+    struct ScriptedBody {
+        events: VecDeque<BodyEvent>,
+        sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    }
+
+    impl ScriptedBody {
+        fn new(events: impl IntoIterator<Item = BodyEvent>) -> Self {
+            Self {
+                events: events.into_iter().collect(),
+                sleep: None,
+            }
+        }
+    }
+
+    impl Body for ScriptedBody {
+        type Data = Bytes;
+        type Error = io::Error;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
+            loop {
+                if let Some(sleep) = self.sleep.as_mut() {
+                    if sleep.as_mut().poll(cx).is_pending() {
+                        return Poll::Pending;
+                    }
+                    self.sleep = None;
+                }
+                match self.events.pop_front() {
+                    Some(BodyEvent::Wait(d)) => {
+                        self.sleep = Some(Box::pin(tokio::time::sleep(d)));
+                    }
+                    Some(BodyEvent::Data(bytes)) => {
+                        return Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(bytes)))));
+                    }
+                    Some(BodyEvent::Err) => {
+                        return Poll::Ready(Some(Err(io::Error::other("read failed"))));
+                    }
+                    Some(BodyEvent::End) | None => return Poll::Ready(None),
+                }
+            }
+        }
+    }
+
+    async fn next_frame(
+        body: &mut IdleBody<ScriptedBody>,
+    ) -> Option<Result<Frame<Bytes>, io::Error>> {
+        std::future::poll_fn(|cx| Pin::new(&mut *body).poll_frame(cx)).await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_body_enforces_frame_timeout_and_disarms() {
+        enum Scenario {
+            StalledTimesOut,
+            NonEmptyFrameResetsTimeout,
+            EmptyFrameDoesNotResetTimeout,
+            EndDisarmsTimer,
+            ErrorDisarmsTimer,
+            ExternalDisarmStopsTimeout,
+        }
+        struct Case {
+            name: &'static str,
+            scenario: Scenario,
+        }
+        let cases = [
+            Case {
+                name: "stalled body fails with TimedOut and sets IDLE_TIMED_OUT",
+                scenario: Scenario::StalledTimesOut,
+            },
+            Case {
+                name: "non-empty frames under idle_timeout succeed past total idle_timeout",
+                scenario: Scenario::NonEmptyFrameResetsTimeout,
+            },
+            Case {
+                name: "empty data frame does not reset idle timer",
+                scenario: Scenario::EmptyFrameDoesNotResetTimeout,
+            },
+            Case {
+                name: "end of stream disarms idle timer",
+                scenario: Scenario::EndDisarmsTimer,
+            },
+            Case {
+                name: "body error disarms idle timer",
+                scenario: Scenario::ErrorDisarmsTimer,
+            },
+            Case {
+                name: "external disarm allows long idle pause on bidi streams",
+                scenario: Scenario::ExternalDisarmStopsTimeout,
+            },
+        ];
+
+        let timeout = Duration::from_secs(1);
+        for case in cases {
+            let state = Arc::new(AtomicU8::new(IDLE_ARMED));
+            match case.scenario {
+                Scenario::StalledTimesOut => {
+                    let mut body = IdleBody::new(
+                        ScriptedBody::new([BodyEvent::Wait(Duration::from_secs(5))]),
+                        timeout,
+                        Arc::clone(&state),
+                    );
+                    let err = next_frame(&mut body)
+                        .await
+                        .expect("frame result")
+                        .expect_err("timed out");
+                    assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{}", case.name);
+                    assert_eq!(state.load(Relaxed), IDLE_TIMED_OUT, "{}", case.name);
+                    assert!(body.idle.is_none(), "{}", case.name);
+                }
+                Scenario::NonEmptyFrameResetsTimeout => {
+                    let mut body = IdleBody::new(
+                        ScriptedBody::new([
+                            BodyEvent::Wait(Duration::from_millis(700)),
+                            BodyEvent::Data(b"a"),
+                            BodyEvent::Wait(Duration::from_millis(700)),
+                            BodyEvent::Data(b"b"),
+                            BodyEvent::End,
+                        ]),
+                        timeout,
+                        Arc::clone(&state),
+                    );
+                    let f1 = next_frame(&mut body).await.unwrap().unwrap();
+                    assert_eq!(f1.into_data().unwrap().as_ref(), b"a", "{}", case.name);
+                    let f2 = next_frame(&mut body).await.unwrap().unwrap();
+                    assert_eq!(f2.into_data().unwrap().as_ref(), b"b", "{}", case.name);
+                    assert!(next_frame(&mut body).await.is_none(), "{}", case.name);
+                    assert_eq!(state.load(Relaxed), IDLE_DISARMED, "{}", case.name);
+                }
+                Scenario::EmptyFrameDoesNotResetTimeout => {
+                    let mut body = IdleBody::new(
+                        ScriptedBody::new([
+                            BodyEvent::Wait(Duration::from_millis(600)),
+                            BodyEvent::Data(b""),
+                            BodyEvent::Wait(Duration::from_millis(600)),
+                            BodyEvent::Data(b"late"),
+                        ]),
+                        timeout,
+                        Arc::clone(&state),
+                    );
+                    let f1 = next_frame(&mut body).await.unwrap().unwrap();
+                    assert!(f1.into_data().unwrap().is_empty(), "{}", case.name);
+                    let err = next_frame(&mut body)
+                        .await
+                        .expect("frame result")
+                        .expect_err("timed out");
+                    assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{}", case.name);
+                    assert_eq!(state.load(Relaxed), IDLE_TIMED_OUT, "{}", case.name);
+                }
+                Scenario::EndDisarmsTimer => {
+                    let mut body = IdleBody::new(
+                        ScriptedBody::new([BodyEvent::End]),
+                        timeout,
+                        Arc::clone(&state),
+                    );
+                    assert!(next_frame(&mut body).await.is_none(), "{}", case.name);
+                    assert_eq!(state.load(Relaxed), IDLE_DISARMED, "{}", case.name);
+                    assert!(body.idle.is_none(), "{}", case.name);
+                }
+                Scenario::ErrorDisarmsTimer => {
+                    let mut body = IdleBody::new(
+                        ScriptedBody::new([BodyEvent::Err]),
+                        timeout,
+                        Arc::clone(&state),
+                    );
+                    let err = next_frame(&mut body)
+                        .await
+                        .expect("frame result")
+                        .expect_err("body error");
+                    assert_eq!(err.kind(), io::ErrorKind::Other, "{}", case.name);
+                    assert_eq!(state.load(Relaxed), IDLE_DISARMED, "{}", case.name);
+                    assert!(body.idle.is_none(), "{}", case.name);
+                }
+                Scenario::ExternalDisarmStopsTimeout => {
+                    let mut body = IdleBody::new(
+                        ScriptedBody::new([
+                            BodyEvent::Data(b"first"),
+                            BodyEvent::Wait(Duration::from_secs(5)),
+                            BodyEvent::Data(b"later"),
+                            BodyEvent::End,
+                        ]),
+                        timeout,
+                        Arc::clone(&state),
+                    );
+                    let f1 = next_frame(&mut body).await.unwrap().unwrap();
+                    assert_eq!(f1.into_data().unwrap().as_ref(), b"first", "{}", case.name);
+                    state.store(IDLE_DISARMED, Relaxed);
+                    let f2 = next_frame(&mut body).await.unwrap().unwrap();
+                    assert_eq!(f2.into_data().unwrap().as_ref(), b"later", "{}", case.name);
+                    assert!(body.idle.is_none(), "{}", case.name);
+                    assert!(next_frame(&mut body).await.is_none(), "{}", case.name);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn status_in_trailers_removes_grpc_status_headers_only() {
+        struct Case {
+            name: &'static str,
+            headers: &'static [(&'static str, &'static str)],
+            want: &'static [(&'static str, &'static str)],
+        }
+        let cases = [
+            Case {
+                name: "removes grpc-status and grpc-message while preserving other headers",
+                headers: &[
+                    ("grpc-status", "4"),
+                    ("grpc-message", "timeout"),
+                    ("content-type", "application/grpc"),
+                    ("x-keep", "1"),
+                ],
+                want: &[("content-type", "application/grpc"), ("x-keep", "1")],
+            },
+            Case {
+                name: "leaves response unchanged when status headers are absent",
+                headers: &[
+                    ("content-type", "application/json"),
+                    ("vary", "accept-encoding"),
+                ],
+                want: &[
+                    ("content-type", "application/json"),
+                    ("vary", "accept-encoding"),
+                ],
+            },
+        ];
+
+        for case in cases {
+            let mut headers = http::HeaderMap::new();
+            for (k, v) in case.headers {
+                headers.insert(
+                    http::HeaderName::from_static(k),
+                    http::HeaderValue::from_static(v),
+                );
+            }
+            status_in_trailers(&mut headers);
+            for (k, v) in case.want {
+                assert_eq!(
+                    headers.get(*k).and_then(|h| h.to_str().ok()),
+                    Some(*v),
+                    "{}: {k}",
+                    case.name
+                );
+            }
+            assert!(!headers.contains_key("grpc-status"), "{}", case.name);
+            assert!(!headers.contains_key("grpc-message"), "{}", case.name);
+        }
+    }
 }
