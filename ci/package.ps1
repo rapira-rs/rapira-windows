@@ -16,7 +16,7 @@ if (([string] $identity.php_version) -match '^8\.[45]\.') {
 $ext = Join-Path $Destination 'ext'
 New-Item -ItemType Directory $ext -Force | Out-Null
 Copy-Item $Binary (Join-Path $Destination 'rapira.exe')
-foreach ($file in @('README.md', 'UPSTREAM.md', 'LICENSE')) {
+foreach ($file in @('README.md', 'LICENSE')) {
     Copy-Item (Join-Path $repo $file) $Destination
 }
 Copy-Item (Join-Path $repo 'examples') $Destination -Recurse
