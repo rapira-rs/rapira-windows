@@ -1,6 +1,6 @@
 #Requires -Version 5.1
 param(
-    [ValidateSet('8.4', '8.5')] [string] $PhpVersion = '8.5',
+    [ValidateSet('8.4', '8.5', '8.6')] [string] $PhpVersion = '8.6',
     [string] $InstallDirectory = (Join-Path $env:LOCALAPPDATA 'Programs\Rapira')
 )
 

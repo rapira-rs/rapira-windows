@@ -16,6 +16,7 @@ jobs:
     outputs:
       php84: ${{ steps.php84.outputs.spec }}
       php85: ${{ steps.php85.outputs.spec }}
+      php86: ${{ steps.php86.outputs.spec }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
@@ -34,6 +35,11 @@ jobs:
         run: |
           $spec = ./ci/resolve-php.ps1 -Branch 8.5
           "spec=$spec" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
+      - id: php86
+        shell: pwsh
+        run: |
+          $spec = ./ci/resolve-php.ps1 -Branch 8.6
+          "spec=$spec" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
 
   test:
     needs: prepare
@@ -42,13 +48,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        php: ['8.4', '8.5']
+        php: ['8.4', '8.5', '8.6']
         arch: [x86_64, arm64]
         include:
           - php: '8.4'
             spec: ${{ needs.prepare.outputs.php84 }}
           - php: '8.5'
             spec: ${{ needs.prepare.outputs.php85 }}
+          - php: '8.6'
+            spec: ${{ needs.prepare.outputs.php86 }}
           - arch: x86_64
             runner: windows-latest
           - arch: arm64
@@ -68,18 +76,18 @@ jobs:
           path: ${{ env.PHP_INSTALL_DIR }}
           key: ${{ fromJSON(matrix.spec).source_cache_key }}-${{ matrix.arch }}-${{ hashFiles('ci/build-php.ps1', 'ci/build-common.ps1', 'ci/php-*', 'ci/*dependencies*', 'ci/windows-extensions.txt') }}
       - name: Restore ARM64 dependencies
-        if: matrix.arch == 'arm64' && steps.php-cache.outputs.cache-hit != 'true'
+        if: matrix.arch == 'arm64' && matrix.php != '8.6' && steps.php-cache.outputs.cache-hit != 'true'
         id: deps-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/rapira-php-dependencies/arm64
           key: php-dependencies-arm64-${{ hashFiles('ci/build-dependencies.ps1', 'ci/build-common.ps1', 'ci/php-dependencies-arm64.json') }}
       - name: Build ARM64 dependencies
-        if: matrix.arch == 'arm64' && steps.php-cache.outputs.cache-hit != 'true'
+        if: matrix.arch == 'arm64' && matrix.php != '8.6' && steps.php-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: ./ci/build-dependencies.ps1 -InstallDirectory "$env:RUNNER_TEMP\rapira-php-dependencies\arm64"
       - name: Save ARM64 dependencies
-        if: matrix.arch == 'arm64' && steps.php-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true'
+        if: matrix.arch == 'arm64' && matrix.php != '8.6' && steps.php-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/rapira-php-dependencies/arm64
@@ -116,10 +124,14 @@ jobs:
           ./dev.ps1 -Task build -Release -Devel $env:PHP_DEVEL_DIR -Runtime $env:PHP_RUNTIME
           $target = if ('${{ matrix.arch }}' -eq 'arm64') { 'aarch64-pc-windows-msvc' } else { 'x86_64-pc-windows-msvc' }
           ./ci/package.ps1 -Binary "target\$target\release\rapira.exe" -PhpInstall $env:PHP_INSTALL_DIR -Destination "$env:RUNNER_TEMP\bundle"
-          $profile = if ('${{ matrix.arch }}' -eq 'arm64') { 'debug' } else { 'release' }
-          $e2e = @(Get-ChildItem "target\$target\$profile\deps\e2e-*.exe")
+          $profile = if ('${{ matrix.arch }}' -eq 'arm64') { 'dev' } else { 'release' }
+          $e2e = @(cargo test --locked -p tests --test e2e --features e2e --target $target --profile $profile --no-run --message-format=json |
+            ForEach-Object { $_ | ConvertFrom-Json } |
+            Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'e2e' -and $_.executable } |
+            ForEach-Object { $_.executable })
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ($e2e.Count -ne 1) { throw 'Expected one end-to-end test executable.' }
-          "INSTALL_E2E=$($e2e[0].FullName)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "INSTALL_E2E=$($e2e[0])" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
       - name: Installer with Windows PowerShell
         shell: powershell
         run: ./ci/test-install.ps1 -Bundle "$env:RUNNER_TEMP\bundle" -E2e $env:INSTALL_E2E
@@ -137,19 +149,19 @@ jobs:
         with: { persist-credentials: false }
       - name: Set PHP install path
         run: |
-          "PHP_INSTALL_DIR=$env:RUNNER_TEMP\php-x86_64\${{ fromJSON(needs.prepare.outputs.php85).php_version }}" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "PHP_INSTALL_DIR=$env:RUNNER_TEMP\php-x86_64\${{ fromJSON(needs.prepare.outputs.php86).php_version }}" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
       - name: Restore native PHP
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ env.PHP_INSTALL_DIR }}
-          key: ${{ fromJSON(needs.prepare.outputs.php85).source_cache_key }}-x86_64-${{ hashFiles('ci/build-php.ps1', 'ci/build-common.ps1', 'ci/php-*', 'ci/*dependencies*', 'ci/windows-extensions.txt') }}
-      - name: Build native PHP 8.5
+          key: ${{ fromJSON(needs.prepare.outputs.php86).source_cache_key }}-x86_64-${{ hashFiles('ci/build-php.ps1', 'ci/build-common.ps1', 'ci/php-*', 'ci/*dependencies*', 'ci/windows-extensions.txt') }}
+      - name: Build native PHP 8.6
         shell: pwsh
         run: |
           ./ci/build-php.ps1 `
-            -PhpVersion '${{ fromJSON(needs.prepare.outputs.php85).php_version }}' `
-            -SourceUrl '${{ fromJSON(needs.prepare.outputs.php85).source_url }}' `
-            -SourceSha256 '${{ fromJSON(needs.prepare.outputs.php85).source_sha256 }}' `
+            -PhpVersion '${{ fromJSON(needs.prepare.outputs.php86).php_version }}' `
+            -SourceUrl '${{ fromJSON(needs.prepare.outputs.php86).source_url }}' `
+            -SourceSha256 '${{ fromJSON(needs.prepare.outputs.php86).source_sha256 }}' `
             -InstallDirectory $env:PHP_INSTALL_DIR
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
@@ -160,7 +172,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-on-failure: true
-          key: coverage-php-${{ fromJSON(needs.prepare.outputs.php85).php_version }}
+          key: coverage-php-${{ fromJSON(needs.prepare.outputs.php86).php_version }}
       - name: Generate coverage
         run: ./dev.ps1 -Task coverage -Devel $env:PHP_DEVEL_DIR -Runtime $env:PHP_RUNTIME
       - name: Upload to Codecov

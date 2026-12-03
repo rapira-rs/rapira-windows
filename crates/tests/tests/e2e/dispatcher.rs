@@ -1,11 +1,11 @@
-use rapira_sapi::Mode;
+use rapira_config::Mode;
 use serde_json::json;
 use tests::wire::submit;
-use tests::{drain, fixture, req, server_log};
+use tests::{StatusBody, drain, fixture, req, server_log};
 
-use crate::harness::Spawn;
+use crate::harness::{Spawn, wait_metrics};
 
-/// Outside dispatcher mode the call throws `NoDispatcherError`, catchable by its own name and by its stock parent.
+/// Outside dispatcher mode, get_dispatcher() throws NoDispatcherError, catchable by its class or parent class.
 #[test]
 fn get_dispatcher_outside_dispatcher_mode_throws() -> anyhow::Result<()> {
     let srv = Spawn::http(
@@ -13,7 +13,7 @@ fn get_dispatcher_outside_dispatcher_mode_throws() -> anyhow::Result<()> {
         fixture("dispatcher/not-in-dispatcher-mode.php"),
     )
     .spawn();
-    let (status, body) = drain(submit(srv.addr, req("/"))?);
+    let StatusBody { status, body } = drain(submit(srv.addr, req("/"))?);
 
     assert_eq!(
         status, 200,
@@ -22,6 +22,7 @@ fn get_dispatcher_outside_dispatcher_mode_throws() -> anyhow::Result<()> {
     for line in [
         "class: Rapira\\Exception\\NoDispatcherError",
         "rapira: yes",
+        "message: Dispatcher is only available in Mode::Dispatcher\n",
         "timeout-as-runtime: yes",
         "done",
     ] {
@@ -30,13 +31,13 @@ fn get_dispatcher_outside_dispatcher_mode_throws() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Dispatcher singleton identity, interface chain, and blocked clone, reported through the app log.
+/// The app log reports the identity of the dispatcher singleton, its interface chain, and the blocked clone.
 #[test]
 fn worker_singleton() -> anyhow::Result<()> {
     let mut srv = Spawn::http(Mode::Dispatcher, fixture("dispatcher/worker-singleton.php"))
         .json_log()
         .spawn();
-    // The worker runs the script once when it starts. The stop comes after the record, so the log holds every record.
+    // The worker runs the entrypoint once when it starts. Stop after the record so the log holds all entries.
     server_log::wait_app_record(&srv.log_file(), "dispatcher");
     srv.stop();
     let ctx = server_log::dispatcher_record(&srv.log_file())?;
@@ -53,31 +54,42 @@ fn worker_singleton() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A fatal error in the cycle-end header callback must not leave a freed dispatcher for the next cycle. The same worker serves the next request.
 #[test]
-fn header_callback_fatal_keeps_the_server() -> anyhow::Result<()> {
+fn header_callback_fatal_keeps_the_worker() -> anyhow::Result<()> {
     let srv = Spawn::http(
         Mode::Dispatcher,
         fixture("dispatcher/header-callback-fatal-worker.php"),
     )
     .spawn();
-    for _ in 0..2 {
-        let (status, body) = drain(submit(srv.addr, req("/"))?);
-        assert_eq!(status, 200, "{body}");
-        assert_eq!(body, srv.pid().to_string());
-    }
+    let StatusBody {
+        status: s1,
+        body: first,
+    } = drain(submit(srv.addr, req("/"))?);
+    let StatusBody {
+        status: s2,
+        body: next,
+    } = drain(submit(srv.addr, req("/"))?);
+
+    assert_eq!((s1, s2), (200, 200), "bodies: {first:?} {next:?}");
+    assert_eq!((first.len(), next.len()), (16, 16));
+    assert_ne!(first, next, "each app handles one request");
+    wait_metrics(&srv, "handled=2 in http", |s| {
+        (s.get(r#"rapira_requests_total{pool="http"}"#).copied() == Some(2)).then_some(())
+    });
     Ok(())
 }
 
-/// `new` on the Internal classes must be refused by the private constructor.
+/// The private constructor must refuse `new` on the Internal classes.
 #[test]
 fn host_created_only() -> anyhow::Result<()> {
     let srv = Spawn::http(Mode::Classic, fixture("dispatcher/host-created-only.php")).spawn();
-    let (status, body) = drain(submit(srv.addr, req("/"))?);
+    let StatusBody { status, body } = drain(submit(srv.addr, req("/"))?);
 
     assert_eq!(status, 200, "the refusal must be caught (body: {body:?})");
     assert!(
         body.contains("blocked:") && body.contains("done"),
-        "private ctor must refuse new: {body:?}"
+        "private constructor must refuse new: {body:?}"
     );
     Ok(())
 }

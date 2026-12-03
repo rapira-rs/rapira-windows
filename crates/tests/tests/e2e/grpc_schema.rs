@@ -1,14 +1,16 @@
 //! The descriptor set behind a gRPC pool: what the boot accepts, and the JSON transcoding that Connect clients get from it.
 
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::ExitStatus;
+use std::thread::JoinHandle;
 
 use http::Method;
 use serde_json::{Value, json};
 use tests::grpc::{Conn, ECHO_PATH, ECHO_SERVICE, HI, Wire};
 use tests::{fixture, server_log};
 
-use crate::harness::{Spawn, calls, listen, scratch_dir, stop};
+use crate::harness::{Exited, Spawn, calls, listen, scratch_dir, stop};
 
 /// The services that `getServices()` lists in a pool over echo.binpb that serves `services`.
 fn services_of(services: Option<&[&str]>) -> Vec<Value> {
@@ -22,15 +24,15 @@ fn services_of(services: Option<&[&str]>) -> Vec<Value> {
     ctx["services"].as_array().expect("a service list").clone()
 }
 
-/// The exit status and the log of a boot over `path` that serves `services`.
-fn boot_failure(path: &Path, services: &[&str]) -> (ExitStatus, String) {
+/// The exit of a boot over `path` that serves `services`.
+fn boot_failure(path: &Path, services: &[&str]) -> Exited {
     Spawn::grpc(fixture("grpc/identity.php"))
         .descriptor_set(path)
         .services(Some(services))
         .boot_failure()
 }
 
-/// The listing keeps streaming methods, in echo.proto order. echo.proto imports dep.proto, so the default list skips DepService.
+/// The listing keeps streaming methods, in echo.proto order. An explicit list keeps the order of its entries. echo.proto imports dep.proto, so the default list skips DepService.
 ///
 /// Expected values: echo.proto, and MethodInfo and MethodKind of the contract.
 #[test]
@@ -51,6 +53,8 @@ fn services_report_every_configured_method() {
             method("Echo", "unary"),
             method("Get", "unary"),
             method("Watch", "server-streaming"),
+            method("Collect", "client-streaming"),
+            method("Chat", "bidi-streaming"),
         ],
     });
     let listed = services_of(Some(&[ECHO_SERVICE]));
@@ -76,7 +80,7 @@ fn services_report_every_configured_method() {
     );
 }
 
-/// The host loads the schema before PHP starts. A schema error exits with code 1.
+/// The server loads the schema at boot. A schema error stops the server with exit code 1.
 #[test]
 fn load_rejects_a_set_it_cannot_serve() {
     struct Case {
@@ -109,7 +113,7 @@ fn load_rejects_a_set_it_cannot_serve() {
         },
         Case {
             name: "missing file",
-            path: PathBuf::from("/nonexistent.binpb"),
+            path: dir.join("nonexistent.binpb"),
             service: ECHO_SERVICE,
             error: "reading grpc.descriptor_set",
         },
@@ -133,7 +137,7 @@ fn load_rejects_a_set_it_cannot_serve() {
         },
     ];
     for case in cases {
-        let (status, log) = boot_failure(&case.path, &[case.service]);
+        let Exited { status, log } = boot_failure(&case.path, &[case.service]);
         assert_eq!(status.code(), Some(1), "{}: {log}", case.name);
         assert!(log.contains(case.error), "{}: {log}", case.name);
     }
@@ -158,13 +162,130 @@ fn load_rejects_a_service_listed_twice() {
         },
     ];
     for case in cases {
-        let (status, log) = boot_failure(&tests::echo_descriptor_set(), &case.services);
+        let Exited { status, log } = boot_failure(&tests::echo_descriptor_set(), &case.services);
         assert_eq!(status.code(), Some(1), "{}: {log}", case.name);
         assert!(
             log.contains("grpc.services lists `rapira.test.v1.EchoService` twice"),
             "{}: {log}",
             case.name
         );
+    }
+}
+
+/// A loopback HTTP server that answers one request.
+struct Remote {
+    port: u16,
+    /// Returns the request line when the answer is sent.
+    request_line: JoinHandle<String>,
+}
+
+/// Answers the first request with `status` and `body`.
+fn remote(status: &'static str, body: Vec<u8>) -> Remote {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind the image server");
+    let port = listener
+        .local_addr()
+        .expect("the image server address")
+        .port();
+    let request_line = std::thread::spawn(move || {
+        let (mut conn, _) = listener.accept().expect("accept");
+        let mut head = BufReader::new(conn.try_clone().expect("clone the connection"));
+        let mut request_line = String::new();
+        head.read_line(&mut request_line).expect("request line");
+        // The head ends at the empty line.
+        let mut line = String::new();
+        while head.read_line(&mut line).expect("header line") > 2 {
+            line.clear();
+        }
+        write!(
+            conn,
+            "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            body.len()
+        )
+        .expect("write the head");
+        conn.write_all(&body).expect("write the body");
+        request_line
+    });
+    Remote { port, request_line }
+}
+
+/// The server downloads a `descriptor_set` URL at boot. The pool routes calls with that schema.
+///
+/// Expected values: a Buf image input that starts with `http://` is a remote location (https://buf.build/docs/reference/inputs/#image-formats), and the echo of `json_transcodes_by_descriptor`.
+#[tokio::test]
+async fn a_set_loads_from_a_url() {
+    let image = std::fs::read(tests::echo_descriptor_set()).expect("read echo.binpb");
+    let remote = remote("200 OK", image);
+    let url = format!("http://127.0.0.1:{}/sets/echo.binpb", remote.port);
+    let srv = Spawn::grpc(fixture("grpc/wire-worker.php"))
+        .descriptor_set(Path::new(&url))
+        .spawn();
+    assert_eq!(
+        remote.request_line.join().expect("the image server"),
+        "GET /sets/echo.binpb HTTP/1.1\r\n"
+    );
+
+    let mut conn = Conn::open(&listen(&srv), Wire::Http1)
+        .await
+        .expect("connect");
+    let got = conn
+        .send(
+            Method::POST,
+            ECHO_PATH,
+            &[("content-type", "application/json")],
+            br#"{"text":"hi"}"#,
+        )
+        .await
+        .expect("the call");
+    assert_eq!(got.status, 200, "{got:?}");
+    assert_eq!(&got.body[..], br#"{"text":"hi"}"#);
+    drop(conn);
+    stop(srv).await;
+}
+
+/// A URL that the server cannot load fails the boot like a local set does. The log shows the URL without its userinfo and its query, because both can hold credentials.
+///
+/// Expected values: exit 1 as in `load_rejects_a_set_it_cannot_serve`, and the status text of ureq (`http status: 404`).
+#[test]
+fn load_rejects_a_url_it_cannot_load() {
+    struct Case {
+        name: &'static str,
+        status: &'static str,
+        body: &'static [u8],
+        /// The step that fails, as the log names it.
+        step: &'static str,
+        cause: &'static str,
+    }
+    let cases = [
+        Case {
+            name: "status 404",
+            status: "404 Not Found",
+            body: b"",
+            step: "downloading",
+            cause: "http status: 404",
+        },
+        Case {
+            name: "not a set",
+            status: "200 OK",
+            body: &[0xff, 0xff],
+            step: "decoding",
+            cause: "--include_imports",
+        },
+    ];
+    for case in cases {
+        let remote = remote(case.status, case.body.to_vec());
+        let url = format!(
+            "http://user:secret@127.0.0.1:{}/api.binpb?sig=secret",
+            remote.port
+        );
+        let Exited { status, log } = boot_failure(Path::new(&url), &[ECHO_SERVICE]);
+        assert_eq!(status.code(), Some(1), "{}: {log}", case.name);
+        let failed = format!(
+            "{} grpc.descriptor_set http://127.0.0.1:{}/api.binpb: ",
+            case.step, remote.port
+        );
+        assert!(log.contains(&failed), "{}: {log}", case.name);
+        assert!(log.contains(case.cause), "{}: {log}", case.name);
+        assert!(!log.contains("secret"), "{}: {log}", case.name);
     }
 }
 
@@ -177,19 +298,19 @@ fn hex(bytes: &[u8]) -> String {
 /// Sources: the protobuf encoding (field 1 string "hi" is 0a 02 68 69, field 2 Timestamp{seconds: 1} is 12 02 08 01, field 3 packed repeated int32 is 1a, the varint length, then one varint per element), proto3 JSON (a repeated int32 is an array of numbers, defaults are omitted, unknown fields are ignored) and the Connect protocol (400 for a request that does not decode, 500 for a reply that does not).
 #[tokio::test]
 async fn json_transcodes_by_descriptor() {
-    // buffa charges the size of its Value type, at least 64 bytes, per element against a 32 MiB budget for untrusted input, so at most 524,288 elements fit. The reply is the application's, so the budget does not apply to it.
-    // grpc/wire-worker.php replies with this many elements for `x-reply: many-ids`.
+    // buffa charges the size of its Value type, at least 64 bytes, per element against a 32 MiB budget for untrusted input, so at most 524,288 elements fit. The reply comes from the app, so the budget does not apply to it.
+    // grpc/wire-worker.php replies with this many elements when the x-reply value is many-ids.
     const IDS: usize = 600_000;
     let many_ids_json = format!(r#"{{"ids":[{}1]}}"#, "1,".repeat(IDS - 1));
     struct Case<'a> {
         name: &'static str,
-        /// The `x-reply` value that selects the bytes PHP replies with. None: PHP echoes the message.
+        /// The `x-reply` value that selects the bytes PHP replies with. None means that PHP echoes the message.
         answer: Option<&'static str>,
         request: &'a [u8],
         status: u16,
-        /// The bytes PHP gets. None: PHP never sees the call.
+        /// The bytes PHP gets. None means that PHP never sees the call.
         sent: Option<&'a [u8]>,
-        /// None: not checked.
+        /// None means that the test does not check the reply.
         reply: Option<&'a [u8]>,
     }
     let cases = [

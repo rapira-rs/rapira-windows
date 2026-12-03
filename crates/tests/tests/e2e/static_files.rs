@@ -1,11 +1,11 @@
 use crate::harness::{
-    Conn, Server, Spawn, diagnostics, http_get, http_get_raw, http_post, http_raw_bytes,
-    parse_status_and_body, scratch_dir, spawn_boot_failure, spawn_with_http_extra,
+    Conn, Exited, Head, Server, Spawn, diagnostics, fixture_path, http_get, http_get_raw,
+    http_post, http_raw_bytes, parse_status_and_body, scratch_dir, toml_string,
 };
-use rapira_sapi::Mode;
+use rapira_config::Mode;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
-use tests::fixture;
+use tests::{StatusBody, fixture};
 
 const T: Duration = Duration::from_secs(10);
 
@@ -19,10 +19,16 @@ fn static_root(files: &[(&str, &str)]) -> std::path::PathBuf {
     dir
 }
 
-/// Reads one field from the response head. Field names are case-insensitive (RFC 9110
-/// section 5.1, https://www.rfc-editor.org/rfc/rfc9110#section-5.1). An absent field gives an
-/// empty string, so a caller that compares two fields must first check that the field is
-/// present.
+/// Creates a file symlink on Windows when symlink privilege is present, returning `false` on `ERROR_PRIVILEGE_NOT_HELD` (1314).
+fn try_symlink_file(target: &str, link: &Path) -> bool {
+    match std::os::windows::fs::symlink_file(target, link) {
+        Ok(()) => true,
+        Err(e) if e.raw_os_error() == Some(1314) => false,
+        Err(e) => panic!("symlink {}: {e}", link.display()),
+    }
+}
+
+/// Reads one field from the response head. Field names are case-insensitive (RFC 9110 section 5.1, https://www.rfc-editor.org/rfc/rfc9110#section-5.1). An absent field returns an empty string, so verify presence before comparing fields.
 fn head_field(raw: &[u8], name: &str) -> String {
     let text = String::from_utf8_lossy(raw);
     let head = text.split("\r\n\r\n").next().unwrap_or_default();
@@ -36,7 +42,7 @@ fn head_field(raw: &[u8], name: &str) -> String {
         .unwrap_or_default()
 }
 
-/// One boot covers the wire behavior: a hit with its headers, a miss into PHP, the source and dotfile guards, and a range.
+/// One boot covers the wire behavior: a hit with its headers, a miss into PHP, the source and dotfile guards, and GET/HEAD range handling.
 #[test]
 fn static_files_serve_over_the_wire() {
     let root = static_root(&[
@@ -45,14 +51,12 @@ fn static_files_serve_over_the_wire() {
         ("index.php", "<?php leak();"),
         (".env", "SECRET=1"),
     ]);
-    let srv = spawn_with_http_extra(
-        "shared/echo-worker.php",
-        1,
-        &format!(
-            "middleware = [\"static\"]\n[http.static]\nroot = '{}'\n",
-            root.display()
-        ),
-    );
+    let srv = Spawn::http(Mode::Dispatcher, fixture_path("shared/echo-worker.php"))
+        .http_extra(&format!(
+            "middleware = [\"static\"]\n[http.static]\nroot = {}",
+            toml_string(&root.display().to_string())
+        ))
+        .spawn();
 
     let raw = http_get_raw(srv.addr, "/app.css", &[], T).expect("GET /app.css");
     let text = String::from_utf8_lossy(&raw);
@@ -67,17 +71,17 @@ fn static_files_serve_over_the_wire() {
     assert!(head.contains("\r\naccept-ranges: bytes\r\n"), "{head}");
     assert!(text.ends_with("body{color:red}"), "{text}");
 
-    let (code, body) = http_get(srv.addr, "/nope", T).expect("GET /nope");
+    let StatusBody { status: code, body } = http_get(srv.addr, "/nope", T).expect("GET /nope");
     assert_eq!(code, 200, "\n{}", diagnostics(&srv));
     assert!(body.starts_with(b"ok:"), "a miss must reach php");
 
-    let (code, body) =
+    let StatusBody { status: code, body } =
         http_post(srv.addr, "/nope", b"text/plain", b"payload", T).expect("POST /nope");
     assert_eq!(code, 200, "\n{}", diagnostics(&srv));
     assert!(body.starts_with(b"ok:"), "a post must reach php");
 
     for path in ["/index.php", "/.env"] {
-        let (_, body) = http_get(srv.addr, path, T).expect(path);
+        let body = http_get(srv.addr, path, T).expect(path).body;
         assert!(
             body.starts_with(b"ok:"),
             "{path} must reach php, got {}",
@@ -139,7 +143,7 @@ fn static_files_serve_over_the_wire() {
             case.method, case.range
         );
         let raw = http_raw_bytes(srv.addr, req.as_bytes(), T).expect(case.name);
-        let (status, body) = split_response(&raw);
+        let StatusBody { status, body } = split_response(&raw);
         assert_eq!(status, case.status, "{}", case.name);
         assert_eq!(
             head_field(&raw, "content-range"),
@@ -158,20 +162,102 @@ fn static_files_serve_over_the_wire() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// The client sees no sign of the cache. A second request gives the same validators. A
-/// conditional request gives 304 from the entry. A new version of the file appears after the
-/// freshness window ends.
+#[test]
+fn static_files_reject_symlinks_outside_root_or_to_forbidden_targets() {
+    let work = scratch_dir();
+    let root = work.join("public");
+    std::fs::create_dir_all(&root).expect("create public");
+    std::fs::write(work.join("secret.txt"), "outside-secret").expect("write secret");
+    std::fs::write(root.join("ok.css"), "body{color:green}").expect("write ok.css");
+    std::fs::write(root.join(".env"), "DB_PASS=secret").expect("write .env");
+    std::fs::write(root.join("index.php"), "<?php secret();").expect("write index.php");
+
+    if !try_symlink_file("ok.css", &root.join("in-root.css")) {
+        let _ = std::fs::remove_dir_all(&work);
+        return;
+    }
+    assert!(try_symlink_file("../secret.txt", &root.join("escape.txt")));
+    assert!(try_symlink_file(".env", &root.join("dot-target.txt")));
+    assert!(try_symlink_file("index.php", &root.join("php-target.txt")));
+    assert!(try_symlink_file("ok.css", &root.join("retarget.txt")));
+
+    let srv = spawn_echo_loop(&root, None);
+
+    // Symlink to an allowed file inside root serves directly.
+    let raw = http_get_raw(srv.addr, "/in-root.css", &[], T).expect("GET /in-root.css");
+    let StatusBody { status, body } = split_response(&raw);
+    assert_eq!(status, 200, "{}", diagnostics(&srv));
+    assert_eq!(head_field(&raw, "x-rapira-target"), "");
+    assert_eq!(body, b"body{color:green}");
+
+    // Symlinks escaping root or targeting dotfiles or forbidden extensions must miss to PHP.
+    struct Case {
+        name: &'static str,
+        path: &'static str,
+    }
+    let blocked = [
+        Case {
+            name: "symlink escaping static root",
+            path: "/escape.txt",
+        },
+        Case {
+            name: "symlink targeting dotfile inside root",
+            path: "/dot-target.txt",
+        },
+        Case {
+            name: "symlink targeting forbidden extension inside root",
+            path: "/php-target.txt",
+        },
+    ];
+    for case in blocked {
+        let raw = http_get_raw(srv.addr, case.path, &[], T).expect(case.name);
+        let StatusBody { status, body } = split_response(&raw);
+        assert_eq!(status, 200, "{}\n{}", case.name, diagnostics(&srv));
+        assert_eq!(
+            head_field(&raw, "x-rapira-target"),
+            case.path,
+            "{} must miss to php",
+            case.name
+        );
+        assert_eq!(body, b"method=GET body=", "{}", case.name);
+    }
+
+    // A cached valid symlink stops serving after TTL when retargeted outside root.
+    let raw = http_get_raw(srv.addr, "/retarget.txt", &[], T).expect("GET /retarget.txt before");
+    let StatusBody { status, body } = split_response(&raw);
+    assert_eq!(status, 200, "{}", diagnostics(&srv));
+    assert_eq!(body, b"body{color:green}");
+
+    std::fs::remove_file(root.join("retarget.txt")).expect("remove retarget");
+    assert!(try_symlink_file(
+        "../secret.txt",
+        &root.join("retarget.txt")
+    ));
+    std::thread::sleep(Duration::from_millis(1100));
+
+    let raw = http_get_raw(srv.addr, "/retarget.txt", &[], T).expect("GET /retarget.txt after");
+    let StatusBody { status, body } = split_response(&raw);
+    assert_eq!(status, 200, "{}", diagnostics(&srv));
+    assert_eq!(
+        head_field(&raw, "x-rapira-target"),
+        "/retarget.txt",
+        "retargeted symlink must miss to php after TTL"
+    );
+    assert_eq!(body, b"method=GET body=");
+
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// The client gets valid cached responses. A second request returns the same validators. A conditional request returns 304 from cache. Updated content appears after the freshness window ends.
 #[test]
 fn cached_static_files_revalidate_over_the_wire() {
     let root = static_root(&[("app.css", "body{color:red}")]);
-    let srv = spawn_with_http_extra(
-        "shared/echo-worker.php",
-        1,
-        &format!(
-            "middleware = [\"static\"]\n[http.static]\nroot = '{}'\n",
-            root.display()
-        ),
-    );
+    let srv = Spawn::http(Mode::Dispatcher, fixture_path("shared/echo-worker.php"))
+        .http_extra(&format!(
+            "middleware = [\"static\"]\n[http.static]\nroot = {}",
+            toml_string(&root.display().to_string())
+        ))
+        .spawn();
 
     let first = http_get_raw(srv.addr, "/app.css", &[], T).expect("GET /app.css");
     let etag = head_field(&first, "etag");
@@ -218,8 +304,7 @@ fn cached_static_files_revalidate_over_the_wire() {
         "a HEAD response has no body: {text}"
     );
 
-    // The new file has a different length and a different mtime. Either one causes the
-    // reload.
+    // The new file changes both the length and the mtime, triggering cache revalidation.
     let path = root.join("app.css");
     std::fs::write(&path, "body{color:lime}").expect("rewrite");
     std::fs::File::options()
@@ -242,18 +327,17 @@ fn cached_static_files_revalidate_over_the_wire() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// One connection serves a PHP response, a static file, the cached file, and another PHP response.
+/// One connection serves sequential requests through the middleware chain:
+/// miss to PHP, static hit, the same file from the cache, miss to PHP again.
 #[test]
-fn static_files_and_php_serve_sequential_requests_on_one_connection() {
+fn the_chain_serves_sequential_requests_on_one_connection() {
     let root = static_root(&[("app.css", "body{}")]);
-    let srv = spawn_with_http_extra(
-        "shared/echo-worker.php",
-        1,
-        &format!(
-            "middleware = [\"static\"]\n[http.static]\nroot = '{}'\n",
-            root.display()
-        ),
-    );
+    let srv = Spawn::http(Mode::Dispatcher, fixture_path("shared/echo-worker.php"))
+        .http_extra(&format!(
+            "middleware = [\"static\"]\n[http.static]\nroot = {}",
+            toml_string(&root.display().to_string())
+        ))
+        .spawn();
     let mut c = Conn::open(srv.addr, T).expect("connect");
 
     fn content_length(fields: &[(String, String)]) -> usize {
@@ -266,31 +350,30 @@ fn static_files_and_php_serve_sequential_requests_on_one_connection() {
 
     c.send(b"GET /nope HTTP/1.1\r\nHost: e2e\r\n\r\n")
         .expect("first request");
-    let (status, fields) = c.read_head(T).expect("first head");
+    let Head { status, fields } = c.read_head(T).expect("first head");
     assert_eq!(status, 200, "\n{}", diagnostics(&srv));
     let body = c.read_n(content_length(&fields), T).expect("first body");
     assert!(body.starts_with(b"ok:"), "first body must come from php");
 
     c.send(b"GET /app.css HTTP/1.1\r\nHost: e2e\r\n\r\n")
         .expect("second request");
-    let (status, fields) = c.read_head(T).expect("second head");
+    let Head { status, fields } = c.read_head(T).expect("second head");
     assert_eq!(status, 200, "\n{}", diagnostics(&srv));
     let body = c.read_n(content_length(&fields), T).expect("second body");
     assert_eq!(body.as_slice(), b"body{}", "the hit must serve the file");
 
-    // Only the cache can answer this request. A wrong content-length breaks the connection
-    // here.
+    // Only the cache answers this request; a wrong Content-Length breaks the connection.
     std::fs::remove_file(root.join("app.css")).expect("remove the served file");
     c.send(b"GET /app.css HTTP/1.1\r\nHost: e2e\r\n\r\n")
         .expect("cached request");
-    let (status, fields) = c.read_head(T).expect("cached head");
+    let Head { status, fields } = c.read_head(T).expect("cached head");
     assert_eq!(status, 200, "\n{}", diagnostics(&srv));
     let body = c.read_n(content_length(&fields), T).expect("cached body");
     assert_eq!(body.as_slice(), b"body{}", "the cache must serve the file");
 
     c.send(b"GET /nope HTTP/1.1\r\nHost: e2e\r\nConnection: close\r\n\r\n")
         .expect("third request on the same connection");
-    let (status, fields) = c.read_head(T).expect("reused connection must serve");
+    let Head { status, fields } = c.read_head(T).expect("reused connection must serve");
     assert_eq!(status, 200, "\n{}", diagnostics(&srv));
     let body = c.read_n(content_length(&fields), T).expect("third body");
     assert!(body.starts_with(b"ok:"), "third body must come from php");
@@ -298,8 +381,7 @@ fn static_files_and_php_serve_sequential_requests_on_one_connection() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// One boot covers the routing: which paths and methods the middleware serves, which reach
-/// PHP, and which fail without reaching PHP.
+/// Covers static routing: which paths and methods the middleware serves, which reach PHP, and which fail before PHP.
 #[test]
 fn static_files_route_each_request_over_the_wire() {
     let root = static_root(&[
@@ -318,8 +400,7 @@ fn static_files_route_each_request_over_the_wire() {
         (".env", "SECRET=1"),
         (".git/config", "[core]"),
     ]);
-    // A symlink loop fails with ELOOP, which is not a miss.
-    std::os::windows::fs::symlink_file("loop.css", root.join("loop.css")).expect("symlink loop");
+    let has_loop = try_symlink_file("loop.css", &root.join("loop.css"));
     let srv = spawn_echo_loop(&root, None);
 
     struct ToPhp {
@@ -409,17 +490,25 @@ fn static_files_route_each_request_over_the_wire() {
             path: "/%2e%2e/outside.txt".into(),
         },
         ToPhp {
-            name: "segment over NAME_MAX",
+            name: "segment over MAX_COMPONENT",
             path: long,
         },
         ToPhp {
             name: "NUL byte",
             path: "/a%00.css".into(),
         },
+        ToPhp {
+            name: "reserved DOS device NUL",
+            path: "/NUL".into(),
+        },
+        ToPhp {
+            name: "reserved DOS device NUL with extension",
+            path: "/NUL.css".into(),
+        },
     ];
     for case in &to_php {
         let raw = http_get_raw(srv.addr, &case.path, &[], T).expect(case.name);
-        let (status, body) = split_response(&raw);
+        let StatusBody { status, body } = split_response(&raw);
         assert_eq!(status, 200, "{}\n{}", case.name, diagnostics(&srv));
         assert_eq!(
             head_field(&raw, "x-rapira-target"),
@@ -464,7 +553,7 @@ fn static_files_route_each_request_over_the_wire() {
     ];
     for case in &served {
         let raw = http_get_raw(srv.addr, case.path, &[], T).expect(case.name);
-        let (status, body) = split_response(&raw);
+        let StatusBody { status, body } = split_response(&raw);
         assert_eq!(status, 200, "{}\n{}", case.name, diagnostics(&srv));
         assert_eq!(head_field(&raw, "x-rapira-target"), "", "{}", case.name);
         assert_eq!(body, case.body, "{}", case.name);
@@ -478,7 +567,7 @@ fn static_files_route_each_request_over_the_wire() {
     )
     .expect("HEAD /a%00.css");
     assert_eq!(
-        split_response(&raw).0,
+        split_response(&raw).status,
         200,
         "{}",
         String::from_utf8_lossy(&raw)
@@ -493,20 +582,24 @@ fn static_files_route_each_request_over_the_wire() {
         T,
     )
     .expect("GET /nope.txt with a body");
-    assert_eq!(split_response(&raw), (200, &b"method=GET body=ping"[..]));
+    assert_eq!(
+        split_response(&raw),
+        StatusBody {
+            status: 200,
+            body: &b"method=GET body=ping"[..]
+        }
+    );
 
-    let (code, body) =
+    let StatusBody { status: code, body } =
         http_post(srv.addr, "/styles.css", b"text/plain", b"p", T).expect("POST /styles.css");
     assert_eq!(code, 200, "\n{}", diagnostics(&srv));
     assert_eq!(body, b"method=POST body=p");
 
-    // RFC 9110 section 15.5.17, https://www.rfc-editor.org/rfc/rfc9110#section-15.5.17.
-    // The field carries unsatisfied-range `"*/" complete-length` (section 14.4,
-    // https://www.rfc-editor.org/rfc/rfc9110#section-14.4).
+    // RFC 9110 section 15.5.17 (https://www.rfc-editor.org/rfc/rfc9110#section-15.5.17). Content-Range formats unsatisfied ranges as "*/" plus complete length (section 14.4, https://www.rfc-editor.org/rfc/rfc9110#section-14.4).
     let raw = http_get_raw(srv.addr, "/data.bin", &[("Range", "bytes=100-200")], T)
         .expect("unsatisfiable range");
     assert_eq!(
-        split_response(&raw).0,
+        split_response(&raw).status,
         416,
         "{}",
         String::from_utf8_lossy(&raw)
@@ -514,60 +607,76 @@ fn static_files_route_each_request_over_the_wire() {
     assert_eq!(head_field(&raw, "content-range"), "bytes */10");
     assert_eq!(head_field(&raw, "x-rapira-target"), "");
 
-    let raw = http_get_raw(srv.addr, "/data.bin", &[("Range", "bytes=0-1,5-6")], T)
-        .expect("multiple ranges");
-    assert_eq!(split_response(&raw), (200, &b"abcdefghij"[..]));
-    assert_eq!(head_field(&raw, "content-range"), "");
-
-    let raw = http_get_raw(srv.addr, "/loop.css", &[], T).expect("GET /loop.css");
+    // ServeDir omits multipart/byteranges, so it ignores multi-range headers and serves the full file. "A server MAY ignore the Range header field" (RFC 9110 section 14.2, https://www.rfc-editor.org/rfc/rfc9110#section-14.2).
+    let raw =
+        http_get_raw(srv.addr, "/data.bin", &[("Range", "bytes=0-1,3-4")], T).expect("multi-range");
     assert_eq!(
         split_response(&raw),
-        (500, &b""[..]),
+        StatusBody {
+            status: 200,
+            body: &b"abcdefghij"[..]
+        },
         "{}",
         String::from_utf8_lossy(&raw)
     );
-    assert_eq!(head_field(&raw, "x-rapira-target"), "");
+    assert_eq!(head_field(&raw, "content-range"), "");
+
+    if has_loop {
+        let raw = http_get_raw(srv.addr, "/loop.css", &[], T).expect("GET /loop.css");
+        assert_eq!(
+            split_response(&raw),
+            StatusBody {
+                status: 500,
+                body: &b""[..]
+            },
+            "{}",
+            String::from_utf8_lossy(&raw)
+        );
+        assert_eq!(head_field(&raw, "x-rapira-target"), "");
+    }
 
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// "A recipient of an If-Range header field MUST ignore the Range header field if the If-Range condition evaluates to false" (RFC 9110 section 13.1.5, https://www.rfc-editor.org/rfc/rfc9110#section-13.1.5). Entity tags match only under strong comparison (section 8.8.3.2, https://www.rfc-editor.org/rfc/rfc9110#section-8.8.3.2).
 #[test]
 fn static_files_check_if_range() {
     let root = static_root(&[("data.bin", "abcdefghij")]);
     let srv = spawn_echo_loop(&root, None);
     let raw = http_get_raw(srv.addr, "/data.bin", &[], T).expect("GET /data.bin");
     let etag = head_field(&raw, "etag");
-    assert!(etag.starts_with('"'), "a strong ETag: {etag:?}");
+    assert!(etag.starts_with('"'), "no strong etag: {etag:?}");
     let weak = format!("W/{etag}");
+
     struct Case<'a> {
         name: &'static str,
         range: &'static str,
-        validator: &'a str,
+        if_range: &'a str,
         status: u16,
         content_range: &'static str,
         body: &'static [u8],
     }
     let cases = [
         Case {
-            name: "current ETag",
+            name: "current etag",
             range: "bytes=5-",
-            validator: &etag,
+            if_range: &etag,
             status: 206,
             content_range: "bytes 5-9/10",
             body: b"fghij",
         },
         Case {
-            name: "stale ETag",
+            name: "stale etag",
             range: "bytes=5-",
-            validator: "\"stale\"",
+            if_range: "\"stale\"",
             status: 200,
             content_range: "",
             body: b"abcdefghij",
         },
         Case {
-            name: "weak ETag",
+            name: "weak form of the current etag",
             range: "bytes=5-",
-            validator: &weak,
+            if_range: &weak,
             status: 200,
             content_range: "",
             body: b"abcdefghij",
@@ -575,31 +684,29 @@ fn static_files_check_if_range() {
         Case {
             name: "stale date",
             range: "bytes=5-",
-            validator: "Thu, 01 Jan 1970 00:00:00 GMT",
+            if_range: "Thu, 01 Jan 1970 00:00:00 GMT",
             status: 200,
             content_range: "",
             body: b"abcdefghij",
         },
         Case {
-            name: "stale ETag and unsatisfiable range",
+            name: "stale etag with an unsatisfiable range",
             range: "bytes=100-200",
-            validator: "\"stale\"",
+            if_range: "\"stale\"",
             status: 200,
             content_range: "",
             body: b"abcdefghij",
         },
     ];
-    for case in cases {
-        let raw = http_get_raw(
-            srv.addr,
-            "/data.bin",
-            &[("Range", case.range), ("If-Range", case.validator)],
-            T,
-        )
-        .expect(case.name);
+    for case in &cases {
+        let fields = [("Range", case.range), ("If-Range", case.if_range)];
+        let raw = http_get_raw(srv.addr, "/data.bin", &fields, T).expect(case.name);
         assert_eq!(
             split_response(&raw),
-            (case.status, case.body),
+            StatusBody {
+                status: case.status,
+                body: case.body
+            },
             "{}",
             case.name
         );
@@ -611,10 +718,10 @@ fn static_files_check_if_range() {
         );
     }
     drop(srv);
-    let _ = std::fs::remove_dir_all(root);
+    let _ = std::fs::remove_dir_all(&root);
 }
 
-/// `http.static.forbid` decides which sources stay with PHP. Each case boots its own master.
+/// `http.static.forbid` decides which sources stay with PHP. Each case starts its own server.
 #[test]
 fn the_forbid_list_decides_which_sources_reach_php() {
     struct Case {
@@ -643,7 +750,10 @@ fn the_forbid_list_decides_which_sources_reach_php() {
         let raw = http_get_raw(srv.addr, "/index.php", &[], T).expect(case.name);
         assert_eq!(
             split_response(&raw),
-            (200, case.body),
+            StatusBody {
+                status: 200,
+                body: case.body
+            },
             "{}\n{}",
             case.name,
             diagnostics(&srv)
@@ -659,7 +769,7 @@ fn the_forbid_list_decides_which_sources_reach_php() {
     }
 }
 
-/// Each check deletes or rewrites a file after the first request. The HTTP plugin shares one cache. Entries expire after one second, so one wait covers all checks.
+/// Each check deletes or rewrites the file after the first request, so only the HTTP cache can give the old answer. The entries expire after one second.
 #[test]
 fn cached_entries_answer_until_they_go_stale() {
     let big = "x".repeat(262_145);
@@ -688,7 +798,13 @@ fn cached_entries_answer_until_they_go_stale() {
     assert!(!modified.is_empty(), "no last-modified");
     std::fs::remove_file(root.join("memory.css")).expect("remove memory.css");
     let raw = get("/memory.css", &[]);
-    assert_eq!(split_response(&raw), (200, &b"body{}"[..]));
+    assert_eq!(
+        split_response(&raw),
+        StatusBody {
+            status: 200,
+            body: &b"body{}"[..]
+        }
+    );
     assert_eq!(head_field(&raw, "x-rapira-target"), "");
     assert_eq!(head_field(&raw, "etag"), etag);
     assert_eq!(head_field(&raw, "last-modified"), modified);
@@ -699,31 +815,59 @@ fn cached_entries_answer_until_they_go_stale() {
     let etag = head_field(&first, "etag");
     assert!(!etag.is_empty(), "no etag");
     std::fs::remove_file(root.join("data.bin")).expect("remove data.bin");
-    // The range starts past the first byte, so the answer needs a seek in the cached body.
-    // Content-Range carries first-pos "-" last-pos "/" complete-length (RFC 9110 section
-    // 14.4, https://www.rfc-editor.org/rfc/rfc9110#section-14.4).
+    // The range starts past the first byte, requiring a seek inside the cached body. Content-Range formats byte ranges as first-pos "-" last-pos "/" complete-length (RFC 9110 section 14.4, https://www.rfc-editor.org/rfc/rfc9110#section-14.4).
     let raw = get("/data.bin", &[("Range", "bytes=6-9")]);
-    assert_eq!(split_response(&raw), (206, &b"ghij"[..]));
+    assert_eq!(
+        split_response(&raw),
+        StatusBody {
+            status: 206,
+            body: &b"ghij"[..]
+        }
+    );
     assert_eq!(head_field(&raw, "content-range"), "bytes 6-9/10");
     let raw = get("/data.bin", &[("If-None-Match", &etag)]);
-    assert_eq!(split_response(&raw), (304, &b""[..]));
+    assert_eq!(
+        split_response(&raw),
+        StatusBody {
+            status: 304,
+            body: &b""[..]
+        }
+    );
     let raw = head("/data.bin");
-    assert_eq!(split_response(&raw), (200, &b""[..]));
+    assert_eq!(
+        split_response(&raw),
+        StatusBody {
+            status: 200,
+            body: &b""[..]
+        }
+    );
     assert_eq!(head_field(&raw, "content-length"), "10");
     assert_eq!(head_field(&raw, "x-rapira-target"), "");
 
     // The echo loop also answers 200, so only the content-length shows the cache hit.
-    assert_eq!(split_response(&get("/empty.css", &[])).0, 200);
+    assert_eq!(split_response(&get("/empty.css", &[])).status, 200);
     std::fs::remove_file(root.join("empty.css")).expect("remove empty.css");
     let raw = get("/empty.css", &[]);
-    assert_eq!(split_response(&raw), (200, &b""[..]));
+    assert_eq!(
+        split_response(&raw),
+        StatusBody {
+            status: 200,
+            body: &b""[..]
+        }
+    );
     assert_eq!(head_field(&raw, "content-length"), "0");
     assert_eq!(head_field(&raw, "x-rapira-target"), "");
 
     // A file over the 256 KiB cap gets no entry.
     let raw = get("/big.bin", &[]);
     assert_eq!(head_field(&raw, "content-length"), "262145");
-    assert_eq!(split_response(&raw), (200, big.as_bytes()));
+    assert_eq!(
+        split_response(&raw),
+        StatusBody {
+            status: 200,
+            body: big.as_bytes()
+        }
+    );
     std::fs::remove_file(root.join("big.bin")).expect("remove big.bin");
     assert_eq!(head_field(&head("/big.bin"), "x-rapira-target"), "/big.bin");
     assert_eq!(
@@ -732,14 +876,21 @@ fn cached_entries_answer_until_they_go_stale() {
     );
 
     // Eight requests arrive for one cold path at the same time. Every answer matches.
+    struct Answer {
+        etag: String,
+        body: Vec<u8>,
+    }
     let gate = std::sync::Barrier::new(8);
-    let answers: Vec<(String, Vec<u8>)> = std::thread::scope(|s| {
+    let answers: Vec<Answer> = std::thread::scope(|s| {
         let tasks: Vec<_> = (0..8)
             .map(|_| {
                 s.spawn(|| {
                     gate.wait();
                     let raw = get("/race.bin", &[]);
-                    (head_field(&raw, "etag"), split_response(&raw).1.to_vec())
+                    Answer {
+                        etag: head_field(&raw, "etag"),
+                        body: split_response(&raw).body.to_vec(),
+                    }
                 })
             })
             .collect();
@@ -748,9 +899,10 @@ fn cached_entries_answer_until_they_go_stale() {
             .map(|t| t.join().expect("race thread"))
             .collect()
     });
-    for (etag, body) in &answers {
+    let first_etag = &answers[0].etag;
+    for Answer { etag, body } in &answers {
         assert!(!etag.is_empty(), "no etag");
-        assert_eq!(etag, &answers[0].0);
+        assert_eq!(etag, first_etag);
         assert_eq!(body, b"abcdefghij");
     }
 
@@ -760,24 +912,38 @@ fn cached_entries_answer_until_they_go_stale() {
     let first = get("/rewrite.css", &[]);
     let rewrite_etag = head_field(&first, "etag");
     assert!(!rewrite_etag.is_empty(), "no etag");
-    assert_eq!(split_response(&first).1, b"aaaaaa");
+    assert_eq!(split_response(&first).body, b"aaaaaa");
     write_at(&rewrite, "bbbbbb", 1_000_002);
     let inside = get("/rewrite.css", &[]);
     assert_eq!(head_field(&inside, "etag"), rewrite_etag);
-    assert_eq!(split_response(&inside).1, b"aaaaaa");
+    assert_eq!(split_response(&inside).body, b"aaaaaa");
 
     // Both writes keep the mtime. Only the length shows the difference.
     let resize = root.join("resize.css");
     write_at(&resize, "aaaaaa", 1_000_000);
-    assert_eq!(split_response(&get("/resize.css", &[])).1, b"aaaaaa");
+    assert_eq!(split_response(&get("/resize.css", &[])).body, b"aaaaaa");
     write_at(&resize, "aaaaaaaaa", 1_000_000);
 
-    assert_eq!(split_response(&get("/kept.bin", &[])).1, b"abcdefghij");
+    // A rename puts a new file in place with the same mtime and the same length. The NTFS file index shows the difference.
+    let swap = root.join("swap.css");
+    write_at(&swap, "aaaaaa", 1_000_000);
+    assert_eq!(split_response(&get("/swap.css", &[])).body, b"aaaaaa");
+    let staged = root.join("swap.css.new");
+    write_at(&staged, "bbbbbb", 1_000_000);
+    std::fs::rename(&staged, &swap).expect("rename over swap.css");
 
-    assert_eq!(split_response(&get("/gone.css", &[])).1, b"body{}");
+    assert_eq!(split_response(&get("/kept.bin", &[])).body, b"abcdefghij");
+
+    assert_eq!(split_response(&get("/gone.css", &[])).body, b"body{}");
     std::fs::remove_file(root.join("gone.css")).expect("remove gone.css");
     let raw = get("/gone.css", &[]);
-    assert_eq!(split_response(&raw), (200, &b"body{}"[..]));
+    assert_eq!(
+        split_response(&raw),
+        StatusBody {
+            status: 200,
+            body: &b"body{}"[..]
+        }
+    );
     assert_eq!(head_field(&raw, "x-rapira-target"), "");
 
     // An entry is fresh for one second (TTL in crates/middleware/static_files/src/cache.rs).
@@ -785,18 +951,25 @@ fn cached_entries_answer_until_they_go_stale() {
 
     let after = get("/rewrite.css", &[]);
     assert_ne!(head_field(&after, "etag"), rewrite_etag);
-    assert_eq!(split_response(&after).1, b"bbbbbb");
+    assert_eq!(split_response(&after).body, b"bbbbbb");
 
     let after = get("/resize.css", &[]);
     assert_eq!(head_field(&after, "content-length"), "9");
-    assert_eq!(split_response(&after).1, b"aaaaaaaaa");
+    assert_eq!(split_response(&after).body, b"aaaaaaaaa");
 
-    // A HEAD revalidation reads only the metadata. The body must survive it, so the GET after
-    // the delete still answers from memory.
-    assert_eq!(split_response(&head("/kept.bin")).0, 200);
+    assert_eq!(split_response(&get("/swap.css", &[])).body, b"bbbbbb");
+
+    // A HEAD revalidation reads only metadata, so the cached body stays in memory for the subsequent GET after deletion.
+    assert_eq!(split_response(&head("/kept.bin")).status, 200);
     std::fs::remove_file(root.join("kept.bin")).expect("remove kept.bin");
     let raw = get("/kept.bin", &[]);
-    assert_eq!(split_response(&raw), (200, &b"abcdefghij"[..]));
+    assert_eq!(
+        split_response(&raw),
+        StatusBody {
+            status: 200,
+            body: &b"abcdefghij"[..]
+        }
+    );
     assert_eq!(head_field(&raw, "x-rapira-target"), "");
 
     let raw = get("/gone.css", &[]);
@@ -805,73 +978,21 @@ fn cached_entries_answer_until_they_go_stale() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-#[test]
-fn a_missing_static_root_refuses_to_boot() {
-    let (status, log) = spawn_boot_failure(
-        "shared/echo-worker.php",
-        "middleware = [\"static\"]\n[http.static]\nroot = \"/nonexistent-rapira-static-root\"\n",
-    );
-    assert_eq!(status.code(), Some(1), "{log}");
-    assert!(
-        log.contains("http.static.root") && log.contains("is not accessible"),
-        "{log}"
-    );
-}
-
-#[test]
-fn a_static_root_that_is_not_a_directory_refuses_to_boot() {
-    let dir = scratch_dir();
-    let file = dir.join("root");
-    std::fs::write(&file, "x").expect("write file root");
-    let (status, log) = spawn_boot_failure(
-        "shared/echo-worker.php",
-        &format!(
-            "middleware = [\"static\"]\n[http.static]\nroot = '{}'\n",
-            file.display()
-        ),
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-    assert_eq!(status.code(), Some(1), "{log}");
-    assert!(log.contains("is not a directory"), "{log}");
-}
-
-/// A dispatcher pool over the echo loop behind the static middleware on `root`. The echo
-/// loop sets `x-rapira-target` and echoes the method and the body, so an answer from PHP is
-/// visible. `forbid` is the TOML value of `http.static.forbid`. None leaves the key out.
-fn spawn_echo_loop(root: &Path, forbid: Option<&str>) -> Server {
-    let mut keys = format!(
-        "middleware = [\"static\"]\n[http.static]\nroot = '{}'",
-        root.display()
-    );
-    if let Some(forbid) = forbid {
-        keys += &format!("\nforbid = {forbid}");
-    }
-    Spawn::http(Mode::Dispatcher, fixture("dispatcher/echo-loop-worker.php"))
-        .http_extra(&keys)
-        .spawn()
-}
-
-fn split_response(raw: &[u8]) -> (u16, &[u8]) {
-    parse_status_and_body(raw).unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(raw)))
-}
-
-/// Use whole seconds. An ext4 volume with 128-byte inodes has no nanosecond field, so it
-/// keeps only the seconds of the mtime.
-/// https://www.kernel.org/doc/html/latest/filesystems/ext4/inodes.html#inode-timestamps
-fn write_at(path: &Path, contents: &str, mtime_secs: u64) {
-    std::fs::write(path, contents).expect("write static file");
-    std::fs::File::options()
-        .write(true)
-        .open(path)
-        .expect("open for mtime")
-        .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(mtime_secs))
-        .expect("set mtime");
-}
-
+/// httpdate formats years 1970 to 9999, so the middleware serves files with out-of-range mtimes without validators.
 #[test]
 fn a_static_file_with_a_pre_epoch_mtime_is_served_without_validators() {
     let big = "x".repeat(300_000);
     let root = static_root(&[("old.txt", "old"), ("big.bin", &big)]);
+    for name in ["old.txt", "big.bin"] {
+        std::fs::File::options()
+            .write(true)
+            .open(root.join(name))
+            .expect("open for mtime")
+            .set_modified(SystemTime::UNIX_EPOCH - Duration::from_secs(3600))
+            .expect("set mtime");
+    }
+    let srv = spawn_echo_loop(&root, None);
+
     struct Case<'a> {
         name: &'static str,
         method: &'static str,
@@ -910,15 +1031,6 @@ fn a_static_file_with_a_pre_epoch_mtime_is_served_without_validators() {
         },
     ];
     for case in &cases {
-        std::fs::File::options()
-            .write(true)
-            .open(root.join(case.path.trim_start_matches('/')))
-            .expect(case.name)
-            .set_modified(SystemTime::UNIX_EPOCH - Duration::from_secs(3600))
-            .expect(case.name);
-    }
-    let srv = spawn_echo_loop(&root, None);
-    for case in &cases {
         let req = format!(
             "{} {} HTTP/1.1\r\nHost: e2e\r\nConnection: close\r\n\r\n",
             case.method, case.path
@@ -931,8 +1043,11 @@ fn a_static_file_with_a_pre_epoch_mtime_is_served_without_validators() {
             diagnostics(&srv)
         );
         assert_eq!(
-            parse_status_and_body(&raw).expect("HTTP response"),
-            (200, case.body),
+            split_response(&raw),
+            StatusBody {
+                status: 200,
+                body: case.body
+            },
             "{}",
             case.name
         );
@@ -948,4 +1063,80 @@ fn a_static_file_with_a_pre_epoch_mtime_is_served_without_validators() {
     }
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_bad_static_root_refuses_to_boot() {
+    enum Root {
+        Missing,
+        File,
+    }
+    struct Case {
+        name: &'static str,
+        root: Root,
+        log: &'static str,
+    }
+    let cases = [
+        Case {
+            name: "missing",
+            root: Root::Missing,
+            log: "is not accessible",
+        },
+        Case {
+            name: "not a directory",
+            root: Root::File,
+            log: "is not a directory",
+        },
+    ];
+    for case in cases {
+        let dir = scratch_dir();
+        let root = dir.join("root");
+        match case.root {
+            Root::Missing => {}
+            Root::File => std::fs::write(&root, "x").expect("write file root"),
+        }
+        let Exited { status, log } =
+            Spawn::http(Mode::Dispatcher, fixture_path("shared/echo-worker.php"))
+                .http_extra(&format!(
+                    "middleware = [\"static\"]\n[http.static]\nroot = {}",
+                    toml_string(&root.display().to_string())
+                ))
+                .boot_failure();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(status.code(), Some(1), "{}: {log}", case.name);
+        assert!(
+            log.contains("http.static.root") && log.contains(case.log),
+            "{}: {log}",
+            case.name
+        );
+    }
+}
+
+/// A dispatcher pool over the echo loop behind the static middleware on `root`. The echo loop sets `x-rapira-target` and echoes the method and body, making PHP answers visible. `forbid` holds the TOML value of `http.static.forbid`, or None to omit the key.
+fn spawn_echo_loop(root: &Path, forbid: Option<&str>) -> Server {
+    let mut keys = format!(
+        "middleware = [\"static\"]\n[http.static]\nroot = {}",
+        toml_string(&root.display().to_string())
+    );
+    if let Some(forbid) = forbid {
+        keys += &format!("\nforbid = {forbid}");
+    }
+    Spawn::http(Mode::Dispatcher, fixture("dispatcher/echo-loop-worker.php"))
+        .http_extra(&keys)
+        .spawn()
+}
+
+fn split_response(raw: &[u8]) -> StatusBody<&[u8]> {
+    parse_status_and_body(raw).unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(raw)))
+}
+
+/// Use whole seconds so timestamps match FAT/NTFS 1-second or truncated mtimes cleanly.
+fn write_at(path: &Path, contents: &str, mtime_secs: u64) {
+    std::fs::write(path, contents).expect("write static file");
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .expect("open for mtime")
+        .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(mtime_secs))
+        .expect("set mtime");
 }

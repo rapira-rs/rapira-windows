@@ -10,13 +10,16 @@ description = "Static file middleware for the rapira http plugin"
 workspace = true
 
 [dependencies]
+rapira_bundle = { workspace = true }
 rapira_config = { workspace = true }
+rapira_http_middleware = { workspace = true }
 anyhow = { workspace = true }
 serde = { workspace = true }
 bytes = { workspace = true }
 http = { workspace = true }
-http-body-util = { workspace = true }
+http-body = { workspace = true }
 tracing = { workspace = true }
 percent-encoding = "2"
 tokio = { workspace = true, features = ["fs", "rt"] }
 tower-http = { version = "0.7.1", default-features = false, features = ["fs"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }

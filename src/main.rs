@@ -1,129 +1,110 @@
+use anyhow::{Context, bail, ensure};
 use clap::{Args, CommandFactory, Parser, Subcommand};
-use rapira_config::PoolSettings;
-use rapira_sapi::plugin::{Mode, Plugin};
-use std::{path::PathBuf, process::ExitCode};
+use std::path::{Path, PathBuf};
 
 mod logging;
+mod pack;
 mod pidfile;
+mod server;
 mod settings;
-mod worker;
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+/// The class register functions of the linked plugins. MINIT calls them in this order.
+static PLUGIN_REGISTERS: [unsafe extern "C" fn(); 2] = [
+    rapira_http::rapira_http_register_classes,
+    rapira_grpc::rapira_grpc_register_classes,
+];
+
 #[derive(Parser)]
 #[command(name = "rapira", version, about)]
 struct Cli {
+    /// Extract an embedded application bundle into this directory and run from disk (also via RAPIRA_EXTRACT_DIR).
+    #[arg(long, value_name = "DIR")]
+    extract_dir: Option<PathBuf>,
     #[command(subcommand)]
     command: Option<Commands>,
 }
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Prepare the plugins, start PHP, and serve requests.
+    /// Start the server and serve requests.
     Serve(ServeArgs),
+    /// Pack a PHP application directory into a standalone executable.
+    Pack(pack::PackArgs),
 }
 
 #[derive(Args)]
 struct ServeArgs {
-    /// Path to rapira.toml. Relative paths resolve against its directory.
+    /// Path to rapira.toml. Relative paths inside the file resolve against its directory.
     #[arg(value_name = "CONFIG")]
     config: PathBuf,
 }
 
-fn main() -> ExitCode {
-    let result = match Cli::parse().command {
-        Some(Commands::Serve(args)) => serve(args),
-        None => Cli::command()
-            .print_help()
-            .map(|()| {
-                println!();
-                ExitCode::SUCCESS
-            })
-            .map_err(Into::into),
-    };
-    match result {
-        Ok(code) => code,
-        Err(error) => {
-            eprintln!("{error:#}");
-            ExitCode::FAILURE
+fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    match cli.command {
+        Some(Commands::Serve(args)) => {
+            if cli.extract_dir.is_some() {
+                bail!(
+                    "--extract-dir applies only when running an embedded bundle without a subcommand"
+                );
+            }
+            let settings = settings::resolve(&args.config)?;
+            logging::init(&settings.log);
+            server::serve(settings, rapira_sapi::PhpIni::Default)
         }
-    }
-}
-
-fn check_mode(name: &str, served: &[Mode], mode: Mode) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        served.contains(&mode),
-        "{name}.pool.mode = {mode}: this plugin serves {}",
-        served
-            .iter()
-            .map(Mode::to_string)
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
-    Ok(())
-}
-
-fn serve(args: ServeArgs) -> anyhow::Result<ExitCode> {
-    use anyhow::Context;
-    let settings = settings::resolve(&args.config)?;
-    logging::init(&settings.log);
-    tracing::info!(target: "rapira", "rapira_windows v{} starting", env!("CARGO_PKG_VERSION"));
-    let _pidfile = settings
-        .supervisor
-        .pidfile
-        .as_deref()
-        .map(pidfile::PidFile::write)
-        .transpose()?;
-    let mut plugins: Vec<(Box<dyn Plugin>, PoolSettings)> = Vec::new();
-    if let Some(http) = settings.http {
-        let pool = http.pool.clone();
-        plugins.push((Box::new(rapira_http::Server::from_settings(http)), pool));
-    }
-    if let Some(grpc) = settings.grpc {
-        let pool = grpc.pool.clone();
-        plugins.push((Box::new(rapira_grpc::Server::from_settings(grpc)?), pool));
-    }
-    let threads = plugins
-        .iter()
-        .map(|(_, pool)| pool.processes)
-        .sum::<usize>();
-    anyhow::ensure!(
-        threads <= rapira_scoreboard::SB_MAX_SLOTS,
-        "the total interpreter count exceeds {}",
-        rapira_scoreboard::SB_MAX_SLOTS
-    );
-    for (plugin, pool) in &mut plugins {
-        check_mode(plugin.name(), plugin.modes(), pool.mode)?;
-        plugin
-            .prepare()
-            .with_context(|| format!("plugin {}: prepare failed", plugin.name()))?;
-    }
-    let observability = settings
-        .observability
-        .map(|config| {
-            rapira_observability::Server::new(
-                config,
-                rapira_observability::Build {
-                    version: env!("CARGO_PKG_VERSION"),
-                    php_version: rapira_sapi::linked_php_version(),
-                },
-            )
-        })
-        .transpose()?;
-    worker::serve(plugins, threads, &settings.supervisor, observability).map(ExitCode::from)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn incompatible_pool_mode_fails_before_startup() {
-        assert_eq!(
-            check_mode("grpc", &[Mode::Dispatcher], Mode::Worker)
-                .unwrap_err()
-                .to_string(),
-            "grpc.pool.mode = worker: this plugin serves dispatcher"
-        );
+        Some(Commands::Pack(args)) => {
+            if cli.extract_dir.is_some() {
+                bail!("--extract-dir cannot be combined with `pack`");
+            }
+            pack::run(args)
+        }
+        None => {
+            if let Some(raw) = rapira_bundle::find_embedded()? {
+                let extract_dir = cli.extract_dir.or_else(|| {
+                    std::env::var_os("RAPIRA_EXTRACT_DIR")
+                        .filter(|v| !v.is_empty())
+                        .map(PathBuf::from)
+                });
+                let (config_path, php_ini) = if let Some(extract_dir) = extract_dir {
+                    let extracted = rapira_bundle::extract_to_dir(&raw, &extract_dir)?;
+                    drop(raw);
+                    let php_ini = match extracted.php_ini {
+                        Some(path) => rapira_sapi::PhpIni::File(path),
+                        None => rapira_sapi::PhpIni::Isolated,
+                    };
+                    (extracted.config, php_ini)
+                } else {
+                    ensure!(
+                        rapira_sapi::PHP_VERSION_ID >= 80500,
+                        "in-memory VFS requires PHP 8.5 or later; use --extract-dir or RAPIRA_EXTRACT_DIR"
+                    );
+                    let bundle = rapira_bundle::decode(&raw)?;
+                    drop(raw);
+                    let vfs = rapira_bundle::init_vfs(bundle);
+                    let config_path = PathBuf::from(vfs.config_path());
+                    let php_ini = match vfs.php_ini_path() {
+                        Some(path) => {
+                            let text = rapira_bundle::read_to_string(Path::new(path))
+                                .with_context(|| format!("reading embedded {path}"))?;
+                            rapira_sapi::PhpIni::Inline(text)
+                        }
+                        None => rapira_sapi::PhpIni::Isolated,
+                    };
+                    (config_path, php_ini)
+                };
+                let settings = settings::resolve(&config_path)?;
+                logging::init(&settings.log);
+                return server::serve(settings, php_ini);
+            }
+            if cli.extract_dir.is_some() {
+                bail!("--extract-dir requires an embedded application bundle");
+            }
+            Cli::command().print_help()?;
+            println!();
+            Ok(())
+        }
     }
 }

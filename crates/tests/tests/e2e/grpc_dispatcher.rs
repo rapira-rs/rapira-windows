@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 use std::time::{Duration, UNIX_EPOCH};
 
 use http::{HeaderMap, Method};
-use rapira_sapi::Mode;
+use rapira_config::Mode;
 use serde_json::{Value, json};
 use tests::grpc::{
     Conn, ECHO_PATH, ERROR_INFO, Fields, Response, Wire, envelope, fields, status_bytes,
@@ -63,7 +63,7 @@ fn dispatcher_records(srv: &Server, n: usize) -> Vec<Value> {
 #[test]
 fn dispatcher_identity_and_services() -> anyhow::Result<()> {
     let mut srv = Spawn::grpc(fixture("grpc/identity.php")).json_log().spawn();
-    // The worker runs the script once when it starts. The stop comes after the record, so the log holds every record.
+    // The worker runs the entrypoint once when it starts. The stop comes after the record, so the log holds every record.
     server_log::wait_app_record(&srv.log_file(), "dispatcher");
     srv.stop();
     let ctx = server_log::dispatcher_record(&srv.log_file())?;
@@ -95,6 +95,8 @@ fn dispatcher_identity_and_services() -> anyhow::Result<()> {
                     method("Echo", "unary"),
                     method("Get", "unary"),
                     method("Watch", "server-streaming"),
+                    method("Collect", "client-streaming"),
+                    method("Chat", "bidi-streaming"),
                 ],
             }],
         })
@@ -102,9 +104,9 @@ fn dispatcher_identity_and_services() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The gRPC service list stays with its pool. HTTP interpreters get the HTTP dispatcher.
+/// The two pools run together. Each worker gets the dispatcher of its own pool.
 #[test]
-fn an_http_worker_after_a_grpc_worker_keeps_the_http_dispatcher() {
+fn an_http_worker_next_to_a_grpc_worker_keeps_the_http_dispatcher() {
     let srv = Spawn::http(Mode::Dispatcher, fixture("dispatcher/worker-singleton.php"))
         .with_grpc(fixture("grpc/identity.php"))
         .json_log()
@@ -120,7 +122,7 @@ fn an_http_worker_after_a_grpc_worker_keeps_the_http_dispatcher() {
     assert_eq!(http[0]["class"], "Rapira\\Internal\\Http\\Dispatcher");
 }
 
-/// What a unary call over gRPC gives the client, less the transport fields.
+/// What a unary call over gRPC gives the client, without the transport fields.
 #[derive(Debug, PartialEq)]
 struct Outcome {
     grpc_status: Option<String>,
@@ -158,102 +160,199 @@ fn application(map: &HeaderMap) -> HeaderMap {
 enum Want {
     /// The message, with no application metadata.
     Ok(&'static str),
-    /// The response headers, the trailers and the message.
-    Reply(Fields, Fields, &'static str),
-    /// grpc-status, grpc-message and the type URL of the one detail, with no application metadata. `tests::grpc::status_bytes` gives the `google.rpc.Status` of NOT_FOUND `no invoice` with a detail that packs 0a 01 78.
-    Status(&'static str, &'static str, &'static str),
-    /// PHP drops the call without an outcome: the plugin answers INTERNAL `internal error`.
+    Reply {
+        headers: Fields,
+        trailers: Fields,
+        message: &'static str,
+    },
+    /// A status with no application metadata. `tests::grpc::status_bytes` gives the `google.rpc.Status` of NOT_FOUND `no invoice` with a detail that packs 0a 01 78.
+    Status {
+        grpc_status: &'static str,
+        grpc_message: &'static str,
+        /// The type URL of the one detail.
+        type_url: &'static str,
+    },
+    /// The app releases the call without an outcome, and the plugin answers INTERNAL `internal error`.
     Lost,
 }
 
 impl Want {
     fn outcome(&self) -> Outcome {
-        let (status, message, headers, trailers, reply) = match self {
-            Self::Ok(reply) => ("0", None, &[][..], &[][..], Some(reply)),
-            Self::Reply(headers, trailers, reply) => ("0", None, *headers, *trailers, Some(reply)),
-            Self::Status(status, message, _) => (*status, Some(*message), &[][..], &[][..], None),
-            Self::Lost => ("13", Some("internal error"), &[][..], &[][..], None),
+        // Status 0 with no message, no application metadata and no reply.
+        let base = Outcome {
+            grpc_status: Some("0".to_owned()),
+            grpc_message: None,
+            headers: HeaderMap::new(),
+            trailers: HeaderMap::new(),
+            reply: None,
         };
-        Outcome {
-            grpc_status: Some(status.to_owned()),
-            grpc_message: message.map(str::to_owned),
-            headers: fields(headers),
-            trailers: fields(trailers),
-            reply: reply.map(|r| r.as_bytes().to_vec()),
+        match self {
+            Self::Ok(reply) => Outcome {
+                reply: Some(reply.as_bytes().to_vec()),
+                ..base
+            },
+            Self::Reply {
+                headers,
+                trailers,
+                message,
+            } => Outcome {
+                headers: fields(headers),
+                trailers: fields(trailers),
+                reply: Some(message.as_bytes().to_vec()),
+                ..base
+            },
+            Self::Status {
+                grpc_status,
+                grpc_message,
+                ..
+            } => Outcome {
+                grpc_status: Some((*grpc_status).to_owned()),
+                grpc_message: Some((*grpc_message).to_owned()),
+                ..base
+            },
+            Self::Lost => Outcome {
+                grpc_status: Some("13".to_owned()),
+                grpc_message: Some("internal error".to_owned()),
+                ..base
+            },
         }
     }
 
-    /// The `google.rpc.Status` that grpc-status-details-bin must carry. None: not checked.
+    /// The `google.rpc.Status` that grpc-status-details-bin must carry. None means that the test does not check it.
     fn details(&self) -> Option<Vec<u8>> {
         match self {
-            Self::Status(_, _, url) => Some(status_bytes(url)),
+            Self::Status { type_url, .. } => Some(status_bytes(type_url)),
             _ => None,
         }
     }
 }
 
-struct OutcomeCase {
-    name: &'static str,
-    /// Calls in order, each with its expected outcome.
-    steps: &'static [(&'static str, Want)],
-    /// An app record the fixture must log, and a text its `result` must contain.
-    log: Option<(&'static str, &'static str)>,
+/// One call and its expected outcome.
+struct Step {
+    message: &'static str,
+    want: Want,
 }
 
-// Expected values: the contract (Work.php, Responder.php, Status.php, ResponseMetadata.php) and RFC 4648: 01 02 is `AQI`.
+/// An app record the fixture must log.
+struct AppResult {
+    message: &'static str,
+    /// A text that the `result` of the record must contain.
+    text: &'static str,
+}
+
+struct OutcomeCase {
+    name: &'static str,
+    /// Calls in order.
+    steps: &'static [Step],
+    log: Option<AppResult>,
+}
+
+// Expected values: the contract (Work.php, Responder.php, Status.php, ResponseMetadata.php) and RFC 4648: 01 02 is AQI.
 const OUTCOME_CASES: &[OutcomeCase] = &[
     OutcomeCase {
         name: "respond echoes the message",
-        steps: &[("echo:hi", Want::Ok("hi"))],
+        steps: &[Step {
+            message: "echo:hi",
+            want: Want::Ok("hi"),
+        }],
         log: None,
     },
     OutcomeCase {
         name: "response metadata rides the outcome",
-        steps: &[(
-            "meta",
-            Want::Reply(&[("x-h", "v"), ("x-b-bin", "AQI")], &[("x-t", "w")], "meta"),
-        )],
+        steps: &[Step {
+            message: "meta",
+            want: Want::Reply {
+                headers: &[("x-h", "v"), ("x-b-bin", "AQI")],
+                trailers: &[("x-t", "w")],
+                message: "meta",
+            },
+        }],
         log: None,
     },
     OutcomeCase {
         name: "fail carries the status triple",
-        steps: &[("fail", Want::Status("5", "no invoice", ERROR_INFO))],
+        steps: &[Step {
+            message: "fail",
+            want: Want::Status {
+                grpc_status: "5",
+                grpc_message: "no invoice",
+                type_url: ERROR_INFO,
+            },
+        }],
         log: None,
     },
     OutcomeCase {
         name: "fail with a detail that is not an ErrorDetail",
-        steps: &[("bad-fail", Want::Ok("recovered"))],
-        log: Some(("bad-fail", "TypeError")),
+        steps: &[Step {
+            message: "bad-fail",
+            want: Want::Ok("recovered"),
+        }],
+        log: Some(AppResult {
+            message: "bad-fail",
+            text: "TypeError",
+        }),
     },
     OutcomeCase {
         name: "finalizing twice",
-        steps: &[("twice", Want::Ok("a"))],
-        log: Some((
-            "twice",
-            "Rapira\\Exception\\AlreadyFinalizedError: the call was already finalized",
-        )),
+        steps: &[Step {
+            message: "twice",
+            want: Want::Ok("a"),
+        }],
+        log: Some(AppResult {
+            message: "twice",
+            text: "Rapira\\Exception\\AlreadyFinalizedError: the call was already finalized",
+        }),
     },
     OutcomeCase {
         name: "receive while a call is open",
-        steps: &[("busy", Want::Ok("busy"))],
-        log: Some((
-            "busy",
-            "this worker holds one unit at a time, and its Rapira\\Grpc\\UnaryCall is unfinalized",
-        )),
+        steps: &[Step {
+            message: "busy",
+            want: Want::Ok("busy"),
+        }],
+        log: Some(AppResult {
+            message: "busy",
+            text: "this worker holds one unit at a time, and its call is unfinalized",
+        }),
     },
     OutcomeCase {
         name: "a dropped call is lost",
-        steps: &[("drop", Want::Lost)],
+        steps: &[Step {
+            message: "drop",
+            want: Want::Lost,
+        }],
         log: None,
     },
     OutcomeCase {
+        name: "a kept accumulator keeps its call active",
+        steps: &[Step {
+            message: "keep-md",
+            want: Want::Lost,
+        }],
+        log: Some(AppResult {
+            message: "keep-md",
+            text: "this worker holds one unit at a time, and its call is unfinalized",
+        }),
+    },
+    OutcomeCase {
         name: "an uncaught throwable loses the call and the worker recovers",
-        steps: &[("throw", Want::Lost), ("echo:after", Want::Ok("after"))],
+        steps: &[
+            Step {
+                message: "throw",
+                want: Want::Lost,
+            },
+            Step {
+                message: "echo:after",
+                want: Want::Ok("after"),
+            },
+        ],
         log: None,
     },
     OutcomeCase {
         name: "active count while the call is open",
-        steps: &[("info", Want::Ok("1"))],
+        steps: &[Step {
+            message: "info",
+            want: Want::Ok("1"),
+        }],
         log: None,
     },
 ];
@@ -264,7 +363,7 @@ async fn unary_outcomes() {
 
     let mut mismatches = Vec::new();
     for c in OUTCOME_CASES {
-        for (message, want) in c.steps {
+        for Step { message, want } in c.steps {
             let got = call(listen(&srv), message.as_bytes().to_vec(), &[]).await;
             let outcome = Outcome::of(&got);
             let details = want.details();
@@ -282,11 +381,11 @@ async fn unary_outcomes() {
     let srv = stop(srv).await;
 
     for c in OUTCOME_CASES {
-        if let Some((record, text)) = c.log {
-            let got = server_log::app_results(&srv.log_file(), record);
+        if let Some(AppResult { message, text }) = c.log {
+            let got = server_log::app_results(&srv.log_file(), message);
             if !got.iter().any(|r| r.contains(text)) {
                 mismatches.push(format!(
-                    "{}: no {record} record with {text:?} (got {got:?})",
+                    "{}: no {message} record with {text:?} (got {got:?})",
                     c.name
                 ));
             }
@@ -298,10 +397,10 @@ async fn unary_outcomes() {
 struct ContextCase {
     name: &'static str,
     wire: Wire,
-    /// Every request field: the content type selects the protocol, and the rest is metadata.
+    /// Every request field. The content type selects the protocol, and the other fields are metadata.
     headers: Fields,
     body: &'static [u8],
-    /// The seconds of the request timeout. None: the request sends none.
+    /// The seconds of the request timeout. None means that the request sends no timeout.
     timeout: Option<f64>,
     /// The response body.
     reply: &'static [u8],
@@ -309,8 +408,8 @@ struct ContextCase {
     expected: &'static str,
 }
 
-// Expected values: Call/Context.php, PROTOCOL-WEB (the 0x80 trailer frame), and RFC 4648: `AP8` and `AP8=` both decode to 00 ff.
-// The client sends `host` itself, so the case adds none.
+// Expected values: Call/Context.php, PROTOCOL-WEB (the 0x80 trailer frame), and RFC 4648: AP8 and AP8= both decode to 00 ff.
+// The client sends the host field itself, so the case adds none.
 const CONTEXT_CASES: &[ContextCase] = &[
     ContextCase {
         name: "inet peer with a deadline",
@@ -399,7 +498,7 @@ async fn call_context_reports_the_request_facts() -> anyhow::Result<()> {
         }
         assert_eq!(
             fields.remove("remote"),
-            Some(json!(logged_remote(&conn.peer))),
+            Some(json!(logged_remote(conn.peer))),
             "{}",
             c.name
         );
@@ -411,22 +510,18 @@ async fn call_context_reports_the_request_facts() -> anyhow::Result<()> {
     Ok(())
 }
 
-// Expected values: ResponseMetadata.php (lower-case names, reserved names, the -bin rule, raw bytes) and its "dead with the call" docblock.
+// Expected values: ResponseMetadata.php (lower-case names, reserved names, the -bin rule, raw bytes, the trailers half, AlreadyFinalizedError after the finalization).
 const METADATA_CASES: &[(&str, &str)] = &[
-    ("the accumulator is memoized", "true"),
+    ("getResponseMetadata() returns the call", "true"),
     ("an upper-case name is normalized", "x-up"),
     ("a reserved name", "ValueError"),
     ("-bin on addHeader", "ValueError"),
     ("headers() holds raw bytes", "0102"),
+    ("trailers() holds the trailers half", "x-tr"),
     (
         "add after respond",
         "Rapira\\Exception\\AlreadyFinalizedError",
     ),
-    (
-        "add after the call object is gone",
-        "Rapira\\Exception\\AlreadyFinalizedError",
-    ),
-    ("headers() after the call object is gone", "[]"),
 ];
 
 #[tokio::test]
@@ -444,7 +539,7 @@ async fn response_metadata_is_call_scoped() {
     server_log::assert_case_records(&srv.log_file(), METADATA_CASES);
 }
 
-/// The client resets the call while PHP holds it, so the plugin closes the call: Work.php (cancelled, finalized) and Responder.php (WorkDiscardedException, "The host closed the call first").
+/// The client resets the call while PHP holds it, so the plugin closes the call. Expected values: Work.php (cancelled, finalized) and Responder.php (WorkDiscardedException, "The host closed the call first").
 #[tokio::test]
 async fn cancel_is_visible_to_php() {
     let srv = unary_worker();

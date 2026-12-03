@@ -1,0 +1,840 @@
+//! Standalone `rapira pack` executable tests: in-memory VFS, OPcache, static middleware,
+//! `sendFile()`, gRPC embedded descriptors and auth, and `--extract-dir` / `RAPIRA_EXTRACT_DIR`.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+use http::Method;
+use serde_json::Value;
+use tests::grpc::{Conn, ECHO_PATH, HI, Wire};
+use tests::{StatusBody, echo_descriptor_set, fixture};
+
+use crate::harness::{
+    Spawn, apply_runtime_env, canonical_path, diagnostics, fixture_path, http_get, listen,
+    php_extension, php_version, rapira_bin, scratch_dir, stop,
+};
+
+const REQ: Duration = Duration::from_secs(10);
+const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
+
+fn vfs_supported() -> bool {
+    !php_version().starts_with("8.4.")
+}
+
+fn run_pack(args: &[&str]) -> std::process::Output {
+    let mut cmd = Command::new(rapira_bin());
+    cmd.arg("pack").args(args);
+    apply_runtime_env(&mut cmd);
+    cmd.output().expect("run rapira pack")
+}
+
+/// Creates a file symlink on Windows, returning `false` when the host lacks symlink privilege.
+fn try_symlink_file(target: impl AsRef<Path>, link: impl AsRef<Path>) -> bool {
+    match std::os::windows::fs::symlink_file(target.as_ref(), link.as_ref()) {
+        Ok(()) => true,
+        Err(err) if err.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD) => false,
+        Err(err) => panic!(
+            "symlink {} -> {}: {err}",
+            link.as_ref().display(),
+            target.as_ref().display()
+        ),
+    }
+}
+
+#[test]
+fn packed_binary_serves_http_vfs_opcache_static_and_sendfile() {
+    let work = scratch_dir();
+    let app = work.join("app");
+    let host_tmp = work.join("host-tmp");
+    fs::create_dir_all(app.join("public/sub")).unwrap();
+    fs::create_dir_all(app.join("downloads/sub")).unwrap();
+    fs::create_dir_all(app.join("config/packages")).unwrap();
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::create_dir_all(app.join("v1")).unwrap();
+    fs::create_dir_all(app.join("v2")).unwrap();
+    fs::create_dir_all(&host_tmp).unwrap();
+
+    fs::write(
+        app.join("rapira.toml"),
+        r#"[http]
+listen = "127.0.0.1:0"
+middleware = ["static"]
+
+[http.static]
+root = "public"
+
+[http.sendfile]
+root = "downloads"
+
+[http.pool]
+entrypoint = "worker.php"
+mode = "dispatcher"
+workers = 1
+"#,
+    )
+    .unwrap();
+
+    let opcache_ext = php_extension("php_opcache.dll")
+        .map(|p| {
+            format!(
+                "zend_extension = \"{}\"\n",
+                p.to_string_lossy().replace('\\', "/")
+            )
+        })
+        .unwrap_or_default();
+    // A trailing [PATH=...] section verifies global VFS overrides do not fall into that section.
+    fs::write(
+        app.join("php.ini"),
+        format!(
+            "{opcache_ext}precision = 7\nopcache.enable = 1\nopcache.validate_timestamps = 1\nopcache.memory_consumption = 64\n[PATH=/app/admin]\nprecision = 12\n"
+        ),
+    )
+    .unwrap();
+
+    fs::write(app.join("public/asset.txt"), "embedded-static-asset").unwrap();
+    fs::copy(
+        fixture_path("pack/secret.php"),
+        app.join("public/sub/secret.php"),
+    )
+    .unwrap();
+    if !try_symlink_file("asset.txt", app.join("public/in-root.css")) {
+        let _ = fs::remove_dir_all(&work);
+        return;
+    }
+    assert!(try_symlink_file("../.env", app.join("public/escape.css")));
+    assert!(try_symlink_file(
+        "sub/secret.php",
+        app.join("public/php-link.css")
+    ));
+    fs::write(app.join("downloads/report.bin"), "0123456789abcdef").unwrap();
+    assert!(try_symlink_file(
+        "../report.bin",
+        app.join("downloads/sub/link.bin")
+    ));
+    fs::write(app.join("config/packages/a.yaml"), "a: 1\n").unwrap();
+    fs::write(app.join("config/packages/b.yml"), "b: 2\n").unwrap();
+    fs::write(app.join("config/settings.ini"), "k = \"v\"\n").unwrap();
+    fs::write(app.join(".env"), "APP_ENV=prod\n").unwrap();
+    fs::copy(fixture_path("pack/helper.php"), app.join("src/helper.php")).unwrap();
+    fs::copy(fixture_path("pack/inc.php"), app.join("src/inc.php")).unwrap();
+    fs::write(app.join("v1/cfg.php"), "<?php return 'v1';\n").unwrap();
+    fs::write(app.join("v2/cfg.php"), "<?php return 'v2';\n").unwrap();
+    fs::write(app.join("v2/both.txt"), "from-v2").unwrap();
+    fs::write(app.join("both.txt"), "from-cwd").unwrap();
+    fs::write(app.join("v2/inc_prio.php"), "<?php return 'from-vfs';\n").unwrap();
+    fs::write(host_tmp.join("inc_prio.php"), "<?php return 'from-host';\n").unwrap();
+    fs::write(host_tmp.join("outside-obd.txt"), "host-secret").unwrap();
+    fs::write(host_tmp.join("asset.txt"), "host-shadow-secret").unwrap();
+    fs::copy(fixture_path("pack/vfs-worker.php"), app.join("worker.php")).unwrap();
+
+    let packed_bin = work.join("my-app.exe");
+    let out = run_pack(&[
+        app.to_str().unwrap(),
+        "--output",
+        packed_bin.to_str().unwrap(),
+        "--php-ini",
+        "php.ini",
+    ]);
+    assert!(
+        out.status.success(),
+        "rapira pack failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Delete source tree completely to prove zero runtime dependency on source files.
+    fs::remove_dir_all(&app).unwrap();
+
+    if !vfs_supported() {
+        let mut cmd = Command::new(&packed_bin);
+        cmd.env_remove("RAPIRA_EXTRACT_DIR");
+        apply_runtime_env(&mut cmd);
+        let out = cmd.output().expect("run packed binary on PHP 8.4");
+        assert!(
+            !out.status.success(),
+            "in-memory VFS must reject PHP 8.4 builds"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("in-memory VFS requires PHP 8.5 or later"),
+            "unexpected stderr on PHP 8.4: {stderr:?}"
+        );
+        let _ = fs::remove_dir_all(&work);
+        return;
+    }
+
+    let run_dir = work.join("run");
+    fs::create_dir_all(&run_dir).unwrap();
+    fs::copy(
+        fixture_path("pack/host-cwd-only.php"),
+        run_dir.join("host-cwd-only.php"),
+    )
+    .unwrap();
+
+    let mut srv = Spawn::packed(&packed_bin, "http")
+        .work_dir(&run_dir)
+        .env("RAPIRA_TEST_HOST_DIR", host_tmp.to_str().unwrap())
+        .spawn();
+
+    // 1. Embedded static asset served directly by Rust StaticFiles middleware.
+    let StatusBody { status, body } = http_get(srv.addr, "/asset.txt", REQ).expect("GET asset");
+    assert_eq!(status, 200, "{}", diagnostics(&srv));
+    assert_eq!(body, b"embedded-static-asset");
+
+    // 2. Default static forbid (.php) and unsafe symlinks route through to PHP; intra-root symlink serves.
+    let StatusBody { status, body } =
+        http_get(srv.addr, "/in-root.css", REQ).expect("GET in-root.css");
+    assert_eq!(status, 200, "{}", diagnostics(&srv));
+    assert_eq!(body, b"embedded-static-asset");
+
+    struct BlockedCase {
+        name: &'static str,
+        path: &'static str,
+    }
+    let blocked_cases = [
+        BlockedCase {
+            name: "forbidden php extension",
+            path: "/sub/secret.php",
+        },
+        BlockedCase {
+            name: "symlink escaping static root",
+            path: "/escape.css",
+        },
+        BlockedCase {
+            name: "symlink targeting forbidden php file",
+            path: "/php-link.css",
+        },
+    ];
+    for case in blocked_cases {
+        let StatusBody { status, body } = http_get(srv.addr, case.path, REQ).expect(case.name);
+        assert_eq!(status, 200, "{}: {}", case.name, diagnostics(&srv));
+        assert_eq!(body, b"routed-to-php", "{}", case.name);
+    }
+
+    // 3. Comprehensive VFS, SPL, OPcache, and embedded php.ini checks.
+    let StatusBody { status, body } = http_get(srv.addr, "/vfs", REQ).expect("GET /vfs");
+    assert_eq!(status, 200, "{}", diagnostics(&srv));
+    let v: Value = serde_json::from_slice(&body)
+        .unwrap_or_else(|e| panic!("invalid JSON {e}: {}", String::from_utf8_lossy(&body)));
+
+    assert_eq!(v["cwd"], "/app");
+    assert_eq!(v["file_exists_hit"], true);
+    assert_eq!(v["file_exists_miss"], false);
+    assert_eq!(v["is_readable"], true);
+    assert_eq!(v["is_writable"], false);
+    assert_eq!(v["is_writeable"], false);
+    assert_eq!(v["is_file"], true);
+    assert_eq!(v["is_dir"], true);
+    assert_eq!(v["is_link"], true);
+    assert_eq!(v["uid"], 0);
+    assert_eq!(v["gid"], 0);
+    assert_eq!(v["realpath"], "/app/downloads/report.bin");
+    assert_eq!(v["readlink"], "../report.bin");
+    assert_eq!(v["link_contents"], "0123456789abcdef");
+    assert_eq!(v["parse_ini"]["k"], "v");
+    assert_eq!(
+        v["scandir"],
+        serde_json::json!([".", "..", "a.yaml", "b.yml"])
+    );
+    assert_eq!(
+        v["glob_brace"],
+        serde_json::json!(["/app/config/packages/a.yaml", "/app/config/packages/b.yml"])
+    );
+    assert_eq!(v["glob_iter_count"], 1);
+    assert_eq!(
+        v["glob_iter_items"][0]["pathname"],
+        "/app/config/packages/a.yaml"
+    );
+    assert_eq!(
+        v["glob_iter_items"][0]["realpath"],
+        "/app/config/packages/a.yaml"
+    );
+    assert_eq!(v["glob_iter_items"][0]["readable"], true);
+    assert_eq!(v["glob_iter_items"][0]["writable"], false);
+    assert_eq!(v["glob_iter_items"][0]["is_file"], true);
+    assert_eq!(v["glob_iter_items"][0]["size"], 5);
+    assert_eq!(
+        v["rec_paths"],
+        serde_json::json!([
+            "/app/config/packages/a.yaml",
+            "/app/config/packages/b.yml",
+            "/app/config/settings.ini"
+        ])
+    );
+    assert_eq!(v["spl_link_readable"], true);
+    assert_eq!(v["spl_link_writable"], false);
+    assert_eq!(v["spl_link_realpath"], "/app/downloads/report.bin");
+    assert_eq!(v["spl_link_target"], "../report.bin");
+    assert_eq!(v["empty_spl_realpath"], "/app", "{v}");
+    assert_eq!(v["spl_file_line"], "k = \"v\"");
+    assert!(
+        v["spl_dir_leak"].as_i64().unwrap() < 4096,
+        "SPL DirectoryIterator entry checks leaked memory: {v}"
+    );
+    assert_eq!(v["lock_supported"], true, "{v}");
+    assert_eq!(v["lock_sh"], true, "{v}");
+    assert_eq!(v["lock_un"], true, "{v}");
+    assert_eq!(v["lock_ex"], false, "{v}");
+    assert_eq!(v["lock_ex_wouldblock"], 0, "{v}");
+    assert_eq!(v["helper"], "from-helper");
+    assert_eq!(v["inc"], "from-inc");
+    assert_eq!(v["ro_fopen"], true);
+    assert_eq!(v["ro_put"], true);
+    assert_eq!(v["ro_unlink"], true);
+    assert_eq!(v["ro_mkdir"], true);
+    assert_eq!(v["ro_rename"], true);
+    assert_eq!(v["ro_touch"], true, "{v}");
+    assert_eq!(v["ro_touch_atime_only"], true, "{v}");
+    assert_eq!(v["ro_chmod"], true, "{v}");
+    assert_eq!(v["ro_chown"], true, "{v}");
+    assert_eq!(v["ro_lchown"], true, "{v}");
+    assert_eq!(v["ro_chgrp"], true, "{v}");
+    assert_eq!(v["ro_lchgrp"], true, "{v}");
+    assert_eq!(v["ro_symlink_dest"], true, "{v}");
+    assert_eq!(v["ro_link_src"], true, "{v}");
+    assert_eq!(v["ro_link_dest"], true, "{v}");
+    assert_eq!(v["host_symlink_to_vfs"], true, "{v}");
+    assert_eq!(v["host_write_ok"], true);
+    assert_eq!(v["host_read"], "host-ok");
+    assert_eq!(v["chdir_tmp_ok"], true);
+    assert_eq!(v["cwd_after_tmp"], true);
+    assert_eq!(v["chdir_config_ok"], true);
+    assert_eq!(v["cwd_after_config"], "/app/config");
+    assert_eq!(v["rel_read_from_config"], "k = \"v\"");
+    assert_eq!(v["chdir_back_ok"], true);
+    assert_eq!(v["exact_read"], "k = \"v\"");
+    assert_eq!(v["feof_after_exact"], false);
+    assert_eq!(v["extra_read"], "");
+    assert_eq!(v["feof_after_extra"], true);
+    assert_eq!(v["seek_beyond_ok"], true);
+    assert_eq!(v["seek_beyond_pos"], 100);
+    assert_eq!(v["read_beyond_eof"], "");
+    assert_eq!(v["seek_neg_rejected"], true);
+    assert_eq!(v["seek_pos_after_neg"], 100);
+    assert_eq!(v["seek_cur_after_neg"], true);
+    assert_eq!(v["host_cwd_include_leaked"], false);
+    assert_eq!(v["host_inc_read"], "host-inc-ok");
+    assert_eq!(v["precision"], "7");
+    assert_eq!(
+        v["opcache_validate_timestamps"], "0",
+        "mandatory VFS override must apply globally even after trailing [PATH=...]: {v}"
+    );
+    assert_eq!(v["chdir_inc_1"], "v1", "{v}");
+    assert_eq!(v["chdir_inc_2"], "v2", "{v}");
+    assert_eq!(v["use_path_inc_wins"], "from-v2", "{v}");
+    assert_eq!(v["inc_host_before_vfs"], "from-host", "{v}");
+    assert_eq!(v["inc_empty_host_then_vfs"], "v2", "{v}");
+    assert_eq!(v["op_enabled"], true, "OPcache must be enabled: {v}");
+    assert_eq!(
+        v["op_has_worker"], true,
+        "OPcache must cache /app/worker.php: {v}"
+    );
+    assert_eq!(
+        v["op_has_helper"], true,
+        "OPcache must cache /app/src/helper.php: {v}"
+    );
+
+    // 4. sendFile() slice and relative symlink from VFS.
+    let StatusBody { status, body } = http_get(srv.addr, "/sendfile", REQ).expect("GET sendfile");
+    assert_eq!(status, 200, "{}", diagnostics(&srv));
+    assert_eq!(body, b"456789");
+
+    let StatusBody { status, body } =
+        http_get(srv.addr, "/sendfile-rel", REQ).expect("GET sendfile-rel");
+    assert_eq!(status, 200, "{}", diagnostics(&srv));
+    assert_eq!(body, b"0123456789abcdef");
+
+    // 5. open_basedir enforcement in VFS dir_opener, glob(), and GlobIterator.
+    let StatusBody { status, body } =
+        http_get(srv.addr, "/open-basedir", REQ).expect("GET /open-basedir");
+    assert_eq!(status, 200, "{}", diagnostics(&srv));
+    let obd: Value = serde_json::from_slice(&body)
+        .unwrap_or_else(|e| panic!("invalid JSON {e}: {}", String::from_utf8_lossy(&body)));
+    assert_eq!(obd["root_allows_vfs"], true, "{obd}");
+    assert_eq!(obd["rel_is_file"], true, "{obd}");
+    assert_eq!(obd["rel_filesize"], 21, "{obd}");
+    assert_eq!(obd["rel_is_dir"], true, "{obd}");
+    assert_eq!(obd["rel_stat_size"], 21, "{obd}");
+    assert_eq!(obd["rel_copy_ok"], true, "{obd}");
+    assert_eq!(obd["rel_spl_is_file"], true, "{obd}");
+    assert_eq!(obd["rel_spl_size"], 21, "{obd}");
+    assert_eq!(obd["rel_spl_fileobj"], "embedded-static-asset", "{obd}");
+    assert_eq!(obd["rel_linkinfo_ok"], true, "{obd}");
+    assert_eq!(obd["blocked_is_file"], true, "{obd}");
+    assert_eq!(obd["blocked_copy_src"], true, "{obd}");
+    assert_eq!(obd["blocked_linkinfo"], true, "{obd}");
+    assert_eq!(obd["blocked_spl_fileobj"], true, "{obd}");
+    assert_eq!(obd["inc_wrapper_called"], false, "{obd}");
+    assert_eq!(obd["inc_wrapper_leaked"], false, "{obd}");
+    assert_eq!(obd["blocked_scandir"], true, "{obd}");
+    assert_eq!(obd["allowed_scandir"], true, "{obd}");
+    assert_eq!(obd["blocked_glob"], true, "{obd}");
+    assert_eq!(
+        obd["allowed_glob"],
+        serde_json::json!(["/app/public/asset.txt"]),
+        "{obd}"
+    );
+    assert_eq!(obd["blocked_glob_iter"], 0, "{obd}");
+    assert_eq!(obd["allowed_glob_iter"], 1, "{obd}");
+    assert_eq!(obd["blocked_readlink"], true, "{obd}");
+    assert_eq!(obd["blocked_spl_realpath"], true, "{obd}");
+    assert_eq!(obd["blocked_host_file"], true, "{obd}");
+    assert_eq!(obd["blocked_host_drive_app"], true, "{obd}");
+    assert_eq!(obd["blocked_spl_is_readable"], true, "{obd}");
+    assert_eq!(obd["shadow_line"], "embedded-static-asset", "{obd}");
+    assert_eq!(obd["shadow_pathname"], "asset.txt", "{obd}");
+    assert_eq!(obd["file_wrapper_called"], true, "{obd}");
+    assert_eq!(obd["file_wrapper_leaked"], false, "{obd}");
+
+    srv.stop();
+    drop(srv);
+
+    // 6. Relative open_basedir='.' must not widen to host root when virtual cwd is /app.
+    let mut srv_dot = Spawn::packed(&packed_bin, "http")
+        .work_dir(&run_dir)
+        .env("RAPIRA_TEST_HOST_DIR", host_tmp.to_str().unwrap())
+        .spawn();
+    let StatusBody { status, body } =
+        http_get(srv_dot.addr, "/open-basedir-dot", REQ).expect("GET /open-basedir-dot");
+    assert_eq!(status, 200, "{}", diagnostics(&srv_dot));
+    let dot_obd: Value = serde_json::from_slice(&body)
+        .unwrap_or_else(|e| panic!("invalid JSON {e}: {}", String::from_utf8_lossy(&body)));
+    assert_eq!(dot_obd["dot_set"], true, "{dot_obd}");
+    assert_eq!(dot_obd["dot_leaked"], false, "{dot_obd}");
+    srv_dot.stop();
+    drop(srv_dot);
+    let _ = fs::remove_dir_all(&work);
+}
+
+#[test]
+fn packed_binary_extract_dir_flag_and_env_are_idempotent() {
+    let work = scratch_dir();
+    let app = work.join("app");
+    fs::create_dir_all(&app).unwrap();
+
+    fs::write(
+        app.join("rapira.toml"),
+        "[http]\nlisten = \"127.0.0.1:0\"\n[http.pool]\nentrypoint = \"worker.php\"\nmode = \"dispatcher\"\nworkers = 1\n",
+    )
+    .unwrap();
+    fs::write(app.join("php.ini"), "precision = 6\nopcache.enable = 0\n").unwrap();
+    fs::write(app.join("unused.txt"), "original").unwrap();
+    fs::copy(
+        fixture_path("pack/extract-worker.php"),
+        app.join("worker.php"),
+    )
+    .unwrap();
+
+    let packed_bin = work.join("extract-app.exe");
+    let out = run_pack(&[
+        app.to_str().unwrap(),
+        "--output",
+        packed_bin.to_str().unwrap(),
+        "--php-ini",
+        "php.ini",
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    fs::remove_dir_all(&app).unwrap();
+
+    let extract_dir = work.join("extracted");
+    let expected_parent = canonical_path(&work)
+        .unwrap_or_else(|_| work.clone())
+        .join("extracted");
+    let phprc_dir = work.join("phprc");
+    fs::create_dir_all(&phprc_dir).unwrap();
+    fs::write(
+        phprc_dir.join("php.ini"),
+        "precision = 9\nopcache.enable = 0\n",
+    )
+    .unwrap();
+
+    // Run once with --extract-dir, then with RAPIRA_EXTRACT_DIR and PHPRC override.
+    let mut first_dir: Option<PathBuf> = None;
+    for run in 0..2 {
+        let mut srv = if run == 0 {
+            Spawn::packed(&packed_bin, "http")
+                .args(["--extract-dir", extract_dir.to_str().unwrap()])
+                .spawn()
+        } else {
+            Spawn::packed(&packed_bin, "http")
+                .env("RAPIRA_EXTRACT_DIR", extract_dir.to_str().unwrap())
+                .env("PHPRC", phprc_dir.to_str().unwrap())
+                .env("PHP_INI_SCAN_DIR", "")
+                .spawn()
+        };
+        let StatusBody { status, body } = http_get(srv.addr, "/", REQ).expect("GET /");
+        assert_eq!(status, 200, "run {run}: {}", diagnostics(&srv));
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        let dir = PathBuf::from(v["dir"].as_str().unwrap());
+        assert_eq!(
+            dir.parent(),
+            Some(expected_parent.as_path()),
+            "run {run}: {v}"
+        );
+        assert_eq!(v["writable"], true, "run {run}");
+        let want_precision = if run == 0 { "6" } else { "9" };
+        assert_eq!(v["precision"], want_precision, "run {run}: {v}");
+        srv.stop();
+
+        if run == 0 {
+            assert_eq!(
+                fs::read_to_string(dir.join("unused.txt")).unwrap(),
+                "original",
+                "first launch must extract unused.txt with original content"
+            );
+            fs::write(dir.join("unused.txt"), "sentinel").unwrap();
+            first_dir = Some(dir);
+        } else {
+            assert_eq!(
+                Some(&dir),
+                first_dir.as_ref(),
+                "second launch must reuse the same content-addressed directory"
+            );
+            assert_eq!(
+                fs::read_to_string(dir.join("unused.txt")).unwrap(),
+                "sentinel",
+                "second launch must reuse extracted files without rewriting them"
+            );
+        }
+    }
+
+    // Packing a newer version into the same --extract-dir creates a separate hash directory.
+    let app_v2 = work.join("app-v2");
+    fs::create_dir_all(&app_v2).unwrap();
+    fs::write(
+        app_v2.join("rapira.toml"),
+        "[http]\nlisten = \"127.0.0.1:0\"\n[http.pool]\nentrypoint = \"worker.php\"\nmode = \"dispatcher\"\nworkers = 1\n",
+    )
+    .unwrap();
+    fs::copy(
+        fixture_path("pack/extract-v2-worker.php"),
+        app_v2.join("worker.php"),
+    )
+    .unwrap();
+    let packed_v2 = work.join("extract-app-v2.exe");
+    let out_v2 = run_pack(&[
+        app_v2.to_str().unwrap(),
+        "--output",
+        packed_v2.to_str().unwrap(),
+    ]);
+    assert!(
+        out_v2.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_v2.stderr)
+    );
+    fs::remove_dir_all(&app_v2).unwrap();
+
+    let mut srv_v2 = Spawn::packed(&packed_v2, "http")
+        .args(["--extract-dir", extract_dir.to_str().unwrap()])
+        .spawn();
+    let StatusBody { status, body } = http_get(srv_v2.addr, "/", REQ).expect("GET / v2");
+    assert_eq!(status, 200, "v2: {}", diagnostics(&srv_v2));
+    let v2: Value = serde_json::from_slice(&body).unwrap();
+    let dir_v2 = PathBuf::from(v2["dir"].as_str().unwrap());
+    assert_eq!(dir_v2.parent(), Some(expected_parent.as_path()));
+    assert_ne!(Some(&dir_v2), first_dir.as_ref());
+    assert_eq!(v2["has_old_file"], false);
+    srv_v2.stop();
+    drop(srv_v2);
+    let _ = fs::remove_dir_all(&work);
+}
+
+#[tokio::test]
+async fn packed_binary_serves_grpc_with_embedded_descriptor_and_auth() {
+    let work = scratch_dir();
+    let app = work.join("app");
+    fs::create_dir_all(&app).unwrap();
+
+    fs::copy(echo_descriptor_set(), app.join("echo.binpb")).unwrap();
+    fs::copy(fixture("grpc/wire-worker.php"), app.join("worker.php")).unwrap();
+    fs::write(app.join("tokens.txt"), "embedded-secret-token\n").unwrap();
+    fs::write(
+        app.join("rapira.toml"),
+        r#"[grpc]
+listen = "127.0.0.1:0"
+descriptor_set = "echo.binpb"
+interceptors = ["auth"]
+
+[grpc.auth]
+tokens_file = "tokens.txt"
+
+[grpc.pool]
+entrypoint = "worker.php"
+workers = 1
+"#,
+    )
+    .unwrap();
+
+    let packed_bin = work.join("grpc-app.exe");
+    let out = run_pack(&[
+        app.to_str().unwrap(),
+        "--output",
+        packed_bin.to_str().unwrap(),
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    fs::remove_dir_all(&app).unwrap();
+
+    let extract_dir = work.join("grpc-extracted");
+    let srv = if vfs_supported() {
+        Spawn::packed(&packed_bin, "grpc").spawn()
+    } else {
+        Spawn::packed(&packed_bin, "grpc")
+            .args(["--extract-dir", extract_dir.to_str().unwrap()])
+            .spawn()
+    };
+    let grpc_addr = listen(&srv);
+
+    let unauth = tokio::time::timeout(REQ, async {
+        let mut conn = Conn::open(&grpc_addr, Wire::Http1).await.expect("connect");
+        conn.send(
+            Method::POST,
+            ECHO_PATH,
+            &[("content-type", "application/proto")],
+            HI,
+        )
+        .await
+        .expect("unauth request")
+    })
+    .await
+    .expect("unauth RPC timed out");
+    assert_eq!(unauth.status, 401, "{unauth:?}");
+
+    let ok = tokio::time::timeout(REQ, async {
+        let mut conn = Conn::open(&grpc_addr, Wire::Http1).await.expect("connect");
+        conn.send(
+            Method::POST,
+            ECHO_PATH,
+            &[
+                ("content-type", "application/proto"),
+                ("authorization", "Bearer embedded-secret-token"),
+            ],
+            HI,
+        )
+        .await
+        .expect("auth request")
+    })
+    .await
+    .expect("auth RPC timed out");
+    assert_eq!(ok.status, 200, "{ok:?}");
+    assert_eq!(ok.body.as_ref(), HI, "{ok:?}");
+
+    let _srv = stop(srv).await;
+    drop(_srv);
+    let _ = fs::remove_dir_all(&work);
+}
+
+#[test]
+fn pack_cli_rejects_invalid_inputs_and_repacking() {
+    let work = scratch_dir();
+
+    let valid_app = work.join("valid");
+    fs::create_dir_all(&valid_app).unwrap();
+    fs::write(
+        valid_app.join("rapira.toml"),
+        "[http.pool]\nentrypoint = \"worker.php\"\n",
+    )
+    .unwrap();
+    fs::copy(
+        fixture_path("pack/noop-worker.php"),
+        valid_app.join("worker.php"),
+    )
+    .unwrap();
+    let packed_bin = work.join("already-packed.exe");
+    let out = run_pack(&[
+        valid_app.to_str().unwrap(),
+        "--output",
+        packed_bin.to_str().unwrap(),
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let empty_app = work.join("empty");
+    fs::create_dir_all(&empty_app).unwrap();
+    let no_plugin_app = work.join("no-plugin");
+    fs::create_dir_all(&no_plugin_app).unwrap();
+    fs::write(
+        no_plugin_app.join("rapira.toml"),
+        "[log]\nlevel = \"info\"\n",
+    )
+    .unwrap();
+
+    struct Case {
+        name: &'static str,
+        bin: PathBuf,
+        args: Vec<String>,
+        want_err: &'static str,
+    }
+    let cases = [
+        Case {
+            name: "missing rapira.toml",
+            bin: rapira_bin(),
+            args: vec![
+                "pack".into(),
+                empty_app.display().to_string(),
+                "--output".into(),
+                work.join("out1.exe").display().to_string(),
+            ],
+            want_err: "reading config file",
+        },
+        Case {
+            name: "config without plugin",
+            bin: rapira_bin(),
+            args: vec![
+                "pack".into(),
+                no_plugin_app.display().to_string(),
+                "--output".into(),
+                work.join("out2.exe").display().to_string(),
+            ],
+            want_err: "no plugin configured",
+        },
+        Case {
+            name: "missing php.ini file",
+            bin: rapira_bin(),
+            args: vec![
+                "pack".into(),
+                valid_app.display().to_string(),
+                "--output".into(),
+                work.join("out3.exe").display().to_string(),
+                "--php-ini".into(),
+                "absent.ini".into(),
+            ],
+            want_err: "does not exist",
+        },
+        Case {
+            name: "extract-dir without embedded bundle",
+            bin: rapira_bin(),
+            args: vec![
+                "--extract-dir".into(),
+                work.join("ext").display().to_string(),
+            ],
+            want_err: "--extract-dir requires an embedded application bundle",
+        },
+        Case {
+            name: "extract-dir combined with serve",
+            bin: rapira_bin(),
+            args: vec![
+                "--extract-dir".into(),
+                work.join("ext").display().to_string(),
+                "serve".into(),
+                valid_app.join("rapira.toml").display().to_string(),
+            ],
+            want_err: "--extract-dir applies only when running an embedded bundle",
+        },
+        Case {
+            name: "extract-dir combined with pack",
+            bin: rapira_bin(),
+            args: vec![
+                "--extract-dir".into(),
+                work.join("ext").display().to_string(),
+                "pack".into(),
+                valid_app.display().to_string(),
+                "--output".into(),
+                work.join("out6.exe").display().to_string(),
+            ],
+            want_err: "--extract-dir cannot be combined with `pack`",
+        },
+        Case {
+            name: "repacking an already packed binary without --base",
+            bin: packed_bin.clone(),
+            args: vec![
+                "pack".into(),
+                valid_app.display().to_string(),
+                "--output".into(),
+                work.join("out4.exe").display().to_string(),
+            ],
+            want_err: "already contains an embedded bundle",
+        },
+        Case {
+            name: "repacking with --base pointing to an already packed binary",
+            bin: rapira_bin(),
+            args: vec![
+                "pack".into(),
+                valid_app.display().to_string(),
+                "--base".into(),
+                packed_bin.display().to_string(),
+                "--output".into(),
+                work.join("out5.exe").display().to_string(),
+            ],
+            want_err: "already contains an embedded bundle",
+        },
+    ];
+
+    for case in cases {
+        let mut cmd = Command::new(&case.bin);
+        cmd.args(&case.args);
+        apply_runtime_env(&mut cmd);
+        let out = cmd
+            .output()
+            .unwrap_or_else(|e| panic!("{}: {e}", case.name));
+        assert!(!out.status.success(), "{}: expected failure", case.name);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(case.want_err),
+            "{}: expected {:?} in {stderr:?}",
+            case.name,
+            case.want_err
+        );
+    }
+
+    let _ = fs::remove_dir_all(&work);
+}
+
+#[test]
+fn pack_supports_nested_config_under_subdirectory() {
+    let work = scratch_dir();
+    let app = work.join("app");
+    fs::create_dir_all(app.join("sub")).unwrap();
+
+    fs::write(
+        app.join("sub/rapira.toml"),
+        "[http]\nlisten = \"127.0.0.1:0\"\n[http.pool]\nentrypoint = \"../worker.php\"\nmode = \"dispatcher\"\nworkers = 1\n",
+    )
+    .unwrap();
+    fs::copy(
+        fixture("dispatcher/echo-loop-worker.php"),
+        app.join("worker.php"),
+    )
+    .unwrap();
+
+    let packed_bin = work.join("nested-cfg-app.exe");
+    let out = run_pack(&[
+        app.to_str().unwrap(),
+        "--output",
+        packed_bin.to_str().unwrap(),
+        "--config",
+        "sub/rapira.toml",
+    ]);
+    assert!(
+        out.status.success(),
+        "rapira pack --config sub/rapira.toml failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    fs::remove_dir_all(&app).unwrap();
+
+    let extract_dir = work.join("extracted");
+    let mut srv = if vfs_supported() {
+        Spawn::packed(&packed_bin, "http").spawn()
+    } else {
+        Spawn::packed(&packed_bin, "http")
+            .args(["--extract-dir", extract_dir.to_str().unwrap()])
+            .spawn()
+    };
+    let StatusBody { status, body } = http_get(srv.addr, "/hello", REQ).expect("GET /hello");
+    assert_eq!(status, 200, "{}", diagnostics(&srv));
+    assert_eq!(body, b"method=GET body=");
+    srv.stop();
+    drop(srv);
+    let _ = fs::remove_dir_all(&work);
+}

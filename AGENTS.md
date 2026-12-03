@@ -10,10 +10,10 @@
 
 ## Design
 
-- Support ZTS PHP 8.4 and 8.5 only. `rapira_sapi.h` rejects NTS headers. Support Windows 10, Windows 11, and Windows Server on x64, and Windows 11 on ARM64.
+- Support ZTS PHP 8.4, 8.5, and 8.6 only. `rapira_sapi.h` rejects NTS headers. Support Windows 10, Windows 11, and Windows Server on x64, and Windows 11 on ARM64.
 - Build and test x64 and ARM64 on matching native runners. Use native tools for local work.
 - Build release PHP from official source with `ci/build-php.ps1`. Bundle the matching project-built runtime.
-- Run one process with a fixed interpreter thread pool and work queue for each plugin. `<plugin>.pool.processes` sets its thread count.
+- Run one process with a fixed interpreter thread pool and work queue for each plugin. `<plugin>.pool.workers` sets its thread count.
 - Keep queue counters per pool and request and restart counters per interpreter slot. Request and restart counters survive recycling. Observability runs on a separate thread without PHP.
 - Run MINIT once. Run module teardown on the boot thread after every interpreter has stopped.
 - Run in the foreground. Keep pidfile support. Use console control events for shutdown.
@@ -30,7 +30,7 @@
 
 ## Tests
 
-- Prove behavior from outside, through what a client or an operator sees: a response, a log record, an exit status, or a scoreboard line.
+- Prove behavior from outside, through what a client or an operator sees: a response, a log record, or an exit status.
 - Do not add API for tests only, public or private: no function, method, constructor, accessor, `Default` impl, feature flag, or production branch used only by tests. A `#[cfg(test)]` gate, `pub(crate)` visibility, or a generic parameter or trait with one production type and one test type does not make a test seam acceptable. Keep test helpers inside `#[cfg(test)] mod tests`.
 - Do not add hooks for behavior that no external path reaches. Test its pure logic in a unit test, or leave it without a test. Drop tests of sequences that production never runs.
 - Assert on effects visible to a client, not on internal state such as a counter, a queue, or a join handle.
@@ -75,6 +75,6 @@
 ## Known false positives
 
 - `rust-analyzer` reports `E0277: Arguments<'_>: Sync` on `Box::pin` over `tokio::select!`, while `cargo check` passes. Cargo is authoritative.
-- `ci/build-php.ps1` removes `--enable-opcache` for PHP 8.5. PHP 8.4 requires that flag.
+- `ci/build-php.ps1` removes `--enable-opcache` for PHP 8.5 and 8.6. PHP 8.4 requires that flag.
 - Extension visibility differs per CI job; keep the `extension_loaded` skip guards and do not edit the test `php.ini`.
 - `.clang-tidy` runs in survey mode, so Zend macro signatures trigger `bugprone-*`. No CI job runs it.

@@ -3,16 +3,6 @@
 #include "rapira_arginfo.h"
 #include "rapira_exception_arginfo.h"
 
-// rust glue (src/values.rs): these return false with a PHP exception already
-// pending
-extern bool rapira_rs_ctor_inet_address(zend_object *obj, zend_string *ip,
-                                        int64_t port);
-extern bool rapira_rs_ctor_unix_address(zend_object *obj, zend_string *path);
-extern bool rapira_rs_ctor_tls(zend_object *obj, zend_string *version,
-                               zend_string *cipher, zend_string *negotiated,
-                               zend_string *server_name, zend_string *serial,
-                               zend_string *org, zend_string *fingerprint);
-
 zend_class_entry *rapira_ce_throwable;
 zend_class_entry *rapira_ce_work;
 zend_class_entry *rapira_ce_dispatcher;
@@ -31,12 +21,25 @@ zend_class_entry *rapira_ce_inet_address;
 zend_class_entry *rapira_ce_unix_address;
 zend_class_entry *rapira_ce_tls;
 
-// own copies: std_object_handlers is shared engine state
-zend_object_handlers rapira_dispatcher_handlers;
-zend_object_handlers rapira_info_handlers;
+// Keep local copies because std_object_handlers is shared engine state.
+// A plugin Dispatcher class disables clone, and DispatcherInfo uses rapira_dispatcher_info_obj.
+static zend_object_handlers rapira_dispatcher_handlers;
+static zend_object_handlers rapira_info_handlers;
+static zend_object_handlers rapira_unit_handlers;
 
-// zend_object_alloc zeroes the prefix before std.
-// https://github.com/php/php-src/blob/PHP-8.5/Zend/zend_objects_API.h
+static void rapira_unit_free(zend_object *std) {
+    rapira_unit_obj *unit = rapira_unit_from(std);
+    rapira_rs_held_drop(&unit->held);
+    // zval_ptr_dtor ignores IS_UNDEF slots.
+    zval_ptr_dtor(&unit->memos[0]);
+    zval_ptr_dtor(&unit->memos[1]);
+    zend_object_std_dtor(std);
+}
+
+void (*const *rapira_plugin_registers)(void);
+size_t rapira_plugin_register_count;
+
+// Build objects whose handlers set .offset. zend_object_alloc zeroes the C prefix (Zend/zend_objects_API.h).
 zend_object *rapira_object_create(zend_class_entry *ce) {
     size_t offset = ce->default_object_handlers->offset;
     char *obj = zend_object_alloc(offset + sizeof(zend_object), ce);
@@ -54,9 +57,10 @@ ZEND_METHOD(Rapira_InetAddress, __construct) {
     Z_PARAM_LONG(port)
     ZEND_PARSE_PARAMETERS_END();
 
-    RAPIRA_RETURN_THROWS_UNLESS(
-        rapira_rs_ctor_inet_address(Z_OBJ_P(ZEND_THIS), ip, (int64_t)port),
-        "InetAddress construction");
+    zend_object *obj = Z_OBJ_P(ZEND_THIS);
+    zend_update_property_str(rapira_ce_inet_address, obj, ZEND_STRL("ip"), ip);
+    zend_update_property_long(rapira_ce_inet_address, obj, ZEND_STRL("port"),
+                              port);
 }
 
 ZEND_METHOD(Rapira_UnixAddress, __construct) {
@@ -65,9 +69,8 @@ ZEND_METHOD(Rapira_UnixAddress, __construct) {
     Z_PARAM_STR_OR_NULL(path)
     ZEND_PARSE_PARAMETERS_END();
 
-    RAPIRA_RETURN_THROWS_UNLESS(
-        rapira_rs_ctor_unix_address(Z_OBJ_P(ZEND_THIS), path),
-        "UnixAddress construction");
+    rapira_prop_str_or_null(rapira_ce_unix_address, Z_OBJ_P(ZEND_THIS),
+                            ZEND_STRL("path"), path);
 }
 
 ZEND_METHOD(Rapira_Tls, __construct) {
@@ -83,10 +86,30 @@ ZEND_METHOD(Rapira_Tls, __construct) {
     Z_PARAM_STR_OR_NULL(fingerprint)
     ZEND_PARSE_PARAMETERS_END();
 
-    RAPIRA_RETURN_THROWS_UNLESS(
-        rapira_rs_ctor_tls(Z_OBJ_P(ZEND_THIS), version, cipher, negotiated,
-                           server_name, serial, org, fingerprint),
-        "Tls construction");
+    zend_class_entry *ce = rapira_ce_tls;
+    zend_object *obj = Z_OBJ_P(ZEND_THIS);
+    zend_update_property_str(ce, obj, ZEND_STRL("version"), version);
+    zend_update_property_str(ce, obj, ZEND_STRL("cipher"), cipher);
+    rapira_prop_str_or_null(ce, obj, ZEND_STRL("negotiatedProtocol"),
+                            negotiated);
+    rapira_prop_str_or_null(ce, obj, ZEND_STRL("requestedServerName"),
+                            server_name);
+    rapira_prop_str_or_null(ce, obj, ZEND_STRL("certSerial"), serial);
+    rapira_prop_str_or_null(ce, obj, ZEND_STRL("certOrganization"), org);
+    rapira_prop_str_or_null(ce, obj, ZEND_STRL("certFingerprint"), fingerprint);
+}
+
+bool rapira_address_arg(zval *zv, uint32_t num) {
+    if (Z_TYPE_P(zv) == IS_OBJECT &&
+        (instanceof_function(Z_OBJCE_P(zv), rapira_ce_inet_address) ||
+         instanceof_function(Z_OBJCE_P(zv), rapira_ce_unix_address))) {
+        return true;
+    }
+    zend_argument_type_error(
+        num,
+        "must be of type Rapira\\InetAddress|Rapira\\UnixAddress, %s given",
+        zend_zval_value_name(zv));
+    return false;
 }
 
 void rapira_register_classes(void) {
@@ -122,37 +145,77 @@ void rapira_register_classes(void) {
     rapira_ce_unix_address = register_class_Rapira_UnixAddress();
     rapira_ce_tls = register_class_Rapira_Tls();
 
-    // clone_obj = NULL: engine throws on clone (Zend/zend_vm_def.h:6050-6056)
+    // Setting clone_obj to NULL makes the engine throw on clone (Zend/zend_vm_def.h:6050-6056).
     rapira_dispatcher_handlers = std_object_handlers;
     rapira_dispatcher_handlers.clone_obj = NULL;
 
     rapira_info_handlers = std_object_handlers;
     rapira_info_handlers.clone_obj = NULL;
     rapira_info_handlers.offset = offsetof(rapira_dispatcher_info_obj, std);
+
+    rapira_unit_handlers = std_object_handlers;
+    rapira_unit_handlers.clone_obj = NULL;
+    rapira_unit_handlers.offset = offsetof(rapira_unit_obj, std);
+    rapira_unit_handlers.free_obj = rapira_unit_free;
 }
 
-extern void rapira_rs_register_plugin_classes(void);
+// Reflection can instantiate classes with create_object, so get_dispatcher() creates Dispatcher instances.
+void rapira_plugin_wire(const rapira_plugin *plugin) {
+    plugin->dispatcher->create_object = rapira_object_create;
+    plugin->dispatcher->default_object_handlers = &rapira_dispatcher_handlers;
+    plugin->info->create_object = rapira_object_create;
+    plugin->info->default_object_handlers = &rapira_info_handlers;
+}
 
+void rapira_unit_wire(zend_class_entry *ce) {
+    ce->create_object = rapira_object_create;
+    ce->default_object_handlers = &rapira_unit_handlers;
+}
+
+// Register base classes first because plugin classes extend them.
 PHP_MINIT_FUNCTION(rapira) {
     (void)type;
     (void)module_number;
+#if PHP_VERSION_ID >= 80500
+    rapira_vfs_minit();
+#endif
     rapira_register_classes();
-    rapira_rs_register_plugin_classes();
+    for (size_t i = 0; i < rapira_plugin_register_count; i++) {
+        rapira_plugin_registers[i]();
+    }
     return SUCCESS;
 }
 
-extern void rapira_rs_finish_response(void);
-
-PHP_RSHUTDOWN_FUNCTION(rapira) {
-    php_header();
-    rapira_rs_finish_response();
+// RINIT runs once per php_request_startup after the engine arms max_execution_time.
+// https://github.com/php/php-src/blob/php-8.6.0/main/main.c#L1886-L1917
+PHP_RINIT_FUNCTION(rapira) {
     (void)type;
     (void)module_number;
-    rapira_rs_dispatcher_release();
+    rapira_timer_record_deadline();
     return SUCCESS;
 }
 
-// ext_functions is file-static in rapira_arginfo.h.
+PHP_RSHUTDOWN_FUNCTION(rapira) {
+    (void)type;
+    (void)module_number;
+#ifdef HAVE_PHP_SESSION
+    // Write active session data before closing the response because session RSHUTDOWN runs later.
+    if (PS(session_status) == php_session_active) {
+        zend_try { php_session_flush(1); }
+        zend_end_try();
+    }
+#endif
+    // php_header runs header callbacks; bailout leaves RSHUTDOWN to seal the response later.
+    // https://github.com/php/php-src/security/advisories/GHSA-g3vh-838c-65v7
+    zend_try { php_header(); }
+    zend_catch { return FAILURE; }
+    zend_end_try();
+    rapira_rs_finish_response();
+    rapira_dispatcher_release();
+    return SUCCESS;
+}
+
+// Module entry stays here because ext_functions is static inside rapira_arginfo.h.
 // clang-format off
 zend_module_entry rapira_module_entry = {
     STANDARD_MODULE_HEADER,
@@ -160,7 +223,7 @@ zend_module_entry rapira_module_entry = {
     ext_functions,
     PHP_MINIT(rapira),
     NULL,
-    NULL,
+    PHP_RINIT(rapira),
     PHP_RSHUTDOWN(rapira),
     NULL,
     RAPIRA_VERSION,

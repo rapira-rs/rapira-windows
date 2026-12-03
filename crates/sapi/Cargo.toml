@@ -10,19 +10,19 @@ workspace = true
 
 [dependencies]
 anyhow = { workspace = true }
-tracing = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread", "time", "sync"] }
-rapira_config = { workspace = true }
-rapira_scoreboard = { workspace = true }
 bytes = { workspace = true }
-http = { workspace = true }
 crossbeam-channel = { workspace = true }
+http = { workspace = true }
 libmimalloc-sys = { version = "0.1", features = ["extended"] }
+rapira_bundle = { workspace = true }
+rapira_config = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tracing = { workspace = true }
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Threading"] }
 
 [build-dependencies]
-bindgen = { version = "0", default-features = false, features = ["runtime"] }
+bindgen = { version = "0.73", default-features = false, features = ["runtime"] }
 rapira_php_build = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros"] }
+tokio = { workspace = true, features = ["macros", "test-util"] }

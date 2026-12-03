@@ -1,97 +1,145 @@
-use crossbeam_channel::Sender;
-use std::ffi::CStr;
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
-use std::time::Duration;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
+use std::mem::MaybeUninit;
+use std::ptr::NonNull;
 
-use crate::scoreboard::{Event, sb_update};
-use crate::{zend_class_entry, zend_object};
-use rapira_scoreboard::Pool;
+use crate::callbacks::guard;
+use crate::pool::{Event, record};
+use crate::types::CgiExchange;
+use crate::zend_class_entry;
 
-pub(crate) const INTAKE_WAIT: Duration = Duration::from_secs(30);
-const INTAKE_SLOTS: usize = 1024;
-const BODY_BUDGET: usize = 64 << 20;
+pub use crate::queue::{Intake, Refused};
 
-/// The cycle bookkeeping view of a unit that receive() handed out.
-pub trait Held {
+/// A dispatcher-mode unit from submit to free_obj. It is the plugin state behind the object that receive() hands to PHP.
+pub trait Held: Send + 'static {
     /// The worker committed the outcome, or discarded the unit.
     fn settled(&self) -> bool;
-    /// The unit takes no outcome: the client left, or the plugin closed the unit. Work::isCancelled().
+    /// The unit takes no outcome, because the client left or the plugin closed the unit. Work::isCancelled() returns this value. The pull skips a queued unit that is cancelled.
     fn cancelled(&self) -> bool;
     fn discard(&mut self);
+    /// Sends what the client gets in place of the outcome when the object of an unsettled unit is gone. The drop shell skips it when the cycle died.
+    fn lost(&mut self);
+    /// Sheds the unit with the refusal of the plugin, 503 or UNAVAILABLE, when the worker cannot serve it.
+    fn shed(self: Box<Self>);
+    /// The class of the object that receive() creates for this unit. The plugin registered it in MINIT, so it is never null.
+    fn class(&self) -> *mut zend_class_entry;
 
-    /// Work::isFinalized().
+    /// Work::isFinalized() returns this value.
     fn is_finalized(&self) -> bool {
         self.settled() || self.cancelled()
     }
 }
 
-/// Reclaims the Box that receive() handed out: clears the cycle slot if it still points here, and counts an unfinalized unit as handled.
+/// Reclaims the Box that receive() handed out: clears the cycle slot if it still points here, and counts an unsettled unit as handled.
 /// # Safety
-/// `ptr` came from `Box::into_raw` in receive and was not reclaimed before.
-pub unsafe fn release<T: Held + ?Sized>(ptr: *mut T) -> Box<T> {
-    crate::exchange::forget_held(ptr.cast::<()>());
+/// `ptr` came from `Box::leak` in receive and was not reclaimed before.
+unsafe fn release(ptr: *mut dyn Held) -> Box<dyn Held> {
+    crate::worker::forget_held(ptr.cast::<()>());
     let st = unsafe { Box::from_raw(ptr) };
     if !st.settled() {
-        sb_update(Event::Handled { errored: true });
+        record(Event::Handled { errored: true });
     }
     st
 }
 
-/// One unit of work on the intake. The PHP thread sees only this trait.
-pub trait Work: Send + 'static {
-    /// The client left while the unit was queued: receive() skips it.
-    fn cancelled(&self) -> bool;
-    /// Dispatcher mode: attaches the unit to the object receive() allocated from `DispatcherClasses::unit`.
+/// The unit behind a Work object. It is the first field of the C prefix of every unit class (rapira_held in rapira_sapi.h). zend_object_alloc zeroes the prefix, so a fresh object holds None.
+#[repr(transparent)]
+pub struct HeldPtr(pub(crate) Option<NonNull<dyn Held>>);
+
+// rapira_held mirrors the two words of the fat pointer, and the zeroed prefix is None.
+const _: () = assert!(
+    size_of::<HeldPtr>() == 2 * size_of::<*const ()>()
+        && align_of::<HeldPtr>() == align_of::<*const ()>()
+);
+const _: () = assert!(
+    unsafe { MaybeUninit::<HeldPtr>::zeroed().assume_init() }
+        .0
+        .is_none()
+);
+
+impl HeldPtr {
+    fn get(&self) -> NonNull<dyn Held> {
+        self.0.expect("a unit object that receive() never attached")
+    }
+
+    /// The plugin state that receive() attached.
     /// # Safety
-    /// `obj` is a live object of that class on the PHP thread.
-    unsafe fn attach(self: Box<Self>, obj: *mut zend_object) -> *mut dyn Held;
-    /// The classic and worker modes.
-    fn into_cgi(self: Box<Self>) -> crate::types::Context;
-    /// A worker that cannot serve: the plugin's refusal, 503 or UNAVAILABLE.
-    fn shed(self: Box<Self>);
-}
-
-/// A queued unit owns its permits until dequeue or queue destruction.
-pub(crate) struct Entry {
-    pub(crate) unit: Box<dyn Work>,
-    _bytes: OwnedSemaphorePermit,
-    _slot: OwnedSemaphorePermit,
-}
-
-/// The class entries of one plugin's dispatcher surface. Set once per worker.
-#[derive(Clone, Copy)]
-pub struct DispatcherClasses {
-    pub dispatcher: unsafe fn() -> *mut zend_class_entry,
-    pub info: unsafe fn() -> *mut zend_class_entry,
-    pub unit: unsafe fn() -> *mut zend_class_entry,
-    /// The receive() error while a unit is unfinalized.
-    pub busy: &'static CStr,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Refused {
-    Saturated,
-    OverBudget,
-    Stopped,
-}
-
-impl std::fmt::Display for Refused {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Saturated => write!(f, "worker pool saturated for {INTAKE_WAIT:?}"),
-            Self::OverBudget => write!(
-                f,
-                "request bodies use all {} MiB of the pool budget",
-                BODY_BUDGET >> 20
-            ),
-            Self::Stopped => write!(f, "worker pool stopped"),
-        }
+    /// receive() attached a `T` to this slot, and the object is live.
+    pub unsafe fn state<T>(&self) -> *mut T {
+        self.get().cast::<T>().as_ptr()
     }
 }
 
-impl std::error::Error for Refused {}
+/// Work::isFinalized() returns this value.
+/// # Safety
+/// `held` is the held word of a live unit object that receive() attached.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rapira_rs_held_is_finalized(held: *const HeldPtr) -> bool {
+    guard(false, || unsafe { (*held).get().as_ref().is_finalized() })
+}
+
+/// Work::isCancelled() returns this value.
+/// # Safety
+/// As `rapira_rs_held_is_finalized`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rapira_rs_held_is_cancelled(held: *const HeldPtr) -> bool {
+    guard(false, || unsafe { (*held).get().as_ref().cancelled() })
+}
+
+/// The free_obj of a unit class. It reclaims the unit, and an unsettled unit sends its lost outcome. A cycle that died, for example after a fatal error or a timeout, skips the outcome. The plugin then reports the worker death when the sender drops.
+/// # Safety
+/// `held` is the held word of the object that free_obj got, and the engine is active on this thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rapira_rs_held_drop(held: *mut HeldPtr) {
+    guard((), || unsafe {
+        // An object that new created holds no unit, because the engine refuses the private constructor after the allocation.
+        let Some(ptr) = (*held).0.take() else {
+            return;
+        };
+        let mut held = release(ptr.as_ptr());
+        if !held.settled() && !(*crate::rapira_cg()).unclean_shutdown {
+            held.lost();
+        }
+    })
+}
+
+/// One unit on the intake: the CGI reply of the classic and worker modes, or a dispatcher-mode unit.
+pub enum Unit {
+    Cgi(Box<CgiExchange>),
+    Dispatcher(Box<dyn Held>),
+}
+
+impl Unit {
+    /// The client left while the unit was queued, so the pull skips it.
+    pub(crate) fn cancelled(&self) -> bool {
+        match self {
+            Self::Cgi(ctx) => ctx.is_cancelled(),
+            Self::Dispatcher(held) => held.cancelled(),
+        }
+    }
+
+    /// Sheds the unit when the worker cannot serve it: 503 for a CGI unit, the refusal of the plugin for a dispatcher unit.
+    pub(crate) fn shed(self) {
+        match self {
+            Self::Cgi(mut ctx) => ctx.refuse(503),
+            Self::Dispatcher(held) => held.shed(),
+        }
+    }
+
+    /// The classic and worker modes take the CGI reply.
+    pub(crate) fn into_cgi(self) -> Box<CgiExchange> {
+        match self {
+            Self::Cgi(ctx) => ctx,
+            Self::Dispatcher(_) => unreachable!("a dispatcher unit on a classic or worker intake"),
+        }
+    }
+
+    /// In dispatcher mode, returns the unit behind the object.
+    pub(crate) fn into_held(self) -> Box<dyn Held> {
+        match self {
+            Self::Dispatcher(held) => held,
+            Self::Cgi(_) => unreachable!("a CGI unit on a dispatcher intake"),
+        }
+    }
+}
 
 pub fn now_unix_f64() -> f64 {
     std::time::UNIX_EPOCH
@@ -100,118 +148,19 @@ pub fn now_unix_f64() -> f64 {
         .unwrap_or(0.0)
 }
 
-/// The queue from a plugin thread to the PHP thread. Clone per plugin task.
-#[derive(Clone)]
-pub struct Intake {
-    tx: Sender<Entry>,
-    pool: Arc<Pool>,
-    budget: Arc<Semaphore>,
-    slots: Arc<Semaphore>,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-struct PendingGuard<'a> {
-    pool: Option<&'a Pool>,
-    found_full: bool,
-}
-
-impl<'a> PendingGuard<'a> {
-    fn arm(pool: &'a Pool) -> Self {
-        pool.pending.fetch_add(1, Ordering::Relaxed);
-        Self {
-            pool: Some(pool),
-            found_full: false,
-        }
-    }
-    fn disarm(mut self) {
-        self.pool = None;
-    }
-}
-
-impl Drop for PendingGuard<'_> {
-    fn drop(&mut self) {
-        if let Some(pool) = self.pool.take() {
-            pool.pending.fetch_sub(1, Ordering::Relaxed);
-            if self.found_full {
-                pool.failed_on_full_queue.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-    }
-}
-
-impl Intake {
-    pub(crate) fn new(tx: Sender<Entry>, pool: Arc<Pool>) -> Self {
-        Self {
-            tx,
-            pool,
-            budget: Arc::new(Semaphore::new(BODY_BUDGET)),
-            slots: Arc::new(Semaphore::new(INTAKE_SLOTS)),
-        }
-    }
-
-    pub(crate) fn close(&self) {
-        self.budget.close();
-        self.slots.close();
-    }
-
-    /// Reserve body bytes before buffering. One body uses at most the full pool budget.
-    pub fn reserve_body(&self, bytes: usize) -> Result<OwnedSemaphorePermit, Refused> {
-        match Arc::clone(&self.budget).try_acquire_many_owned(bytes.min(BODY_BUDGET) as u32) {
-            Ok(held) => Ok(held),
-            Err(TryAcquireError::Closed) => Err(Refused::Stopped),
-            Err(TryAcquireError::NoPermits) => {
-                self.pool.shed.fetch_add(1, Ordering::Relaxed);
-                Err(Refused::OverBudget)
-            }
-        }
-    }
-
-    /// Grow a streamed body's reservation without waiting on other incomplete bodies.
-    pub fn grow_body(&self, held: &mut OwnedSemaphorePermit, bytes: usize) -> Result<(), Refused> {
-        let extra = bytes.min(BODY_BUDGET).saturating_sub(held.num_permits());
-        if extra > 0 {
-            held.merge(self.reserve_body(extra)?);
-        }
-        Ok(())
-    }
-
-    /// Keep the body reservation until dequeue. Increment pending before send because the consumer can wake immediately.
-    pub async fn submit(
-        &self,
-        unit: Box<dyn Work>,
-        held: OwnedSemaphorePermit,
-    ) -> Result<(), Refused> {
-        let mut pending = PendingGuard::arm(&self.pool);
-        let slot = match Arc::clone(&self.slots).try_acquire_owned() {
-            Ok(slot) => slot,
-            Err(TryAcquireError::Closed) => return Err(Refused::Stopped),
-            Err(TryAcquireError::NoPermits) => {
-                pending.found_full = true;
-                match tokio::time::timeout(INTAKE_WAIT, Arc::clone(&self.slots).acquire_owned())
-                    .await
-                {
-                    Ok(Ok(slot)) => slot,
-                    Ok(Err(_)) => return Err(Refused::Stopped),
-                    Err(_) => {
-                        tracing::warn!(
-                            target: "rapira",
-                            "intake full for {INTAKE_WAIT:?} ({} pending); shedding the request",
-                            self.pool.pending.load(Ordering::Relaxed)
-                        );
-                        self.pool.shed.fetch_add(1, Ordering::Relaxed);
-                        return Err(Refused::Saturated);
-                    }
-                }
-            }
-        };
-        let entry = Entry {
-            unit,
-            _bytes: held,
-            _slot: slot,
-        };
-        if self.tx.send(entry).is_err() {
-            return Err(Refused::Stopped);
-        }
-        pending.disarm();
-        Ok(())
+    /// The shed of a CGI unit is the 503 seal.
+    #[test]
+    fn a_cgi_shed_refuses_with_503() {
+        let (responder, log) = crate::types::tests::responder(false);
+        let ctx = CgiExchange::new(crate::types::tests::empty_request(), responder);
+        Unit::Cgi(Box::new(ctx)).shed();
+        assert_eq!(
+            log.lock().unwrap().as_slice(),
+            ["respond 503 truncated=false body="]
+        );
     }
 }

@@ -4,14 +4,17 @@ use std::{
     ptr::{null, null_mut},
 };
 
-/// Runs before php.ini is parsed (main/php_ini.c:420) so an explicit user value still wins; startup-stage interned strings are permanent, so config_zval_dtor's release is a no-op.
+/// Sets built-in INI defaults before `php.ini` parsing so explicit user settings still take precedence.
 unsafe extern "C" fn ini_defaults(configuration_hash: *mut HashTable) {
-    // Separate processes can load PHP at different addresses. Their opcode caches cannot be shared.
+    // Give each process a distinct OPcache ID because Windows ASLR can load PHP at different addresses.
     // https://www.php.net/manual/en/opcache.configuration.php#ini.opcache.cache-id
     let cache_id = std::ffi::CString::new(format!("rapira-{}", std::process::id())).unwrap();
     for (name, value) in [
         (c"display_errors", c"0"),
         (c"log_errors", c"1"),
+        (c"hard_timeout", c"0"),
+        // Disable OPcache restart kill timeouts because resident app instances hold the shared memory lock.
+        (c"opcache.force_restart_timeout", c"0"),
         (c"opcache.cache_id", cache_id.as_c_str()),
     ] {
         unsafe {
@@ -29,7 +32,8 @@ unsafe extern "C" fn ini_defaults(configuration_hash: *mut HashTable) {
     }
 }
 
-/// On 8.4 the SAPI name must be "fastcgi": OPcache <= 8.4 starts only for names on accel_find_sapi()'s allowlist, removed in 8.5 (https://github.com/php/php-src/commit/3088d6406847dd425dd43122f5de57cc97aa4408).
+/// Builds the SAPI module descriptor. PHP 8.4 uses "fastcgi" so OPcache enables in `accel_find_sapi()`.
+/// https://github.com/php/php-src/commit/3088d6406847dd425dd43122f5de57cc97aa4408
 pub(crate) fn build_sapi_module() -> sapi_module_struct {
     sapi_module_struct {
         #[cfg(php84)]
@@ -39,12 +43,13 @@ pub(crate) fn build_sapi_module() -> sapi_module_struct {
         pretty_name: c"Rapira".as_ptr() as *mut c_char,
         startup: None,
         shutdown: None,
-        activate: Some(context::rapira_rs_activate),
-        deactivate: Some(context::deactivate),
+        // `rapira_register_post_reader` installs activate and request hooks after module startup.
+        activate: None,
+        deactivate: None,
         ub_write: Some(rapira_ub_write),
         flush: None,
         get_stat: None,
-        getenv: None,
+        getenv: Some(rapira_sapi_getenv),
         header_handler: None,
         send_headers: Some(callbacks::send_headers),
         send_header: None,
@@ -71,7 +76,7 @@ pub(crate) fn build_sapi_module() -> sapi_module_struct {
         additional_functions: null(),
         input_filter_init: None,
         sapi_error: Some(zend_error),
-        #[cfg(php85)]
+        #[cfg(not(php84))]
         pre_request_init: None,
     }
 }

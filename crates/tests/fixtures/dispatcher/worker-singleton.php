@@ -9,7 +9,7 @@ try {
     $clone = 'blocked';
 }
 
-// No response to write into here, so the results travel out through the app log.
+// The boot has no unit to answer, so the results go to the app log.
 \Rapira\log('dispatcher', context: [
     'class' => $d::class,
     'name' => $d->name(),
@@ -18,3 +18,9 @@ try {
     'base' => $d instanceof \Rapira\Dispatcher,
     'clone' => $clone,
 ]);
+
+// The pull makes the boot succeed, so the worker runs the entrypoint once. The cycle ends when the server stops.
+try {
+    $d->receive();
+} catch (\Rapira\Exception\ClosedException) {
+}

@@ -1,61 +1,100 @@
 //! The descriptor set: the method routes, the JSON transcoding and the service list of `getServices()`.
 
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::anyhow;
 use buffa_descriptor::generated::descriptor::method_options::IdempotencyLevel;
 use buffa_descriptor::{
-    DescriptorPool, DynamicMessage, DynamicMessageSeed, MessageIndex, ServiceDescriptor,
+    DescriptorPool, DynamicMessage, MessageIndex, ServiceDescriptor, ServiceIndex,
 };
-use connectrpc::ConnectError;
+use connectrpc::MethodKind;
+use ureq::tls::{RootCerts, TlsConfig};
+
+/// Where `grpc.descriptor_set` points.
+#[derive(Debug, PartialEq)]
+pub enum Source {
+    File(PathBuf),
+    /// An `http://` or `https://` URL.
+    Url(String),
+}
+
+/// The form for messages. A URL shows no userinfo and no query, because both can hold credentials.
+impl fmt::Display for Source {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Source::File(path) => path.display().fmt(f),
+            Source::Url(url) => {
+                let url = url.split(['?', '#']).next().unwrap_or_default();
+                let (scheme, rest) = url.split_once("://").unwrap_or_default();
+                // The userinfo ends at the last at sign of the authority.
+                let authority = rest.split('/').next().unwrap_or_default();
+                let host = authority.rfind('@').map_or(0, |at| at + 1);
+                write!(f, "{scheme}://{}", &rest[host..])
+            }
+        }
+    }
+}
+
+/// Gets the descriptor set at boot.
+fn download(url: &str) -> Result<Vec<u8>, ureq::Error> {
+    let timeout = Some(Duration::from_secs(30));
+    let agent = ureq::Agent::config_builder()
+        .timeout_connect(timeout)
+        .timeout_recv_response(timeout)
+        .timeout_recv_body(timeout)
+        .tls_config(
+            TlsConfig::builder()
+                .root_certs(RootCerts::PlatformVerifier)
+                .build(),
+        )
+        .build()
+        .new_agent();
+    agent
+        .get(url)
+        .call()?
+        .body_mut()
+        .with_config()
+        .limit(64 << 20)
+        .read_to_vec()
+}
 
 /// The services of a FileDescriptorSet that rapira serves.
-pub(crate) struct Schema {
-    pool: Arc<DescriptorPool>,
-    /// Keyed `package.Service/Method`, the request path without its leading slash.
-    methods: HashMap<String, Method>,
-    services: Vec<ServiceInfo>,
+pub struct Schema {
+    pub(crate) pool: Arc<DescriptorPool>,
+    /// The key is `package.Service/Method`, the request path without its leading slash.
+    pub(crate) methods: HashMap<String, Method>,
+    /// The configured services in configuration order.
+    pub(crate) services: Vec<ServiceIndex>,
 }
 
-/// A configured service with every method it declares.
-pub(crate) struct ServiceInfo {
-    pub name: String,
-    pub methods: Vec<MethodInfo>,
+thread_local! {
+    static SCHEMA: OnceCell<Arc<Schema>> = const { OnceCell::new() };
 }
 
-/// A method with fully qualified message type names.
-pub(crate) struct MethodInfo {
-    pub name: String,
-    pub input_type: String,
-    pub output_type: String,
-    pub client_streaming: bool,
-    pub server_streaming: bool,
+pub(crate) fn enter(schema: Arc<Schema>) {
+    SCHEMA.with(|slot| assert!(slot.set(schema).is_ok()));
 }
 
-/// The schema whose services `getServices()` reports. The boot thread sets it before PHP starts.
-static SCHEMA: OnceLock<Arc<Schema>> = OnceLock::new();
-
-/// The first call sets the schema; a later call changes nothing.
-pub(crate) fn set_schema(schema: Arc<Schema>) {
-    let _ = SCHEMA.set(schema);
+pub(crate) fn with<T>(f: impl FnOnce(&Schema) -> T) -> T {
+    SCHEMA.with(|slot| f(slot.get().expect("the gRPC worker has its schema")))
 }
 
-/// The services that `getServices()` reports; empty before `set_schema`.
-pub(crate) fn services() -> &'static [ServiceInfo] {
-    SCHEMA.get().map_or(&[], |s| s.services())
-}
-
-/// A unary method that rapira routes to PHP.
-pub(crate) struct Method {
-    pub(crate) input: MessageIndex,
+/// A method that rapira routes to PHP: unary or server-streaming.
+#[derive(Clone, Copy)]
+pub struct Method {
+    pub input: MessageIndex,
     pub(crate) output: MessageIndex,
     /// The method has `idempotency_level = NO_SIDE_EFFECTS`, so Connect GET can call it.
     pub(crate) idempotent: bool,
+    pub(crate) kind: MethodKind,
 }
 
-/// The services the plugin answers itself: never routed to PHP.
+/// The services that the plugin answers itself. The plugin never routes them to PHP.
 const PLUGIN_SERVICES: [&str; 3] = [
     connectrpc_health::HEALTH_SERVICE_NAME,
     connectrpc_reflection::SERVER_REFLECTION_SERVICE_NAME,
@@ -63,16 +102,19 @@ const PLUGIN_SERVICES: [&str; 3] = [
 ];
 
 impl Schema {
-    /// Loads the set at `path` and keeps the unary methods of `services` as routes. `None` serves the services of the files that no other file of the set imports.
-    pub(crate) fn load(path: &Path, services: Option<&[String]>) -> anyhow::Result<Schema> {
-        let bytes = std::fs::read(path)
-            .map_err(|e| anyhow!("reading grpc.descriptor_set {}: {e}", path.display()))?;
+    /// Loads the set at `source` and keeps the unary and server-streaming methods of `services` as routes. `None` serves the services of the files that no other file of the set imports.
+    pub fn load(source: &Source, services: Option<&[String]>) -> anyhow::Result<Schema> {
+        let bytes = match source {
+            Source::File(path) => rapira_bundle::read(path)
+                .map_err(|e| anyhow!("reading grpc.descriptor_set {source}: {e}"))?,
+            Source::Url(url) => download(url)
+                .map_err(|e| anyhow!("downloading grpc.descriptor_set {source}: {e}"))?,
+        };
         // The operator supplies the set, so the element memory limit for untrusted input does not apply.
         let opts = buffa::DecodeOptions::new().with_element_memory_limit(usize::MAX);
         let pool = DescriptorPool::decode_with_options(&bytes, &opts).map_err(|e| {
             anyhow!(
-                "decoding grpc.descriptor_set {}: {e}; build it with `buf build --as-file-descriptor-set` or `protoc --include_imports`",
-                path.display()
+                "decoding grpc.descriptor_set {source}: {e}; build it with `buf build --as-file-descriptor-set` or `protoc --include_imports`"
             )
         })?;
         // The pool resolves types only, so a missing import that supplies only options still decodes. A reflection client needs every import. An edition 2024 import option goes to option_dependency and may be absent.
@@ -83,8 +125,7 @@ impl Schema {
                 .find(|name| pool.file_by_name(name).is_none())
             {
                 return Err(anyhow!(
-                    "grpc.descriptor_set {}: {} imports {import}, which the set does not contain; build it with `buf build --as-file-descriptor-set` or `protoc --include_imports`",
-                    path.display(),
+                    "grpc.descriptor_set {source}: {} imports {import}, which the set does not contain; build it with `buf build --as-file-descriptor-set` or `protoc --include_imports`",
                     file.name.as_deref().unwrap_or_default()
                 ));
             }
@@ -101,8 +142,7 @@ impl Schema {
                     }
                     let service = pool.service_by_name(name).ok_or_else(|| {
                         anyhow!(
-                            "grpc.services entry `{name}` is not in grpc.descriptor_set {}",
-                            path.display()
+                            "grpc.services entry `{name}` is not in grpc.descriptor_set {source}"
                         )
                     })?;
                     if selected
@@ -142,8 +182,7 @@ impl Schema {
                 }
                 if selected.is_empty() {
                     return Err(anyhow!(
-                        "grpc.descriptor_set {} declares no service to serve",
-                        path.display()
+                        "grpc.descriptor_set {source} declares no service to serve"
                     ));
                 }
                 selected
@@ -153,7 +192,11 @@ impl Schema {
         let mut methods = HashMap::new();
         let mut listed = Vec::with_capacity(selected.len());
         for service in &selected {
-            listed.push(service_info(&pool, service, &mut methods));
+            add_routes(service, &mut methods);
+            let index = pool
+                .service_index(service.full_name())
+                .expect("the pool holds each selected service");
+            listed.push(index);
         }
 
         Ok(Schema {
@@ -163,45 +206,30 @@ impl Schema {
         })
     }
 
-    /// Every method of the configured services, streaming ones included, in descriptor order.
-    pub(crate) fn services(&self) -> &[ServiceInfo] {
-        &self.services
+    /// The configured services in configuration order. A descriptor has every method of its service, streaming ones included, in descriptor order.
+    pub(crate) fn services(&self) -> impl ExactSizeIterator<Item = &ServiceDescriptor> {
+        self.services.iter().map(|&index| self.pool.service(index))
     }
 
-    pub(crate) fn pool(&self) -> &Arc<DescriptorPool> {
+    pub fn pool(&self) -> &Arc<DescriptorPool> {
         &self.pool
     }
 
-    /// The route for `path` (`package.Service/Method`). Streaming and unlisted methods have none.
-    pub(crate) fn method(&self, path: &str) -> Option<&Method> {
+    /// The route for `path` (`package.Service/Method`). Methods with a request stream and unlisted methods have none.
+    pub fn method(&self, path: &str) -> Option<&Method> {
         self.methods.get(path)
     }
 
-    /// Unknown fields are dropped. An unknown enum value name fails the decode.
-    pub(crate) fn json_to_proto(
-        &self,
-        m: &Method,
-        json: &[u8],
-        element_memory_limit: usize,
-    ) -> Result<Vec<u8>, ConnectError> {
-        let json = std::str::from_utf8(json)
-            .map_err(|error| ConnectError::invalid_argument(error.to_string()))?;
-        let msg = DynamicMessageSeed::new(Arc::clone(&self.pool), m.input)
-            .ignore_unknown_fields(true)
-            .with_element_memory_limit(element_memory_limit)
-            .parse_json(json)
-            .map_err(|error| {
-                if DynamicMessageSeed::is_element_memory_limit_error(&error) {
-                    ConnectError::resource_exhausted(error.to_string())
-                } else {
-                    ConnectError::invalid_argument(error.to_string())
-                }
-            })?;
+    /// Drops unknown fields. An unknown enum value name fails the decode.
+    pub fn json_to_proto(&self, m: &Method, json: &[u8]) -> anyhow::Result<Vec<u8>> {
+        let json = std::str::from_utf8(json)?;
+        let msg =
+            DynamicMessage::from_json_ignoring_unknown(Arc::clone(&self.pool), m.input, json)?;
         Ok(msg.encode_to_vec())
     }
 
-    pub(crate) fn proto_to_json(&self, m: &Method, bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
-        // The application produces the reply, so the element memory limit for untrusted input does not apply. to_json decodes an Any payload again under the default limit.
+    pub fn proto_to_json(&self, m: &Method, bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
+        // The app produces the reply, so the element memory limit for untrusted input does not apply. to_json decodes an Any payload again under the default limit.
         let opts = buffa::DecodeOptions::new().with_element_memory_limit(usize::MAX);
         let msg =
             DynamicMessage::decode_with_options(Arc::clone(&self.pool), m.output, bytes, &opts)?;
@@ -209,37 +237,93 @@ impl Schema {
     }
 }
 
-/// The listing of `service`, with its unary methods added to `methods` as routes.
-fn service_info(
-    pool: &DescriptorPool,
-    service: &ServiceDescriptor,
-    methods: &mut HashMap<String, Method>,
-) -> ServiceInfo {
-    let mut infos = Vec::with_capacity(service.methods().len());
+/// Adds the unary and server-streaming methods of `service` to `methods` as routes.
+fn add_routes(service: &ServiceDescriptor, methods: &mut HashMap<String, Method>) {
     for m in service.methods() {
         let route = format!("{}/{}", service.full_name(), m.name());
-        if m.is_client_streaming() || m.is_server_streaming() {
-            tracing::warn!(target: "grpc", "{route} streams; rapira answers it with UNIMPLEMENTED");
+        if m.is_client_streaming() {
+            tracing::warn!(target: "grpc", "{route} takes a stream of requests; rapira answers it with UNIMPLEMENTED");
         } else {
             let idempotent = m.options().and_then(|o| o.idempotency_level)
                 == Some(IdempotencyLevel::NO_SIDE_EFFECTS);
+            let kind = if m.is_server_streaming() {
+                MethodKind::ServerStreaming
+            } else {
+                MethodKind::Unary
+            };
             let method = Method {
                 input: m.input(),
                 output: m.output(),
                 idempotent,
+                kind,
             };
             methods.insert(route, method);
         }
-        infos.push(MethodInfo {
-            name: m.name().to_owned(),
-            input_type: pool.message(m.input()).full_name().to_owned(),
-            output_type: pool.message(m.output()).full_name().to_owned(),
-            client_streaming: m.is_client_streaming(),
-            server_streaming: m.is_server_streaming(),
-        });
     }
-    ServiceInfo {
-        name: service.full_name().to_owned(),
-        methods: infos,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Expected values: a message shows the scheme, the host, the port and the path of `scheme://userinfo@host:port/path?query#fragment`. The userinfo and the query can hold credentials. https://www.rfc-editor.org/rfc/rfc3986#section-3
+    #[test]
+    fn a_message_shows_a_url_without_its_credential_parts() {
+        struct Case {
+            name: &'static str,
+            source: Source,
+            expected: &'static str,
+        }
+        let url = |url: &str| Source::Url(url.to_owned());
+        let cases = [
+            Case {
+                name: "file",
+                source: Source::File("C:/rapira/api.binpb".into()),
+                expected: "C:/rapira/api.binpb",
+            },
+            Case {
+                name: "URL without credentials",
+                source: url("https://example.com/sets/api.binpb"),
+                expected: "https://example.com/sets/api.binpb",
+            },
+            Case {
+                name: "userinfo",
+                source: url("https://user:pass@example.com/api.binpb"),
+                expected: "https://example.com/api.binpb",
+            },
+            Case {
+                name: "query",
+                source: url("https://example.com/api.binpb?sig=abc"),
+                expected: "https://example.com/api.binpb",
+            },
+            Case {
+                name: "fragment",
+                source: url("https://example.com/api.binpb#abc"),
+                expected: "https://example.com/api.binpb",
+            },
+            Case {
+                name: "userinfo, port and query",
+                source: url("http://user:pass@127.0.0.1:8080/api.binpb?sig=abc"),
+                expected: "http://127.0.0.1:8080/api.binpb",
+            },
+            Case {
+                name: "userinfo without a path",
+                source: url("https://user:pass@example.com"),
+                expected: "https://example.com",
+            },
+            Case {
+                name: "at sign in the path",
+                source: url("https://example.com/sets@v1/api.binpb"),
+                expected: "https://example.com/sets@v1/api.binpb",
+            },
+            Case {
+                name: "at sign in the query",
+                source: url("https://example.com/api.binpb?user=a@b"),
+                expected: "https://example.com/api.binpb",
+            },
+        ];
+        for case in cases {
+            assert_eq!(case.source.to_string(), case.expected, "{}", case.name);
+        }
     }
 }

@@ -1,57 +1,74 @@
 pub mod bindings;
 
 pub mod callbacks;
-mod classic_worker;
 mod context;
 mod diagnostics;
+mod engine;
+mod env;
 pub mod exchange;
+pub mod exit;
 mod log;
 mod module;
 pub mod plugin;
-pub mod quota;
-mod rapira_worker;
-pub mod scoreboard;
+pub mod pool;
+pub mod queue;
 mod start;
+pub mod stream;
 pub mod types;
-pub mod values;
+#[cfg(not(php84))]
+mod vfs;
+mod watchdog;
 pub mod work;
+mod worker;
 pub mod zend;
 
 use std::ffi::c_int;
 
 pub use bindings::*;
-pub use plugin::Mode;
-pub use start::{PhpModule, Rapira, boot_master, linked_php_version};
-pub use types::{Frame, Request, ResponseHead};
+pub use context::HttpIdentity;
+pub use engine::{Engine, PhpIni, linked_php_version};
+pub use types::{Addr, CgiExchange, CgiResponder, Request};
 
-// bindgen names the Zend SUCCESS/FAILURE constants differently across php-src versions, so the values are hardcoded.
+// Hardcode Zend status codes because bindgen names differ across PHP versions.
 pub const SUCCESS: c_int = 0;
 pub const FAILURE: c_int = -1;
 
-// The request shims return RAPIRA_OK, RAPIRA_BAILOUT, or RAPIRA_THROW.
+// Request shims return RAPIRA_OK, RAPIRA_BAILOUT, or RAPIRA_THROW (rapira_sapi.h).
 unsafe extern "C" {
-    pub fn rapira_sg() -> *mut sapi_globals_struct;
-    pub fn rapira_eg() -> *mut zend_executor_globals;
-    pub fn rapira_cg() -> *mut zend_compiler_globals;
-    pub fn rapira_pg() -> *mut php_core_globals;
-    pub fn rapira_finish_output() -> c_int;
-    pub fn rapira_init_call_stack();
-    pub fn rapira_clear_last_error();
-    pub fn rapira_request_teardown() -> c_int;
-    pub fn rapira_process_init();
-    pub fn rapira_register_post_reader();
-    pub fn rapira_release_temporary_streams();
-    // Holds boot-registered shutdown functions until cycle end (module.c).
-    pub fn rapira_stash_boot_shutdown_functions();
-    pub fn rapira_request_activate() -> c_int;
-    pub fn rapira_request_shutdown() -> c_int;
-    // Wall timer is disarmed while parked in receive() and re-armed with the captured per-cycle budget on unit handout (module.c).
-    pub fn rapira_receive_untimed();
-    pub fn rapira_receive_timed();
-    // C shim (module.c) over rapira_rs_ub_write: raises the client-abort bailout from C so the longjmp does not cross the Rust catch_unwind frame.
-    pub fn rapira_ub_write(str_: *const std::os::raw::c_char, len: usize) -> usize;
+    pub(crate) fn rapira_clear_last_error();
+    pub(crate) fn rapira_request_teardown() -> c_int;
+    // Defer boot-registered shutdown functions until cycle teardown (module.c).
+    pub(crate) fn rapira_stash_boot_shutdown_functions();
+    pub(crate) fn rapira_request_activate() -> c_int;
+    // Install the post reader and activate hook after MINIT (module.c).
+    pub(crate) fn rapira_register_post_reader();
+    // Set the OPcache restart hook in PHP from C so MSVC links the import symbol directly.
+    pub(crate) fn rapira_set_opcache_restart_hook(
+        hook: Option<unsafe extern "C" fn(reason: c_int)>,
+    );
+    pub(crate) fn rapira_request_shutdown() -> c_int;
+    // Disarm and re-arm the per-thread execution timer around parked receives (module.c).
+    pub(crate) fn rapira_receive_untimed();
+    pub(crate) fn rapira_receive_timed();
+    // Construct a unit object in rv and return the address of its held field (rapira_dispatcher.c).
+    pub(crate) fn rapira_unit_object(
+        rv: *mut zval,
+        ce: *mut zend_class_entry,
+    ) -> *mut std::ffi::c_void;
+    // C shim over rapira_rs_ub_write so client-abort bailouts do not unwind across Rust.
+    pub(crate) fn rapira_ub_write(str_: *const std::os::raw::c_char, len: usize) -> usize;
 
-    pub fn rapira_run_handler(fci: *mut zend_fcall_info, fcc: *mut zend_fcall_info_cache) -> c_int;
+    pub(crate) fn rapira_run_handler(
+        fci: *mut zend_fcall_info,
+        fcc: *mut zend_fcall_info_cache,
+    ) -> c_int;
+    // Return -1 without OPcache or flags (1 enabled, 2 restart pending, 4 restarting) and last_restart.
+    pub(crate) fn rapira_opcache_state(last_restart: *mut zend_long) -> c_int;
+    // Create a permanent interned string (wrapper.c).
+    pub(crate) fn rapira_permanent_string(
+        s: *const std::os::raw::c_char,
+        len: usize,
+    ) -> *mut zend_string;
 
-    pub static mut rapira_module_entry: zend_module_entry;
+    pub(crate) static mut rapira_module_entry: zend_module_entry;
 }

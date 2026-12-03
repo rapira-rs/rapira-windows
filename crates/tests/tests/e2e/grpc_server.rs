@@ -1,4 +1,4 @@
-//! The rapira_grpc server over the wire, with `grpc/wire-worker.php` in the role of the application: the three protocols, statuses and metadata, what PHP sees, deadlines, the plugin routes, and the drain.
+//! The rapira_grpc server over the wire, with `grpc/wire-worker.php` as the app: the three protocols, statuses and metadata, what PHP sees, deadlines, the plugin routes, and the drain.
 
 use std::convert::Infallible;
 use std::io::{self, Read, Write};
@@ -13,14 +13,16 @@ use http_body_util::BodyExt;
 use hyper::body::{Body, Bytes, Frame};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use serde_json::{Value, json};
+use tests::StatusBody;
 use tests::grpc::{
-    Conn, ECHO_PATH, ERROR_INFO, Fields, HI, HI_FRAME, Response, Wire, envelope, fields,
-    status_bytes, status_details, web_trailers,
+    Conn, ECHO_PATH, ERROR_INFO, Fields, HI, HI_FRAME, Response, WATCH_PATH, Wire, envelope,
+    fields, status_bytes, status_details, web_trailers,
 };
 use tests::{fixture, server_log};
 
 use crate::harness::{
-    Server, Spawn, calls, exited, http_raw, listen, logged_remote, send_ctrl_break, stop,
+    Spawn, calls, exited, http_raw, listen, logged_remote, plugin_error, send_ctrl_break, stop,
+    wait_log_contains,
 };
 
 /// Logs a `call` record for each call and answers as the request metadata asks.
@@ -28,236 +30,267 @@ fn wire_worker() -> PathBuf {
     fixture("grpc/wire-worker.php")
 }
 
-/// The error that the host logs when the gRPC plugin stops.
-fn plugin_error(srv: &Server) -> Option<String> {
-    server_log::records(&srv.log_file())
-        .into_iter()
-        .find(|c| c.target == "rapira" && c.message.starts_with("grpc drain timed out"))
-        .map(|c| c.message)
-}
-
-#[derive(Clone, Copy)]
-enum On {
-    Tcp,
-}
-
-/// Received bodies share the 64 MiB pool budget. A temporary refusal is UNAVAILABLE: https://connectrpc.com/docs/protocol/#error-codes.
+/// Sources: PROTOCOL-HTTP2 (envelope, `grpc-status`, 12 for an unknown method or encoding), PROTOCOL-WEB (the 0x80 trailer frame), the Connect protocol (unary request, GET for no-side-effects methods, 404 for an unknown procedure, 501 for `unimplemented`), proto3 JSON, and the plugin README (gzip requests, 8 for a message over 4 MiB, UNIMPLEMENTED for a client-streaming method and for a unary request to a server-streaming method).
 #[tokio::test]
-async fn incomplete_rpc_bodies_share_the_pool_budget() {
-    struct Incomplete(Option<Bytes>);
-    impl Body for Incomplete {
-        type Data = Bytes;
-        type Error = Infallible;
-
-        fn poll_frame(
-            mut self: Pin<&mut Self>,
-            _: &mut Context<'_>,
-        ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
-            match self.0.take() {
-                Some(bytes) => Poll::Ready(Some(Ok(Frame::data(bytes)))),
-                None => Poll::Pending,
-            }
-        }
-    }
-    struct Case {
+async fn each_protocol_reaches_php_over_the_wire() {
+    struct Case<'a> {
         name: &'static str,
-        content_type: &'static str,
-    }
-    let cases = [
-        Case {
-            name: "supported content type",
-            content_type: "application/proto",
-        },
-        Case {
-            name: "unsupported content type",
-            content_type: "application/unknown",
-        },
-    ];
-    let srv = Spawn::grpc(wire_worker())
-        .grpc_extra("default_timeout_secs = 10\nmax_timeout_secs = 10")
-        .json_log()
-        .spawn();
-    let addr = listen(&srv);
-    let data = Bytes::from(vec![b'x'; 4 * 1024 * 1024]);
-    for case in cases {
-        let before = calls(&srv).len();
-        let mut requests = tokio::task::JoinSet::new();
-        let mut connections = Vec::new();
-        for _ in 0..17 {
-            let tcp = tokio::net::TcpStream::connect(addr).await.expect("connect");
-            let (mut send, connection) =
-                hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tcp))
-                    .await
-                    .expect("h2 handshake");
-            connections.push(tokio::spawn(connection));
-            let request = http::Request::post(format!("http://localhost{ECHO_PATH}"))
-                .header("content-type", case.content_type)
-                .body(Incomplete(Some(data.clone())))
-                .expect("request");
-            requests.spawn(async move {
-                let (parts, body) = send.send_request(request).await?.into_parts();
-                anyhow::Ok((parts.status, body.collect().await?.to_bytes()))
-            });
-        }
-        let (status, body) = tokio::time::timeout(Duration::from_secs(5), requests.join_next())
-            .await
-            .unwrap_or_else(|_| panic!("{}: the body budget did not refuse a request", case.name))
-            .expect("a pending request")
-            .expect("request task")
-            .expect("response");
-        assert_eq!(
-            status,
-            http::StatusCode::SERVICE_UNAVAILABLE,
-            "{}",
-            case.name
-        );
-        let error: Value = serde_json::from_slice(&body).expect("Connect error");
-        assert_eq!(error["code"], "unavailable", "{}", case.name);
-        assert_eq!(
-            calls(&srv).len(),
-            before,
-            "{}: no incomplete call reaches PHP",
-            case.name
-        );
-
-        requests.shutdown().await;
-        for connection in connections {
-            connection.abort();
-            let _ = connection.await;
-        }
-        let mut conn = Conn::open(&addr, Wire::H2).await.expect("connect");
-        let got = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let got = conn
-                    .send(
-                        Method::POST,
-                        ECHO_PATH,
-                        &[("content-type", "application/proto")],
-                        HI,
-                    )
-                    .await
-                    .expect("response");
-                if got.status != 503 {
-                    break got;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("{}: cancelled requests retained the budget", case.name));
-        assert_eq!(got.status, 200, "{}", case.name);
-        assert_eq!(got.body.as_ref(), HI, "{}", case.name);
-    }
-    stop(srv).await;
-}
-
-#[tokio::test]
-async fn declared_rpc_body_lengths_do_not_consume_the_pool_budget() {
-    let srv = Spawn::grpc(wire_worker())
-        .grpc_extra("default_timeout_secs = 10\nmax_timeout_secs = 10")
-        .json_log()
-        .spawn();
-    let addr = listen(&srv);
-    let mut uploads = Vec::new();
-    for _ in 0..17 {
-        let mut stream = TcpStream::connect(addr).expect("connect");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
-        write!(stream, "POST {ECHO_PATH} HTTP/1.1\r\nHost: e2e\r\nContent-Type: application/proto\r\nContent-Length: 4194304\r\nExpect: 100-continue\r\n\r\n").expect("request head");
-        let mut head = Vec::new();
-        while !head.ends_with(b"\r\n\r\n") {
-            let mut byte = [0];
-            stream.read_exact(&mut byte).expect("interim response");
-            head.push(byte[0]);
-        }
-        assert!(
-            head.starts_with(b"HTTP/1.1 100 "),
-            "{}",
-            String::from_utf8_lossy(&head)
-        );
-        uploads.push(stream);
-    }
-    let mut conn = Conn::open(&addr, Wire::Http1).await.expect("connect");
-    let got = conn
-        .send(
-            Method::POST,
-            ECHO_PATH,
-            &[("content-type", "application/proto")],
-            HI,
-        )
-        .await
-        .expect("response");
-    assert_eq!(got.status, 200);
-    assert_eq!(got.body.as_ref(), HI);
-    assert_eq!(
-        calls(&srv).len(),
-        1,
-        "only the complete request reaches PHP"
-    );
-    drop(uploads);
-    stop(srv).await;
-}
-
-/// JSON elements use the existing 32 MiB decode budget. At 64 bytes per dynamic element, 600,000 int32 values exceed it: https://github.com/anthropics/buffa/blob/104716922c66e21cf26895a2a5a2a42e6292f9d4/buffa-descriptor/src/reflect/json.rs.
-#[tokio::test]
-async fn json_request_elements_have_a_memory_limit() {
-    struct Case {
-        name: &'static str,
-        body: String,
+        wire: Wire,
+        method: Method,
+        path: &'static str,
+        headers: Fields,
+        body: &'a [u8],
         status: u16,
-        expected: Value,
+        grpc_status: Option<&'static str>,
+        content_type: Option<&'static str>,
+        /// None skips the check.
+        reply: Option<&'a [u8]>,
+        /// The call reaches PHP.
+        php: bool,
     }
+    let grpc: Fields = &[("content-type", "application/grpc"), ("te", "trailers")];
+    let over_limit = envelope(&vec![0; 4 * 1024 * 1024 + 1]);
     let cases = [
         Case {
-            name: "small repeated field with an unknown field",
-            body: r#"{"ids":[0,1],"unknown":[2,3]}"#.to_owned(),
+            name: "grpc over h2c tcp",
+            wire: Wire::H2,
+            method: Method::POST,
+            path: ECHO_PATH,
+            headers: grpc,
+            body: HI_FRAME,
             status: 200,
-            expected: json!({"ids": [0, 1]}),
+            grpc_status: Some("0"),
+            content_type: None,
+            reply: Some(HI_FRAME),
+            php: true,
         },
         Case {
-            name: "repeated field above the element budget",
-            body: format!(r#"{{"ids":[{}0]}}"#, "0,".repeat(599_999)),
-            status: 429,
-            expected: json!("resource_exhausted"),
+            name: "grpc-web binary over http/1.1",
+            wire: Wire::Http1,
+            method: Method::POST,
+            path: ECHO_PATH,
+            headers: &[("content-type", "application/grpc-web+proto")],
+            body: HI_FRAME,
+            status: 200,
+            grpc_status: None,
+            content_type: None,
+            reply: Some(b"\x00\x00\x00\x00\x04\x0a\x02hi\x80\x00\x00\x00\x10grpc-status: 0\r\n"),
+            php: true,
         },
         Case {
-            name: "invalid repeated field value",
-            body: r#"{"ids":["invalid"]}"#.to_owned(),
-            status: 400,
-            expected: json!("invalid_argument"),
+            name: "connect proto",
+            wire: Wire::Http1,
+            method: Method::POST,
+            path: ECHO_PATH,
+            headers: &[("content-type", "application/proto")],
+            body: HI,
+            status: 200,
+            grpc_status: None,
+            content_type: Some("application/proto"),
+            reply: Some(HI),
+            php: true,
+        },
+        Case {
+            name: "connect json",
+            wire: Wire::Http1,
+            method: Method::POST,
+            path: ECHO_PATH,
+            headers: &[("content-type", "application/json")],
+            body: br#"{"text":"hi"}"#,
+            status: 200,
+            grpc_status: None,
+            content_type: Some("application/json"),
+            reply: Some(br#"{"text":"hi"}"#),
+            php: true,
+        },
+        Case {
+            name: "connect get, idempotent",
+            wire: Wire::Http1,
+            method: Method::GET,
+            path: "/rapira.test.v1.EchoService/Get?encoding=json&message=%7B%22text%22%3A%22hi%22%7D",
+            headers: &[],
+            body: b"",
+            status: 200,
+            grpc_status: None,
+            content_type: Some("application/json"),
+            reply: Some(br#"{"text":"hi"}"#),
+            php: true,
+        },
+        Case {
+            name: "connect get, side effects",
+            wire: Wire::Http1,
+            method: Method::GET,
+            path: "/rapira.test.v1.EchoService/Echo?encoding=json&message=%7B%22text%22%3A%22hi%22%7D",
+            headers: &[],
+            body: b"",
+            status: 405,
+            grpc_status: None,
+            content_type: None,
+            reply: None,
+            php: false,
+        },
+        Case {
+            name: "client-streaming method",
+            wire: Wire::H2,
+            method: Method::POST,
+            path: "/rapira.test.v1.EchoService/Collect",
+            headers: grpc,
+            body: HI_FRAME,
+            status: 200,
+            grpc_status: Some("12"),
+            content_type: None,
+            reply: Some(b""),
+            php: false,
+        },
+        Case {
+            name: "connect unary on a server-streaming method",
+            wire: Wire::Http1,
+            method: Method::POST,
+            path: WATCH_PATH,
+            headers: &[("content-type", "application/proto")],
+            body: HI,
+            status: 501,
+            grpc_status: None,
+            content_type: None,
+            reply: None,
+            php: false,
+        },
+        Case {
+            name: "unlisted service",
+            wire: Wire::H2,
+            method: Method::POST,
+            path: "/rapira.test.v1.OtherService/Ping",
+            headers: grpc,
+            body: HI_FRAME,
+            status: 200,
+            grpc_status: Some("12"),
+            content_type: None,
+            reply: Some(b""),
+            php: false,
+        },
+        Case {
+            name: "unknown method over grpc",
+            wire: Wire::H2,
+            method: Method::POST,
+            path: "/x.Y/Z",
+            headers: grpc,
+            body: HI_FRAME,
+            status: 200,
+            grpc_status: Some("12"),
+            content_type: None,
+            reply: Some(b""),
+            php: false,
+        },
+        Case {
+            name: "unknown method over connect",
+            wire: Wire::Http1,
+            method: Method::POST,
+            path: "/x.Y/Z",
+            headers: &[("content-type", "application/proto")],
+            body: HI,
+            status: 404,
+            grpc_status: None,
+            content_type: None,
+            reply: None,
+            php: false,
+        },
+        Case {
+            name: "zstd request",
+            wire: Wire::H2,
+            method: Method::POST,
+            path: ECHO_PATH,
+            headers: &[
+                ("content-type", "application/grpc"),
+                ("te", "trailers"),
+                ("grpc-encoding", "zstd"),
+            ],
+            body: b"\x01\x00\x00\x00\x04\x28\xb5\x2f\xfd",
+            status: 200,
+            grpc_status: Some("12"),
+            content_type: None,
+            reply: Some(b""),
+            php: false,
+        },
+        Case {
+            name: "gzip request",
+            wire: Wire::H2,
+            method: Method::POST,
+            path: ECHO_PATH,
+            headers: &[
+                ("content-type", "application/grpc"),
+                ("te", "trailers"),
+                ("grpc-encoding", "gzip"),
+            ],
+            // HI compressed with gzip, in an envelope with the compressed flag.
+            body: b"\x01\x00\x00\x00\x18\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\xe3\x62\xca\xc8\x04\x00\x45\xd3\x37\xd4\x04\x00\x00\x00",
+            status: 200,
+            grpc_status: Some("0"),
+            content_type: None,
+            // PHP echoes the message that it got, so the uncompressed reply shows that PHP got HI.
+            reply: Some(HI_FRAME),
+            php: true,
+        },
+        Case {
+            name: "message over 4 MiB",
+            wire: Wire::H2,
+            method: Method::POST,
+            path: ECHO_PATH,
+            // A short reply keeps a failure message short when the call reaches PHP.
+            headers: &[
+                ("content-type", "application/grpc"),
+                ("te", "trailers"),
+                ("x-reply", "ff"),
+            ],
+            body: &over_limit,
+            status: 200,
+            grpc_status: Some("8"),
+            content_type: None,
+            reply: Some(b""),
+            php: false,
         },
     ];
+
     let srv = Spawn::grpc(wire_worker()).json_log().spawn();
+    let tcp = listen(&srv);
+
     for case in cases {
         let before = calls(&srv).len();
-        let mut conn = Conn::open(&listen(&srv), Wire::Http1)
-            .await
-            .expect("connect");
+        let mut conn = Conn::open(&tcp, case.wire).await.expect("connect");
         let got = conn
-            .send(
-                Method::POST,
-                ECHO_PATH,
-                &[("content-type", "application/json")],
-                case.body.as_bytes(),
-            )
+            .send(case.method, case.path, case.headers, case.body)
             .await
             .unwrap_or_else(|e| panic!("{}: {e:#}", case.name));
-        assert_eq!(got.status, case.status, "{}", case.name);
-        let reply: Value = serde_json::from_slice(&got.body).expect("JSON response");
-        let actual = if case.status == 200 {
-            &reply
-        } else {
-            &reply["code"]
-        };
-        assert_eq!(actual, &case.expected, "{}", case.name);
+
+        assert_eq!(got.status, case.status, "{}: {got:?}", case.name);
         assert_eq!(
-            calls(&srv).len() - before,
-            usize::from(case.status == 200),
-            "{}",
+            got.grpc_status(),
+            case.grpc_status,
+            "{}: {got:?}",
             case.name
         );
+        if let Some(content_type) = case.content_type {
+            assert_eq!(
+                got.headers.get("content-type").map(|v| v.as_bytes()),
+                Some(content_type.as_bytes()),
+                "{}",
+                case.name
+            );
+        }
+        if let Some(reply) = case.reply {
+            assert_eq!(&got.body[..], reply, "{}", case.name);
+        }
+        let remotes: Vec<Value> = calls(&srv)[before..]
+            .iter()
+            .map(|call| call["remote"].clone())
+            .collect();
+        let want: Vec<Value> = if case.php {
+            vec![json!(logged_remote(conn.peer))]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(remotes, want, "{}: the calls that reached PHP", case.name);
     }
+
     stop(srv).await;
 }
 
@@ -376,234 +409,7 @@ async fn request_message_limit_excludes_the_envelope() {
     stop(srv).await;
 }
 
-/// Sources: PROTOCOL-HTTP2 (envelope, `grpc-status`, 12 for an unknown method or encoding), PROTOCOL-WEB (the 0x80 trailer frame), the Connect protocol (unary request, GET for no-side-effects methods, 404 for an unknown procedure), and proto3 JSON.
-#[tokio::test]
-async fn each_protocol_reaches_php_over_the_wire() {
-    struct Case {
-        name: &'static str,
-        on: On,
-        wire: Wire,
-        method: Method,
-        path: &'static str,
-        headers: Fields,
-        body: &'static [u8],
-        status: u16,
-        grpc_status: Option<&'static str>,
-        content_type: Option<&'static str>,
-        /// None: not checked.
-        reply: Option<&'static [u8]>,
-        /// The call reaches PHP.
-        php: bool,
-    }
-    let grpc: Fields = &[("content-type", "application/grpc"), ("te", "trailers")];
-    let cases = [
-        Case {
-            name: "grpc over h2c tcp",
-            on: On::Tcp,
-            wire: Wire::H2,
-            method: Method::POST,
-            path: ECHO_PATH,
-            headers: grpc,
-            body: HI_FRAME,
-            status: 200,
-            grpc_status: Some("0"),
-            content_type: None,
-            reply: Some(HI_FRAME),
-            php: true,
-        },
-        Case {
-            name: "grpc-web binary over http/1.1",
-            on: On::Tcp,
-            wire: Wire::Http1,
-            method: Method::POST,
-            path: ECHO_PATH,
-            headers: &[("content-type", "application/grpc-web+proto")],
-            body: HI_FRAME,
-            status: 200,
-            grpc_status: None,
-            content_type: None,
-            reply: Some(b"\x00\x00\x00\x00\x04\x0a\x02hi\x80\x00\x00\x00\x10grpc-status: 0\r\n"),
-            php: true,
-        },
-        Case {
-            name: "connect proto",
-            on: On::Tcp,
-            wire: Wire::Http1,
-            method: Method::POST,
-            path: ECHO_PATH,
-            headers: &[("content-type", "application/proto")],
-            body: HI,
-            status: 200,
-            grpc_status: None,
-            content_type: Some("application/proto"),
-            reply: Some(HI),
-            php: true,
-        },
-        Case {
-            name: "connect json",
-            on: On::Tcp,
-            wire: Wire::Http1,
-            method: Method::POST,
-            path: ECHO_PATH,
-            headers: &[("content-type", "application/json")],
-            body: br#"{"text":"hi"}"#,
-            status: 200,
-            grpc_status: None,
-            content_type: Some("application/json"),
-            reply: Some(br#"{"text":"hi"}"#),
-            php: true,
-        },
-        Case {
-            name: "connect get, idempotent",
-            on: On::Tcp,
-            wire: Wire::Http1,
-            method: Method::GET,
-            path: "/rapira.test.v1.EchoService/Get?encoding=json&message=%7B%22text%22%3A%22hi%22%7D",
-            headers: &[],
-            body: b"",
-            status: 200,
-            grpc_status: None,
-            content_type: Some("application/json"),
-            reply: Some(br#"{"text":"hi"}"#),
-            php: true,
-        },
-        Case {
-            name: "connect get, side effects",
-            on: On::Tcp,
-            wire: Wire::Http1,
-            method: Method::GET,
-            path: "/rapira.test.v1.EchoService/Echo?encoding=json&message=%7B%22text%22%3A%22hi%22%7D",
-            headers: &[],
-            body: b"",
-            status: 405,
-            grpc_status: None,
-            content_type: None,
-            reply: None,
-            php: false,
-        },
-        Case {
-            name: "streaming method",
-            on: On::Tcp,
-            wire: Wire::H2,
-            method: Method::POST,
-            path: "/rapira.test.v1.EchoService/Watch",
-            headers: grpc,
-            body: HI_FRAME,
-            status: 200,
-            grpc_status: Some("12"),
-            content_type: None,
-            reply: Some(b""),
-            php: false,
-        },
-        Case {
-            name: "unlisted service",
-            on: On::Tcp,
-            wire: Wire::H2,
-            method: Method::POST,
-            path: "/rapira.test.v1.OtherService/Ping",
-            headers: grpc,
-            body: HI_FRAME,
-            status: 200,
-            grpc_status: Some("12"),
-            content_type: None,
-            reply: Some(b""),
-            php: false,
-        },
-        Case {
-            name: "unknown method over grpc",
-            on: On::Tcp,
-            wire: Wire::H2,
-            method: Method::POST,
-            path: "/x.Y/Z",
-            headers: grpc,
-            body: HI_FRAME,
-            status: 200,
-            grpc_status: Some("12"),
-            content_type: None,
-            reply: Some(b""),
-            php: false,
-        },
-        Case {
-            name: "unknown method over connect",
-            on: On::Tcp,
-            wire: Wire::Http1,
-            method: Method::POST,
-            path: "/x.Y/Z",
-            headers: &[("content-type", "application/proto")],
-            body: HI,
-            status: 404,
-            grpc_status: None,
-            content_type: None,
-            reply: None,
-            php: false,
-        },
-        Case {
-            name: "zstd request",
-            on: On::Tcp,
-            wire: Wire::H2,
-            method: Method::POST,
-            path: ECHO_PATH,
-            headers: &[
-                ("content-type", "application/grpc"),
-                ("te", "trailers"),
-                ("grpc-encoding", "zstd"),
-            ],
-            body: b"\x01\x00\x00\x00\x04\x28\xb5\x2f\xfd",
-            status: 200,
-            grpc_status: Some("12"),
-            content_type: None,
-            reply: Some(b""),
-            php: false,
-        },
-    ];
-
-    let on_tcp = Spawn::grpc(wire_worker()).json_log().spawn();
-    let tcp = listen(&on_tcp);
-
-    for case in cases {
-        let (listen, srv) = match case.on {
-            On::Tcp => (&tcp, &on_tcp),
-        };
-        let before = calls(srv).len();
-        let mut conn = Conn::open(listen, case.wire).await.expect("connect");
-        let got = conn
-            .send(case.method, case.path, case.headers, case.body)
-            .await
-            .unwrap_or_else(|e| panic!("{}: {e:#}", case.name));
-
-        assert_eq!(got.status, case.status, "{}: {got:?}", case.name);
-        assert_eq!(
-            got.grpc_status(),
-            case.grpc_status,
-            "{}: {got:?}",
-            case.name
-        );
-        if let Some(content_type) = case.content_type {
-            assert_eq!(
-                got.headers.get("content-type").map(|v| v.as_bytes()),
-                Some(content_type.as_bytes()),
-                "{}",
-                case.name
-            );
-        }
-        if let Some(reply) = case.reply {
-            assert_eq!(&got.body[..], reply, "{}", case.name);
-        }
-        let remotes: Vec<Value> = calls(srv)[before..]
-            .iter()
-            .map(|call| call["remote"].clone())
-            .collect();
-        let want: Vec<Value> = if case.php {
-            vec![json!(logged_remote(&conn.peer))]
-        } else {
-            Vec::new()
-        };
-        assert_eq!(remotes, want, "{}: the calls that reached PHP", case.name);
-    }
-
-    stop(on_tcp).await;
-}
-
+/// Sources: compression.md (a reply MAY use another compression or none), the grpc-go server (a reply uses the compressor of its request), the Connect protocol (Accept-Encoding for a unary reply), RFC 9110 section 12.5.5 (Vary), and the plugin README (gzip replies from 1 KiB).
 #[tokio::test]
 async fn reply_compression_follows_the_client() {
     struct Case<'a> {
@@ -614,12 +420,14 @@ async fn reply_compression_follows_the_client() {
         headers: Fields,
         body: &'a [u8],
         grpc_status: Option<&'static str>,
+        /// gRPC and gRPC-Web: the Compressed-Flag of the reply message. Connect: `content-encoding: gzip`.
         compressed: bool,
         vary: Option<&'static str>,
     }
+    // EchoRequest.text of 2048 bytes, over the 1 KiB that connect-rust compresses from.
     let large = [&[0x0a, 0x80, 0x10][..], &[b'a'; 2048]].concat();
     let large_frame = envelope(&large);
-    // The same protobuf message in a gzip envelope from the core regression test.
+    // The same message compressed with gzip, in an envelope with the compressed flag.
     let large_gzip: &[u8] = b"\x01\x00\x00\x00\x25\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\xe3\x6a\x10\x48\x1c\x05\xa3\x60\x14\x8c\x82\x51\x30\x0a\x46\xc1\x88\x03\x00\x93\x5d\xf0\xa7\x03\x08\x00\x00";
     let large_json = format!(r#"{{"text":"{}"}}"#, "a".repeat(2048));
     let get = format!(
@@ -628,7 +436,7 @@ async fn reply_compression_follows_the_client() {
     );
     let cases = [
         Case {
-            name: "grpc accepts gzip with a plain request",
+            name: "grpc, gzip accepted, plain request",
             wire: Wire::H2,
             method: Method::POST,
             path: ECHO_PATH,
@@ -643,7 +451,7 @@ async fn reply_compression_follows_the_client() {
             vary: None,
         },
         Case {
-            name: "grpc gzip request",
+            name: "grpc, gzip request",
             wire: Wire::H2,
             method: Method::POST,
             path: ECHO_PATH,
@@ -659,7 +467,7 @@ async fn reply_compression_follows_the_client() {
             vary: None,
         },
         Case {
-            name: "grpc-web identity request",
+            name: "grpc-web, gzip accepted, identity request",
             wire: Wire::Http1,
             method: Method::POST,
             path: ECHO_PATH,
@@ -674,7 +482,7 @@ async fn reply_compression_follows_the_client() {
             vary: None,
         },
         Case {
-            name: "grpc-web gzip request",
+            name: "grpc-web, gzip request",
             wire: Wire::Http1,
             method: Method::POST,
             path: ECHO_PATH,
@@ -689,7 +497,7 @@ async fn reply_compression_follows_the_client() {
             vary: None,
         },
         Case {
-            name: "Connect proto accepts gzip",
+            name: "connect proto, gzip accepted",
             wire: Wire::Http1,
             method: Method::POST,
             path: ECHO_PATH,
@@ -703,7 +511,7 @@ async fn reply_compression_follows_the_client() {
             vary: Some("accept-encoding"),
         },
         Case {
-            name: "Connect JSON without gzip",
+            name: "connect json, gzip not accepted",
             wire: Wire::Http1,
             method: Method::POST,
             path: ECHO_PATH,
@@ -714,7 +522,7 @@ async fn reply_compression_follows_the_client() {
             vary: Some("accept-encoding"),
         },
         Case {
-            name: "Connect GET accepts gzip",
+            name: "connect get, gzip accepted",
             wire: Wire::Http1,
             method: Method::GET,
             path: &get,
@@ -725,7 +533,7 @@ async fn reply_compression_follows_the_client() {
             vary: Some("accept-encoding"),
         },
         Case {
-            name: "Connect reply below compression threshold",
+            name: "connect proto, reply under 1 KiB",
             wire: Wire::Http1,
             method: Method::POST,
             path: ECHO_PATH,
@@ -739,25 +547,28 @@ async fn reply_compression_follows_the_client() {
             vary: Some("accept-encoding"),
         },
     ];
-    let srv = Spawn::grpc(wire_worker()).spawn();
+
+    let srv = Spawn::grpc(wire_worker()).json_log().spawn();
+    let tcp = listen(&srv);
     for case in cases {
-        let mut conn = Conn::open(&srv.addr, case.wire).await.expect(case.name);
+        let mut conn = Conn::open(&tcp, case.wire).await.expect("connect");
         let got = conn
             .send(case.method, case.path, case.headers, case.body)
             .await
-            .expect(case.name);
-        assert_eq!(got.status, 200, "{}", case.name);
+            .unwrap_or_else(|e| panic!("{}: {e:#}", case.name));
+        assert_eq!(got.status, 200, "{}: {:?}", case.name, got.headers);
         let content_type = case
             .headers
             .iter()
             .find(|(name, _)| *name == "content-type")
             .map_or("", |(_, value)| *value);
+        // gRPC-Web sends the status in the trailer frame of the body.
         let web = (content_type == "application/grpc-web+proto").then(|| web_trailers(&got.body));
-        let status = match &web {
+        let grpc_status = match &web {
             Some(web) => web.get("grpc-status").and_then(|v| v.to_str().ok()),
             None => got.grpc_status(),
         };
-        assert_eq!(status, case.grpc_status, "{}", case.name);
+        assert_eq!(grpc_status, case.grpc_status, "{}", case.name);
         let compressed = if content_type.starts_with("application/grpc") {
             got.body.first() == Some(&1)
         } else {
@@ -765,7 +576,11 @@ async fn reply_compression_follows_the_client() {
                 .get("content-encoding")
                 .is_some_and(|v| v == "gzip")
         };
-        assert_eq!(compressed, case.compressed, "{}", case.name);
+        assert_eq!(
+            compressed, case.compressed,
+            "{}: {:?}",
+            case.name, got.headers
+        );
         assert_eq!(
             got.headers.get("vary").map(|v| v.as_bytes()),
             case.vary.map(str::as_bytes),
@@ -781,7 +596,7 @@ async fn reply_compression_follows_the_client() {
 async fn statuses_and_metadata_encode_per_protocol() {
     struct Case {
         name: &'static str,
-        /// PHP fails the call with NOT_FOUND and a detail of this type URL. None: PHP echoes the message. Both carry the halves.
+        /// PHP fails the call with NOT_FOUND and a detail of this type URL. With None, PHP echoes the message. Both carry the halves.
         fails_with: Option<&'static str>,
         wire: Wire,
         content_type: &'static str,
@@ -790,7 +605,7 @@ async fn statuses_and_metadata_encode_per_protocol() {
         headers: Fields,
         /// The status fields: HTTP trailers for gRPC, the 0x80 frame for gRPC-Web.
         trailers: Fields,
-        /// The type URL of the detail that `grpc-status-details-bin` carries. None: no such field.
+        /// The type URL of the detail that `grpc-status-details-bin` carries. None when the response has no such field.
         details: Option<&'static str>,
         /// None: not checked.
         reply: Option<&'static [u8]>,
@@ -995,9 +810,9 @@ async fn php_failures_map_to_statuses() {
         grpc_status: Option<&'static str>,
         /// The `code` of a Connect error body.
         connect_code: Option<&'static str>,
-        /// The `grpc-message` field or the Connect `message`. None: not checked.
+        /// The `grpc-message` field or the Connect `message`. None skips the check.
         message: Option<&'static str>,
-        /// None: not checked.
+        /// None skips the check.
         reply: Option<&'static [u8]>,
     }
     let cases = [
@@ -1172,7 +987,7 @@ async fn request_facts_reach_php() {
             "{}: deadline {deadline:?} for a 60 s timeout at {wall}",
             case.name
         );
-        assert_eq!(call["remote"], logged_remote(&conn.peer), "{}", case.name);
+        assert_eq!(call["remote"], logged_remote(conn.peer), "{}", case.name);
     }
     stop(srv).await;
 }
@@ -1200,7 +1015,7 @@ async fn a_passed_deadline_drops_the_call() {
     stop(srv).await;
 }
 
-/// Configured deadlines stop requests with stalled bodies. Connect returns HTTP 504; gRPC returns status 4.
+/// A request that announces a message and sends no byte of it ends at the configured deadline, on Connect over HTTP/1.1 and on gRPC over h2. Sources: the plugin README (`default_timeout_secs` is the timeout of a call that has none, `max_timeout_secs` reduces a longer client timeout to its value), the Connect protocol (`deadline_exceeded` is HTTP 504) and PROTOCOL-HTTP2 (status 4 is DEADLINE_EXCEEDED).
 #[tokio::test]
 async fn configured_timeouts_bound_a_stalled_request() {
     /// An h2 request body that sends no frame and does not end.
@@ -1260,8 +1075,9 @@ async fn configured_timeouts_bound_a_stalled_request() {
                 let request = format!(
                     "POST {ECHO_PATH} HTTP/1.1\r\nHost: e2e\r\nConnection: close\r\nContent-Type: application/proto\r\nContent-Length: 10\r\n{field}\r\n"
                 );
-                let (status, body) = http_raw(addr, request.as_bytes(), Duration::from_secs(10))
-                    .unwrap_or_else(|e| panic!("{}: {e}", case.name));
+                let StatusBody { status, body } =
+                    http_raw(addr, request.as_bytes(), Duration::from_secs(10))
+                        .unwrap_or_else(|e| panic!("{}: {e}", case.name));
                 assert_eq!(status, 504, "{}", case.name);
                 let body = String::from_utf8_lossy(&body);
                 assert!(
@@ -1340,8 +1156,8 @@ async fn idle_rpc_bodies_timeout_without_a_short_call_deadline() {
             "POST {ECHO_PATH} HTTP/1.1\r\nHost: e2e\r\nConnection: close\r\nContent-Type: application/proto\r\nContent-Length: 10\r\n{timeout}\r\nx"
         );
         let started = Instant::now();
-        let (status, body) = http_raw(addr, request.as_bytes(), Duration::from_secs(5))
-            .unwrap_or_else(|error| {
+        let StatusBody { status, body } =
+            http_raw(addr, request.as_bytes(), Duration::from_secs(5)).unwrap_or_else(|error| {
                 panic!(
                     "{}: idle body did not return a response: {error}",
                     case.name
@@ -1504,7 +1320,7 @@ async fn health_and_reflection_answer_from_the_plugin() {
     stop(reflecting).await;
 }
 
-/// A graceful stop ends the plugin with no error, and the worker drops every intake clone.
+/// A stop with Ctrl+Break ends the plugin with no error, and the worker drops every intake clone.
 #[tokio::test]
 async fn shutdown_joins_the_server_and_drops_every_intake_clone() {
     let srv = Spawn::grpc(wire_worker()).json_log().spawn();
@@ -1518,30 +1334,30 @@ async fn shutdown_joins_the_server_and_drops_every_intake_clone() {
     );
 }
 
-/// The drain grace is `[supervisor] process_control_timeout_secs` less the smaller of 5 s and half of it: 4 s gives 2 s, and 1 s gives 500 ms.
+/// The drain grace is `[server] stop_timeout_secs` less the smaller of 5 s and half of it: 4 s gives 2 s, and 1 s gives 500 ms.
 #[tokio::test]
 async fn drain_waits_for_calls_within_the_grace() {
     struct Case {
         name: &'static str,
-        /// PHP answers the call this long after the stop. None: PHP holds the call past the grace.
+        /// PHP answers the call this long after the stop. With None, PHP holds the call past the grace.
         answer_after: Option<Duration>,
-        process_control_timeout_secs: u64,
+        stop_timeout_secs: u64,
         grpc_status: Option<&'static str>,
-        /// A text of the plugin error. None: the plugin stops clean.
+        /// A text of the plugin error. None when the plugin stops clean.
         shutdown: Option<&'static str>,
     }
     let cases = [
         Case {
             name: "a call that ends inside the grace completes",
             answer_after: Some(Duration::from_millis(100)),
-            process_control_timeout_secs: 4,
+            stop_timeout_secs: 4,
             grpc_status: Some("0"),
             shutdown: None,
         },
         Case {
             name: "a call past the grace is cut",
             answer_after: None,
-            process_control_timeout_secs: 1,
+            stop_timeout_secs: 1,
             grpc_status: None,
             shutdown: Some("grpc drain timed out"),
         },
@@ -1549,13 +1365,13 @@ async fn drain_waits_for_calls_within_the_grace() {
     for case in cases {
         let srv = Spawn::grpc(fixture("grpc/unary-worker.php"))
             .toml(&format!(
-                "[supervisor]\nprocess_control_timeout_secs = {}",
-                case.process_control_timeout_secs
+                "[server]\nstop_timeout_secs = {}",
+                case.stop_timeout_secs
             ))
             .json_log()
             .spawn();
         let marker = srv.dir.join("marker");
-        // `hold:` answers once the marker exists; `cancel` holds the call until the plugin drops it.
+        // PHP answers a "hold:" call once the marker exists, and holds a "cancel" call until the plugin drops it.
         let (message, reached) = match case.answer_after {
             Some(_) => (format!("hold:{}", marker.display()), "held"),
             None => ("cancel".to_owned(), "got"),
@@ -1575,15 +1391,7 @@ async fn drain_waits_for_calls_within_the_grace() {
             tokio::time::sleep(delay).await;
             std::fs::write(&marker, b"go").unwrap();
         }
-        let expected = if case.shutdown.is_some() { 1 } else { 0 };
-        let srv = tokio::task::spawn_blocking(move || {
-            let mut srv = srv;
-            let status = srv.wait_exit(super::harness::STOP_BUDGET);
-            super::harness::assert_exit_code(status, expected, &srv);
-            srv
-        })
-        .await
-        .unwrap();
+        let srv = exited(srv).await;
         let got = client.await.unwrap();
         assert_eq!(
             got.as_ref().ok().and_then(|r| r.grpc_status()),
@@ -1603,83 +1411,18 @@ async fn drain_waits_for_calls_within_the_grace() {
     }
 }
 
-#[tokio::test]
-async fn drain_reports_a_cut_response_body() {
-    struct Case {
-        name: &'static str,
-        wire: Wire,
-        headers: Fields,
-        request: &'static [u8],
-    }
-    let cases = [
-        Case {
-            name: "unread Connect body over HTTP/1.1",
-            wire: Wire::Http1,
-            headers: &[
-                ("content-type", "application/proto"),
-                ("connect-protocol-version", "1"),
-                ("x-reply", "large-text"),
-            ],
-            request: HI,
-        },
-        Case {
-            name: "unread gRPC body over HTTP/2",
-            wire: Wire::H2,
-            headers: &[
-                ("content-type", "application/grpc"),
-                ("te", "trailers"),
-                ("x-reply", "large-text"),
-            ],
-            request: HI_FRAME,
-        },
-    ];
-    for case in cases {
-        let srv = Spawn::grpc(wire_worker())
-            .toml("[supervisor]\nprocess_control_timeout_secs = 4")
-            .json_log()
-            .spawn();
-        let mut conn = Conn::open(&listen(&srv), case.wire).await.expect("connect");
-        let response = conn
-            .request(Method::POST, ECHO_PATH, case.headers, case.request)
-            .await
-            .unwrap_or_else(|e| panic!("{}: {e:#}", case.name));
-        assert_eq!(response.status(), 200, "{}", case.name);
-
-        // Hold the body unread until shutdown completes.
-        send_ctrl_break(srv.pid());
-        let (srv, status) = tokio::task::spawn_blocking(move || {
-            let mut srv = srv;
-            let status = srv.wait_exit(super::harness::STOP_BUDGET);
-            (srv, status)
-        })
-        .await
-        .unwrap();
-        let error = plugin_error(&srv);
-        if matches!(case.wire, Wire::Http1) && status.is_some_and(|s| s.success()) {
-            let body =
-                tokio::time::timeout(Duration::from_secs(10), response.into_body().collect())
-                    .await
-                    .expect("response after shutdown")
-                    .expect("a clean exit requires a complete response")
-                    .to_bytes();
-            assert_eq!(body.len(), 32 * 1024 * 1024 + 5, "{}", case.name);
-            assert!(error.is_none(), "{}: {error:?}", case.name);
-        } else {
-            super::harness::assert_exit_code(status, 1, &srv);
-            assert!(error.is_some(), "{}: missing drain error", case.name);
-        }
-    }
-}
-
-/// Source: the `StaticChecker` docs: `shutdown` only sets NOT_SERVING, and a `Watch` stream ends when its service is removed.
+/// Both an open Watch and a final Watch report NOT_SERVING and end within the grace period.
 #[tokio::test]
 async fn drain_ends_health_watch_streams() {
-    // `process_control_timeout_secs = 4` gives a drain grace of 2 s.
+    // A stop timeout of 4 s gives a drain grace of 2 s.
     let grace = Duration::from_secs(2);
     let srv = Spawn::grpc(wire_worker())
-        .toml("[supervisor]\nprocess_control_timeout_secs = 4")
+        .toml("[server]\nstop_timeout_secs = 4")
         .json_log()
         .spawn();
+    let mut last = Conn::open(&listen(&srv), Wire::Http1)
+        .await
+        .expect("connect");
     let mut conn = Conn::open(&listen(&srv), Wire::H2).await.expect("connect");
     let watch = conn
         .request(
@@ -1696,19 +1439,39 @@ async fn drain_ends_health_watch_streams() {
 
     let started = Instant::now();
     send_ctrl_break(srv.pid());
-    let (srv, rest) = tokio::join!(exited(srv), body.collect());
+    assert!(wait_log_contains(&srv, "draining open connections", grace));
+    let last = last.send(
+        Method::POST,
+        "/grpc.health.v1.Health/Watch",
+        &[("content-type", "application/connect+proto")],
+        b"\0\0\0\0\0",
+    );
+    let (srv, rest, last) = tokio::join!(exited(srv), body.collect(), last);
     assert_eq!(plugin_error(&srv), None);
     assert!(
         started.elapsed() < grace / 2,
         "took {:?}",
         started.elapsed()
     );
-    let trailers = rest.unwrap().trailers().cloned().unwrap_or_default();
+    let rest = rest.unwrap();
+    let trailers = rest.trailers().cloned().unwrap_or_default();
     assert_eq!(
         trailers.get("grpc-status").map(|v| v.as_bytes()),
         Some(&b"0"[..]),
         "{trailers:?}"
     );
+    assert_eq!(&rest.to_bytes()[..], b"\0\0\0\0\x02\x08\x02", "NOT_SERVING");
+    let last = last.expect("the final Watch ends");
+    assert_eq!(last.status, 200);
+    assert_eq!(last.field("connection"), Some("close"));
+    let frames = tests::grpc::envelopes(&last.body);
+    let [status, end] = &frames[..] else {
+        panic!("{frames:?}")
+    };
+    assert_eq!((status.flags, &status.message[..]), (0, &b"\x08\x02"[..]));
+    assert_eq!(end.flags, 2);
+    let end: Value = serde_json::from_slice(&end.message).unwrap();
+    assert!(end.is_object() && end.get("error").is_none(), "{end}");
 }
 
 enum Next {
@@ -1734,17 +1497,8 @@ fn next_frame(stream: &mut TcpStream) -> Next {
     }
 }
 
-/// A silent peer gets a PING after `keepalive_interval_secs` without a read, and the listener closes the connection when the PING has no ACK within `keepalive_timeout_secs`. With 1 s each, both events come within the 4 s read timeout; the 10 s defaults miss it. https://www.rfc-editor.org/rfc/rfc9113#section-6.7
-#[test]
-fn keepalive_pings_a_silent_peer_and_closes_it() {
-    const SETTINGS: u8 = 0x4;
-    const PING: u8 = 0x6;
-    const ACK: u8 = 0x1;
-    let srv = Spawn::grpc(wire_worker())
-        .grpc_extra("keepalive_interval_secs = 1\nkeepalive_timeout_secs = 1")
-        .spawn();
-    let addr = listen(&srv);
-    let mut stream = TcpStream::connect(addr).expect("connect");
+fn idle_h2(srv: &crate::harness::Server) -> TcpStream {
+    let mut stream = TcpStream::connect(srv.addr).expect("connect");
     stream
         .set_read_timeout(Some(Duration::from_secs(4)))
         .expect("read timeout");
@@ -1755,12 +1509,48 @@ fn keepalive_pings_a_silent_peer_and_closes_it() {
     loop {
         match next_frame(&mut stream) {
             Next::Frame {
-                kind: SETTINGS,
-                flags,
-            } if flags & ACK == 0 => stream
+                kind: 0x4,
+                flags: 0,
+            } => stream
                 .write_all(b"\0\0\0\x04\x01\0\0\0\0")
                 .expect("acknowledge the server SETTINGS"),
-            Next::Frame { kind: PING, flags } if flags & ACK == 0 => break,
+            Next::Frame {
+                kind: 0x4,
+                flags: 1,
+            } => return stream,
+            Next::Frame { .. } => {}
+            Next::Closed => panic!("the listener closed the connection before the SETTINGS ACK"),
+        }
+    }
+}
+
+#[test]
+fn drain_sends_goaway_to_an_idle_h2_connection_without_a_request() {
+    let srv = Spawn::grpc(wire_worker()).spawn();
+    let mut stream = idle_h2(&srv);
+    send_ctrl_break(srv.pid());
+    loop {
+        match next_frame(&mut stream) {
+            Next::Frame { kind: 0x7, .. } => break,
+            Next::Frame { .. } => {}
+            Next::Closed => panic!("the listener closed the connection before GOAWAY"),
+        }
+    }
+}
+
+/// A silent peer gets a PING after `keepalive_interval_secs` without a read, and the listener closes the connection when the PING has no ACK within `keepalive_timeout_secs`. With 1 s each, both events come within the 4 s read timeout; the 10 s defaults miss it. https://www.rfc-editor.org/rfc/rfc9113#section-6.7
+#[test]
+fn keepalive_pings_a_silent_peer_and_closes_it() {
+    let srv = Spawn::grpc(wire_worker())
+        .grpc_extra("keepalive_interval_secs = 1\nkeepalive_timeout_secs = 1")
+        .spawn();
+    let mut stream = idle_h2(&srv);
+    loop {
+        match next_frame(&mut stream) {
+            Next::Frame {
+                kind: 0x6,
+                flags: 0,
+            } => break,
             Next::Frame { .. } => {}
             Next::Closed => panic!("the listener closed the connection before a PING"),
         }

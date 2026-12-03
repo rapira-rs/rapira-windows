@@ -1,13 +1,13 @@
 use std::ffi::{CStr, c_char};
 
+use crate::types::Chunks;
 use crate::{
     HashPosition, HashTable, IS_DOUBLE, IS_LONG, IS_NULL, IS_PROP_REINITABLE, IS_PROP_UNINIT,
-    IS_REFERENCE, IS_UNDEF, rapira_eg, rapira_zval_stringl, zend_class_entry,
+    IS_REFERENCE, rapira_eg, rapira_zval_string_alloc, rapira_zval_stringl, zend_class_entry,
     zend_hash_get_current_data_ex, zend_hash_get_current_key_ex,
     zend_hash_internal_pointer_reset_ex, zend_hash_move_forward_ex, zend_object,
     zend_property_info, zend_read_property, zend_string, zend_throw_error, zend_throw_exception,
-    zend_ulong, zend_update_property, zend_update_property_double, zend_update_property_long,
-    zend_update_property_null, zend_update_property_stringl, zend_value_error, zval,
+    zend_ulong, zend_update_property, zend_value_error, zval,
 };
 
 pub fn ptr_or_empty(bytes: &[u8]) -> *const c_char {
@@ -18,69 +18,9 @@ pub fn ptr_or_empty(bytes: &[u8]) -> *const c_char {
     }
 }
 
+/// `zend_update_property` addrefs `zv`; the caller keeps its ref and releases it.
 /// # Safety
-/// `zv` readable.
-pub unsafe fn is_undef(zv: *const zval) -> bool {
-    unsafe { u32::from((*zv).u1.v.type_) == IS_UNDEF }
-}
-
-/// # Safety
-/// `ce` a registered class; `obj` alive; the property declared on `ce`.
-pub unsafe fn prop_stringl(
-    ce: *mut zend_class_entry,
-    obj: *mut zend_object,
-    name: &CStr,
-    bytes: &[u8],
-) {
-    unsafe {
-        zend_update_property_stringl(
-            ce,
-            obj,
-            name.as_ptr(),
-            name.count_bytes(),
-            ptr_or_empty(bytes),
-            bytes.len(),
-        );
-    }
-}
-
-/// # Safety
-/// As `prop_stringl`.
-pub unsafe fn prop_str_or_null(
-    ce: *mut zend_class_entry,
-    obj: *mut zend_object,
-    name: &CStr,
-    bytes: Option<&[u8]>,
-) {
-    unsafe {
-        match bytes {
-            Some(b) => prop_stringl(ce, obj, name, b),
-            None => prop_null(ce, obj, name),
-        }
-    }
-}
-
-/// # Safety
-/// As `prop_stringl`.
-pub unsafe fn prop_null(ce: *mut zend_class_entry, obj: *mut zend_object, name: &CStr) {
-    unsafe { zend_update_property_null(ce, obj, name.as_ptr(), name.count_bytes()) }
-}
-
-/// # Safety
-/// As `prop_stringl`.
-pub unsafe fn prop_long(ce: *mut zend_class_entry, obj: *mut zend_object, name: &CStr, v: i64) {
-    unsafe { zend_update_property_long(ce, obj, name.as_ptr(), name.count_bytes(), v) }
-}
-
-/// # Safety
-/// As `prop_stringl`.
-pub unsafe fn prop_double(ce: *mut zend_class_entry, obj: *mut zend_object, name: &CStr, v: f64) {
-    unsafe { zend_update_property_double(ce, obj, name.as_ptr(), name.count_bytes(), v) }
-}
-
-/// `zend_update_property` addrefs `zv`; the caller keeps its ref and dtors it.
-/// # Safety
-/// As `prop_stringl`; `zv` initialized.
+/// `ce` is a registered class, `obj` is alive, `ce` declares the property, and `zv` is initialized.
 pub unsafe fn prop_zval(
     ce: *mut zend_class_entry,
     obj: *mut zend_object,
@@ -90,38 +30,9 @@ pub unsafe fn prop_zval(
     unsafe { zend_update_property(ce, obj, name.as_ptr(), name.count_bytes(), zv) }
 }
 
-/// `zend_update_property_str` shares `val` (addref), no byte copy.
-/// # Safety
-/// As `prop_stringl`; `val` a live zend_string.
-pub unsafe fn prop_zstr(
-    ce: *mut zend_class_entry,
-    obj: *mut zend_object,
-    name: &CStr,
-    val: *mut zend_string,
-) {
-    unsafe { crate::zend_update_property_str(ce, obj, name.as_ptr(), name.count_bytes(), val) }
-}
-
-/// # Safety
-/// As `prop_zstr`; `val` NULL registers the property null.
-pub unsafe fn prop_zstr_or_null(
-    ce: *mut zend_class_entry,
-    obj: *mut zend_object,
-    name: &CStr,
-    val: *mut zend_string,
-) {
-    unsafe {
-        if val.is_null() {
-            prop_null(ce, obj, name);
-        } else {
-            prop_zstr(ce, obj, name, val);
-        }
-    }
-}
-
 /// The slot offset of the property `name` declared on `ce`. Panics when `ce` declares no such property.
 /// # Safety
-/// `ce` a registered class.
+/// `ce` is a registered class.
 pub unsafe fn prop_offset(ce: *mut zend_class_entry, name: &CStr) -> u32 {
     unsafe {
         let zv = crate::zend_hash_str_find(
@@ -136,7 +47,7 @@ pub unsafe fn prop_offset(ce: *mut zend_class_entry, name: &CStr) -> u32 {
 
 /// Moves `value` into the property slot at `offset` (OBJ_PROP in Zend/zend_object_handlers.h) and clears IS_PROP_UNINIT and IS_PROP_REINITABLE, as the first write in zend_std_write_property does. The slot takes the caller's ref.
 /// # Safety
-/// `obj` a new object whose slot at `offset` is uninitialized; `value` holds the declared type of the property.
+/// `obj` is a new object whose slot at `offset` is uninitialized, and `value` holds the declared type of the property.
 pub unsafe fn slot_init(obj: *mut zend_object, offset: u32, value: *const zval) {
     unsafe {
         let slot = obj.byte_add(offset as usize).cast::<zval>();
@@ -147,7 +58,7 @@ pub unsafe fn slot_init(obj: *mut zend_object, offset: u32, value: *const zval) 
 }
 
 /// # Safety
-/// As `slot_init`; the property type accepts a string.
+/// As `slot_init`, and the property type accepts a string.
 pub unsafe fn slot_stringl(obj: *mut zend_object, offset: u32, bytes: &[u8]) {
     unsafe {
         let mut v: zval = std::mem::zeroed();
@@ -156,8 +67,25 @@ pub unsafe fn slot_stringl(obj: *mut zend_object, offset: u32, bytes: &[u8]) {
     }
 }
 
+/// Copies the parts of `chunks` in order into one new string and moves the string into the slot at `offset`.
 /// # Safety
-/// As `slot_init`; the property type accepts a string and null.
+/// As `slot_init`, and the property type accepts a string.
+pub unsafe fn slot_string_from_chunks(obj: *mut zend_object, offset: u32, chunks: &Chunks) {
+    unsafe {
+        let mut v: zval = std::mem::zeroed();
+        // The shim returns NULL for an empty body. Then there are no parts, and the loop does not run.
+        let dst = rapira_zval_string_alloc(&mut v, chunks.len()).cast::<u8>();
+        let mut at = 0;
+        for part in chunks.parts() {
+            std::ptr::copy_nonoverlapping(part.as_ptr(), dst.add(at), part.len());
+            at += part.len();
+        }
+        slot_init(obj, offset, &v);
+    }
+}
+
+/// # Safety
+/// As `slot_init`, and the property type accepts a string and null.
 pub unsafe fn slot_str_or_null(obj: *mut zend_object, offset: u32, bytes: Option<&[u8]>) {
     unsafe {
         match bytes {
@@ -168,7 +96,7 @@ pub unsafe fn slot_str_or_null(obj: *mut zend_object, offset: u32, bytes: Option
 }
 
 /// # Safety
-/// As `slot_init`; the property type accepts null.
+/// As `slot_init`, and the property type accepts null.
 pub unsafe fn slot_null(obj: *mut zend_object, offset: u32) {
     unsafe {
         let mut v: zval = std::mem::zeroed();
@@ -178,7 +106,7 @@ pub unsafe fn slot_null(obj: *mut zend_object, offset: u32) {
 }
 
 /// # Safety
-/// As `slot_init`; the property type is int.
+/// As `slot_init`, and the property type is int.
 pub unsafe fn slot_long(obj: *mut zend_object, offset: u32, n: i64) {
     unsafe {
         let mut v: zval = std::mem::zeroed();
@@ -189,7 +117,7 @@ pub unsafe fn slot_long(obj: *mut zend_object, offset: u32, n: i64) {
 }
 
 /// # Safety
-/// As `slot_init`; the property type is float.
+/// As `slot_init`, and the property type is float.
 pub unsafe fn slot_double(obj: *mut zend_object, offset: u32, d: f64) {
     unsafe {
         let mut v: zval = std::mem::zeroed();
@@ -200,32 +128,32 @@ pub unsafe fn slot_double(obj: *mut zend_object, offset: u32, d: f64) {
 }
 
 /// # Safety
-/// Engine booted on this thread.
+/// The engine is started on this thread.
 pub unsafe fn exception_pending() -> bool {
     unsafe { !(*rapira_eg()).exception.is_null() }
 }
 
-/// instanceof_function is inline; this is its two-halves replication.
+/// instanceof_function is inline, so this function repeats its two halves: the identity check and the exported slow path.
 /// # Safety
-/// Both class entries registered.
+/// Both class entries are registered.
 pub unsafe fn instanceof(ce: *const zend_class_entry, base: *const zend_class_entry) -> bool {
     ce == base || unsafe { crate::instanceof_function_slow(ce, base) }
 }
 
 /// # Safety
-/// `s` a live zend_string; the borrow must not outlive it.
+/// `s` is a live zend_string. Its bytes must not change, and the borrow must not outlive it.
 pub unsafe fn zstr_bytes<'a>(s: *const zend_string) -> &'a [u8] {
-    unsafe { std::slice::from_raw_parts((*s).val.as_ptr().cast::<u8>(), (*s).len) }
+    unsafe { std::slice::from_raw_parts((&raw const (*s).val).cast::<u8>(), (*s).len) }
 }
 
 /// # Safety
-/// `zv` readable.
+/// `zv` is readable.
 pub unsafe fn zval_type(zv: *const zval) -> u32 {
     unsafe { u32::from((*zv).u1.v.type_) }
 }
 
 /// # Safety
-/// `zv` a live zval; a reference's payload stays owned by the reference.
+/// `zv` is a live zval. The reference keeps the ownership of its payload.
 pub unsafe fn deref(zv: *mut zval) -> *mut zval {
     unsafe {
         if zval_type(zv) == IS_REFERENCE {
@@ -236,9 +164,9 @@ pub unsafe fn deref(zv: *mut zval) -> *mut zval {
     }
 }
 
-/// The result can point into `rv`. Keep `rv` alive until the caller has used the result.
+/// The engine writes a `__get` or hook result into `rv` and returns a pointer into it, so `rv` must outlive the returned pointer. The pointer is never NULL, because an unset property gives `EG(uninitialized_zval)`.
 /// # Safety
-/// `ce` is registered, `obj` is live, and the engine is active on this thread.
+/// `ce` is a registered class, `obj` is alive, and the engine is active.
 pub unsafe fn read_prop(
     ce: *mut zend_class_entry,
     obj: *mut zend_object,
@@ -257,30 +185,31 @@ pub unsafe fn read_prop(
     }
 }
 
-// PHP 8.4 defines this as a macro. PHP 8.5 defines it as an enum value.
+// HASH_KEY_IS_STRING is a #define on 8.4 and an enum constant on 8.5, so the value is hardcoded and Entries::next compares it through i64::from.
 const HASH_KEY_IS_STRING: i64 = 1;
 
+/// The key of one HashTable entry. `Str` is the engine-owned key string and lives as long as the table.
 pub enum Key {
     Str(*mut zend_string),
     Index(zend_ulong),
 }
 
-/// One entry of a HashTable, with its value dereferenced.
+/// One entry of an `Entries` walk.
 pub struct Entry {
     pub key: Key,
     pub val: *mut zval,
 }
 
-/// The position advances before each result. The caller must keep the table unchanged.
+/// A walk over the entries of a HashTable, with each value dereferenced. It has no Drop glue, so a Zend bailout can longjmp through a frame that holds it. The position moves before the caller gets the entry, so the caller must not change the walked table.
 pub struct Entries {
     ht: *mut HashTable,
     pos: HashPosition,
 }
 
 /// # Safety
-/// `ht` is a live array and stays live until the walk ends.
+/// `ht` is a live array that outlives the walk.
 pub unsafe fn entries(ht: *mut HashTable) -> Entries {
-    let mut pos = 0;
+    let mut pos: HashPosition = 0;
     unsafe { zend_hash_internal_pointer_reset_ex(ht, &mut pos) };
     Entries { ht, pos }
 }
@@ -288,14 +217,15 @@ pub unsafe fn entries(ht: *mut HashTable) -> Entries {
 impl Iterator for Entries {
     type Item = Entry;
 
+    /// The call passes `&raw mut self.pos`, because the pos parameter is *mut on PHP 8.4 and *const on 8.5.
     fn next(&mut self) -> Option<Self::Item> {
         unsafe {
             let entry = zend_hash_get_current_data_ex(self.ht, &raw mut self.pos);
             if entry.is_null() {
                 return None;
             }
-            let mut skey = std::ptr::null_mut();
-            let mut nkey = 0;
+            let mut skey: *mut zend_string = std::ptr::null_mut();
+            let mut nkey: zend_ulong = 0;
             let kt = zend_hash_get_current_key_ex(self.ht, &mut skey, &mut nkey, &self.pos);
             zend_hash_move_forward_ex(self.ht, &mut self.pos);
             let key = if i64::from(kt) == HASH_KEY_IS_STRING {
@@ -312,7 +242,7 @@ impl Iterator for Entries {
 }
 
 /// # Safety
-/// Engine active on this thread; can bailout on OOM like any allocating call.
+/// The engine is active on this thread. The call can bail out on OOM, as any call that allocates can.
 pub unsafe fn throw_error(msg: &CStr) {
     unsafe {
         zend_throw_error(std::ptr::null_mut(), c"%s".as_ptr(), msg.as_ptr());
@@ -328,7 +258,7 @@ pub unsafe fn throw_value_error(msg: &CStr) {
 }
 
 /// # Safety
-/// As `throw_error`; `ce` a registered exception class.
+/// As `throw_error`, and `ce` is a registered exception class.
 pub unsafe fn throw_exception(ce: *mut zend_class_entry, msg: &CStr) {
     unsafe {
         zend_throw_exception(ce, msg.as_ptr(), 0);

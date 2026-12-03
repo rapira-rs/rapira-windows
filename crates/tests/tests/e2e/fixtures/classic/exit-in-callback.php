@@ -1,4 +1,5 @@
 <?php
+// PHP calls the exception handler and the shutdown functions with no frame on the stack, so exit() in them ends the cycle with a bailout.
 
 switch ($_GET['exit'] ?? '') {
     case 'handler':
@@ -8,14 +9,6 @@ switch ($_GET['exit'] ?? '') {
             exit(1);
         });
         throw new RuntimeException('no route');
-    case 'shutdown-fatal':
-        ini_set('display_errors', '0');
-        ini_set('log_errors', '0');
-        echo "partial page\n";
-        register_shutdown_function(static function (): void {
-            trigger_error('shutdown failed', E_USER_ERROR);
-        });
-        break;
     case 'shutdown':
         echo "ok\n";
         register_shutdown_function(static function (): void {

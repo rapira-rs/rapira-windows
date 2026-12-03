@@ -4,21 +4,18 @@ version = "0.9.2"
 edition.workspace = true
 publish = false
 license = "MIT"
-description = "Metrics and health probes for the Windows interpreter pools"
+description = "Prometheus metrics and health probes for Rapira worker pools"
 
 [lints]
 workspace = true
 
 [dependencies]
+rapira_sapi = { workspace = true }
+rapira_net = { workspace = true }
 rapira_config = { workspace = true }
-rapira_scoreboard = { workspace = true }
 anyhow = { workspace = true }
 serde = { workspace = true }
-rapira_net = { workspace = true }
 tracing = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread", "net", "time"] }
+tokio = { workspace = true, features = ["rt", "net", "sync", "time"] }
 hyper = { workspace = true, features = ["http1", "server"] }
-hyper-util = { workspace = true, features = ["tokio", "server", "http1", "server-graceful"] }
-
-[dev-dependencies]
-toml = { workspace = true }
+hyper-util = { workspace = true, features = ["tokio", "http1", "server-graceful"] }

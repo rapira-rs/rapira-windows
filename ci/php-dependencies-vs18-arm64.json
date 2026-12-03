@@ -1,0 +1,19 @@
+{
+  "ICU-77.1-1-vs18-arm64.zip": "48320c3e5cd1417f457e2bcff5666283b97047dad034d2f3c7ca6fe5db06d613",
+  "brotli-1.2.1-vs18-arm64.zip": "6f632edec9f3e87a03eb290eac39c5bdf833f2b06c639db0bdf256c0d278f01e",
+  "libcurl-8.23.0-2-vs18-arm64.zip": "75dd23ee7f2d9a32d9e55eaf826000971cb076021cff9f404d5bd28c99a498e1",
+  "libffi-3.8.0-1-vs18-arm64.zip": "05c43888e4ec29959f9683c68dbcbf4fba6c10d0148d38dca85b3309430257bb",
+  "libiconv-1.19-1-vs18-arm64.zip": "7b72ca6350860e9bd1c14d5041cefc50d4b8df92f052cbf56e68d26884525430",
+  "libintl-1.0-vs18-arm64.zip": "cd5c6cb3c7a00ed5d95db6fcf229273c63a8231c53f5a74d6897a8da0ac85d0c",
+  "libonig-6.9.10-vs18-arm64.zip": "f6cbf841265d67130d2ab728b900d3e9b656bf7b2aac9e06d0572dd3cf629cf0",
+  "libpq-16.15-4-vs18-arm64.zip": "4c369d5f2bd191b6801084de43aa51ef479b0f86f0cd1aad2a850a98797584c8",
+  "libsasl-2.1.28-5-vs18-arm64.zip": "4120c9b1a42ba9ab4c9b6ebe6ad9955fde42f41c88c74f028aa698df054ad319",
+  "libsodium-1.0.22-vs18-arm64.zip": "f5bd7b8df2b33bc5043b9ad4af6c59025813a4c95292d21bf4076e112becdec5",
+  "libssh2-1.11.1-11-vs18-arm64.zip": "52fd4cca8bc2ff0c795f4e5e2bbbc5bb075ae413b2898c996bb6bffa4f25efe7",
+  "libxml2-2.15.4-vs18-arm64.zip": "2edae0b6fc657b830c01e1f6b04e1a12dae2522a32fab5cefbd4d7251ef2d4fc",
+  "libzstd-1.5.7-vs18-arm64.zip": "35994b37f59af80f009e57e73528184f2af02d7fda031f37fe3e6ddcb6dd4c22",
+  "nghttp2-1.70.0-vs18-arm64.zip": "73aec451f8fcb4a62ff41471950dff6e0a2efb20bc48859687bf3bd729c576c6",
+  "openssl-4.0.3-vs18-arm64.zip": "f09a726e611790d75e29ee4f6f610032545f26b13b5695510396f743b90f72e6",
+  "sqlite3-3.54.1-1-vs18-arm64.zip": "c53b66be58c93316ed51d8222477271e913077226a9fafb6fda4cc17ef4fae63",
+  "zlib-1.4-vs18-arm64.zip": "8d386516aa0cc0f2bffeb4acf497d6d26f6a5ad3d3267584bc2c6cb93564cf6f"
+}

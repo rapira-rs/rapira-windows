@@ -1,11 +1,11 @@
-use rapira_sapi::Mode;
+use rapira_config::Mode;
 use serde_json::{Value, json};
 use tests::wire::submit;
-use tests::{drain, fixture, req};
+use tests::{StatusBody, drain, fixture, req};
 
-use crate::harness::Spawn;
+use crate::harness::{Spawn, canonical_path};
 
-/// The boot run gets the process environment and entrypoint paths of the PHP CLI. The entrypoint overrides an environment variable with the same name.
+/// The boot run of the entrypoint gets the $_SERVER of `php entrypoint.php`: the process environment, then the entrypoint path, which wins over an environment variable with the same name.
 /// https://github.com/php/php-src/blob/php-8.5.11/sapi/cli/php_cli.c#L316-L347
 #[test]
 fn boot_server_follows_the_cli() -> anyhow::Result<()> {
@@ -15,7 +15,6 @@ fn boot_server_follows_the_cli() -> anyhow::Result<()> {
         fixture: &'static str,
         env: &'static [(&'static str, &'static str)],
         ini: &'static str,
-        argv: bool,
     }
     let cases = [
         Case {
@@ -24,15 +23,13 @@ fn boot_server_follows_the_cli() -> anyhow::Result<()> {
             fixture: "boot_server/worker.php",
             env: &[("BOOT_PROBE", "from-env")],
             ini: "",
-            argv: true,
         },
         Case {
-            name: "null $argv before the first $_SERVER read",
+            name: "a $argv without a refcount set before the first $_SERVER read changes nothing",
             mode: Mode::Worker,
             fixture: "boot_server/worker-argv-null.php",
             env: &[("BOOT_PROBE", "from-env")],
             ini: "",
-            argv: true,
         },
         Case {
             name: "dispatcher mode",
@@ -40,7 +37,6 @@ fn boot_server_follows_the_cli() -> anyhow::Result<()> {
             fixture: "boot_server/dispatcher.php",
             env: &[("BOOT_PROBE", "from-env")],
             ini: "",
-            argv: true,
         },
         Case {
             name: "variables_order without E still imports the environment into $_SERVER",
@@ -48,10 +44,16 @@ fn boot_server_follows_the_cli() -> anyhow::Result<()> {
             fixture: "boot_server/dispatcher.php",
             env: &[("BOOT_PROBE", "from-env")],
             ini: "variables_order = \"GPCS\"",
-            argv: true,
         },
         Case {
-            name: "the entrypoint overrides an environment variable with the same name",
+            name: "register_argc_argv = Off still gives argv, as in the CLI",
+            mode: Mode::Dispatcher,
+            fixture: "boot_server/dispatcher.php",
+            env: &[("BOOT_PROBE", "from-env")],
+            ini: "register_argc_argv = Off",
+        },
+        Case {
+            name: "the entrypoint wins over an environment variable of the same name",
             mode: Mode::Dispatcher,
             fixture: "boot_server/dispatcher.php",
             env: &[
@@ -59,23 +61,6 @@ fn boot_server_follows_the_cli() -> anyhow::Result<()> {
                 ("SCRIPT_FILENAME", "C:/from/env"),
             ],
             ini: "",
-            argv: true,
-        },
-        Case {
-            name: "register_argc_argv enabled",
-            mode: Mode::Dispatcher,
-            fixture: "boot_server/dispatcher.php",
-            env: &[("BOOT_PROBE", "from-env")],
-            ini: "register_argc_argv = 1",
-            argv: true,
-        },
-        Case {
-            name: "register_argc_argv disabled",
-            mode: Mode::Dispatcher,
-            fixture: "boot_server/dispatcher.php",
-            env: &[("BOOT_PROBE", "from-env")],
-            ini: "register_argc_argv = 0",
-            argv: true,
         },
     ];
 
@@ -88,7 +73,9 @@ fn boot_server_follows_the_cli() -> anyhow::Result<()> {
         }
         let srv = spawn.spawn();
         let name = case.fixture.rsplit('/').next().expect("file name");
-        let entrypoint = std::path::absolute(srv.dir.join("http").join(name))?
+        // The boot gets the real path of the entrypoint without the Windows verbatim prefix.
+        let entrypoint = canonical_path(&srv.dir.join("http"))?
+            .join(name)
             .display()
             .to_string();
         let want = json!({
@@ -98,11 +85,11 @@ fn boot_server_follows_the_cli() -> anyhow::Result<()> {
             "SCRIPT_FILENAME": entrypoint,
             "PATH_TRANSLATED": entrypoint,
             "DOCUMENT_ROOT": "",
-            "argv": case.argv.then(|| vec![&entrypoint]),
-            "argc": case.argv.then_some(1),
+            "argv": [entrypoint],
+            "argc": 1,
         });
         for _ in 0..2 {
-            let (status, body) = drain(submit(srv.addr, req("/"))?);
+            let StatusBody { status, body } = drain(submit(srv.addr, req("/"))?);
             assert_eq!(status, 200, "{}: {body}", case.name);
             let got: Value = serde_json::from_str(&body)?;
             assert_eq!(got, want, "{}", case.name);

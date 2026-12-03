@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-/// One log record. PHP diagnostics are asserted on level and target, not just text.
+/// One log record. Tests assert PHP diagnostics on the level and the target, and not only on the text.
 #[derive(Debug)]
 pub struct Captured {
     pub level: tracing::Level,
@@ -18,10 +18,16 @@ pub struct Captured {
     pub context: String,
 }
 
-/// One `app`-target record left by `\Rapira\log()`: level, message, context JSON.
-pub type AppRecord = (tracing::Level, String, String);
+/// One `app`-target record left by `\Rapira\log()`.
+#[derive(Debug)]
+pub struct AppRecord {
+    pub level: tracing::Level,
+    pub message: String,
+    /// The context as JSON.
+    pub context: String,
+}
 
-/// The `result` field of a record's context as text; a JSON string stays bare.
+/// The `result` field of a record's context as text. A JSON string comes out without its quotes.
 fn result_text(ctx: &Value) -> String {
     match &ctx["result"] {
         Value::String(s) => s.clone(),
@@ -46,20 +52,32 @@ fn record(line: &str) -> Option<Captured> {
     })
 }
 
+/// The `app` and `php` records of a log.
+pub struct AppLog {
+    /// The `app`-target records.
+    pub records: Vec<AppRecord>,
+    /// The messages of the `php`-target records.
+    pub php_messages: Vec<String>,
+}
+
 /// The `app` records of `log` and the messages of its `php` records.
-pub fn app_records(log: &Path) -> (Vec<AppRecord>, Vec<String>) {
-    let all = records(log);
-    let app = all
-        .iter()
-        .filter(|c| c.target == "app")
-        .map(|c| (c.level, c.message.clone(), c.context.clone()))
-        .collect();
-    let php = all
-        .into_iter()
-        .filter(|c| c.target == "php")
-        .map(|c| c.message)
-        .collect();
-    (app, php)
+pub fn app_records(log: &Path) -> AppLog {
+    let mut out = AppLog {
+        records: Vec::new(),
+        php_messages: Vec::new(),
+    };
+    for record in records(log) {
+        match record.target.as_str() {
+            "app" => out.records.push(AppRecord {
+                level: record.level,
+                message: record.message,
+                context: record.context,
+            }),
+            "php" => out.php_messages.push(record.message),
+            _ => {}
+        }
+    }
+    out
 }
 
 /// The contexts of the `app` records of `log` named `message`, in log order.
@@ -109,13 +127,14 @@ pub fn app_results(log: &Path, message: &str) -> Vec<String> {
         .collect()
 }
 
-/// One `case` record per expected result. Reports all mismatches.
+/// Asserts one `case` record per (name, expected result) row and no other `case` record. The panic lists every mismatch at once.
 pub fn assert_case_records(log: &Path, cases: &[(&str, &str)]) {
     let all = records(log);
     let count = all
         .iter()
         .filter(|c| c.target == "app" && c.message == "case")
         .count();
+    // A fixture that probes one case at a time logs case {name, result}. This map holds the result of each name.
     let results: HashMap<String, String> = all
         .iter()
         .filter(|c| c.target == "app" && c.message == "case")

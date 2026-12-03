@@ -6,33 +6,48 @@ use std::time::Duration;
 use anyhow::Context;
 use http::header::{CONTENT_TYPE, HOST};
 use http::{HeaderValue, Method, Version};
-use rapira_sapi::{Frame, Mode};
-use tests::wire::submit;
-use tests::{drain, drain_resp, fixture, poll, req, server_log};
+use rapira_config::Mode;
+use tests::wire::{Frame, submit};
+use tests::{StatusBody, drain, drain_resp, fixture, poll, req, server_log};
 
 use crate::harness::{
-    Server, Spawn, parse_status_and_body, scratch_dir, slot_line, wait_log_contains,
+    Server, Spawn, fixture_path, parse_status_and_body, patterned, scratch_dir, toml_string,
+    wait_handled, wait_log_contains, wait_queued, wait_restarts, wait_serving,
 };
 
-/// Read budget of a raw socket exchange.
+/// The read timeout of a raw socket exchange.
 const READ: Duration = Duration::from_secs(10);
 
-fn verbs_probe(query: &str) -> anyhow::Result<(u16, String)> {
+fn try_symlink_file(target: &Path, link: &Path) -> bool {
+    match std::os::windows::fs::symlink_file(target, link) {
+        Ok(()) => true,
+        Err(e) if e.raw_os_error() == Some(1314) => false,
+        Err(e) => panic!("symlink {}: {e}", link.display()),
+    }
+}
+
+fn verbs_probe(query: &str) -> anyhow::Result<StatusBody<String>> {
     let srv = Spawn::http(Mode::Dispatcher, fixture("dispatcher/verbs-worker.php")).spawn();
     Ok(drain(submit(srv.addr, req(query))?))
 }
 
-/// Writes `request` on `stream` and reads the response to EOF; returns the status and the body.
+/// Writes `request` on `stream` and reads the response to EOF.
 /// The request must end the connection (HTTP/1.0, or `connection: close`), and the response must be length-framed.
-fn raw_exchange(mut stream: impl Read + Write, request: &[u8]) -> anyhow::Result<(u16, String)> {
+fn raw_exchange(
+    mut stream: impl Read + Write,
+    request: &[u8],
+) -> anyhow::Result<StatusBody<String>> {
     stream.write_all(request)?;
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw)?;
-    let (status, body) = parse_status_and_body(&raw)?;
-    Ok((status, String::from_utf8_lossy(body).into_owned()))
+    let StatusBody { status, body } = parse_status_and_body(&raw)?;
+    Ok(StatusBody {
+        status,
+        body: String::from_utf8_lossy(body).into_owned(),
+    })
 }
 
-/// Two sequential units through the echo loop, then the graceful stop must land as `ClosedException` in the parked `receive()`.
+/// Two sequential units go through the echo loop. Then the stop must reach the waiting `receive()` as `ClosedException`.
 #[test]
 fn exchange_serves_sequential_requests() -> anyhow::Result<()> {
     let mut srv = Spawn::http(Mode::Dispatcher, fixture("dispatcher/echo-loop-worker.php"))
@@ -64,7 +79,7 @@ fn exchange_serves_sequential_requests() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `tryReceive()`/`receive(0)`/`receive(50ms)` on an empty-but-open channel must report null/timeout, never Closed.
+/// `tryReceive()`, `receive(0)` and `receive(50ms)` on an empty but open channel must report null or a timeout, never Closed.
 #[test]
 fn recv_probes_on_an_empty_channel() -> anyhow::Result<()> {
     let mut srv = Spawn::http(
@@ -96,8 +111,24 @@ fn recv_probes_on_an_empty_channel() -> anyhow::Result<()> {
 /// A `writeBody()` with no prior `writeHead()` commits an implicit 200.
 #[test]
 fn implicit_200_on_first_write_body() -> anyhow::Result<()> {
-    let (status, body) = verbs_probe("/")?;
+    let StatusBody { status, body } = verbs_probe("/")?;
     assert_eq!((status, body.as_str()), (200, "state=false"));
+    Ok(())
+}
+
+/// `isCancelled()` and `isFinalized()` report false for a live unit inside a method that gets the unit as a call argument.
+#[test]
+fn state_verbs_report_a_live_unit_inside_a_method() -> anyhow::Result<()> {
+    let srv = Spawn::http(
+        Mode::Dispatcher,
+        fixture("dispatcher/method-exchange-worker.php"),
+    )
+    .spawn();
+    let StatusBody { status, body } = drain(submit(srv.addr, req("/"))?);
+    assert_eq!(
+        (status, body.as_str()),
+        (200, "cancelled=false finalized=false")
+    );
     Ok(())
 }
 
@@ -108,7 +139,7 @@ fn double_finalize_throws_already_finalized() -> anyhow::Result<()> {
         .json_log()
         .spawn();
 
-    let (status, body) = drain(submit(srv.addr, req("/?probe=double-finalize"))?);
+    let StatusBody { status, body } = drain(submit(srv.addr, req("/?probe=double-finalize"))?);
     assert_eq!((status, body.as_str()), (200, "first"));
 
     srv.stop();
@@ -123,10 +154,10 @@ fn double_finalize_throws_already_finalized() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A second `writeHead()` after the final head throws `HeadAlreadyWrittenError`; the first head stands.
+/// A second final `writeHead()` and an interim `writeHead(103)` after the final head throw `HeadAlreadyWrittenError`; the first head stands.
 #[test]
 fn double_head_throws_head_already_written() -> anyhow::Result<()> {
-    let (status, body) = verbs_probe("/?probe=double-head")?;
+    let StatusBody { status, body } = verbs_probe("/?probe=double-head")?;
     assert_eq!(status, 201, "the first head must stand");
     assert_eq!(
         body,
@@ -139,7 +170,7 @@ fn double_head_throws_head_already_written() -> anyhow::Result<()> {
 /// Out-of-range statuses and malformed header names, values, and shapes raise `\ValueError` before anything reaches the plugin.
 #[test]
 fn status_range_and_header_shape_value_errors() -> anyhow::Result<()> {
-    let (status, body) = verbs_probe("/?probe=value-errors")?;
+    let StatusBody { status, body } = verbs_probe("/?probe=value-errors")?;
     assert_eq!(
         (status, body.as_str()),
         (200, "range:99;range:600;name;value;shape;intkey;item")
@@ -150,19 +181,25 @@ fn status_range_and_header_shape_value_errors() -> anyhow::Result<()> {
 /// An empty chunk without eos must not commit the implicit 200 and lock out a later `writeHead()`.
 #[test]
 fn empty_non_eos_chunk_does_nothing() -> anyhow::Result<()> {
-    let (status, body) = verbs_probe("/?probe=empty-chunk")?;
+    let StatusBody { status, body } = verbs_probe("/?probe=empty-chunk")?;
     assert_eq!((status, body.as_str()), (404, "body"));
     Ok(())
 }
 
-/// Verb edges: `tryReceive()` with a unit out is the single-flight `\Error`, a timeout below -1 is `\ValueError`, and `writeHead()` after eos is `HeadAlreadyWrittenError`.
+/// Verb edges: `tryReceive()` with a unit out is the single-flight `\Error`, a timeout below -1 is `\ValueError` with the argument message, and `writeHead()` after eos is `HeadAlreadyWrittenError`.
 #[test]
 fn verb_edges_throw_their_documented_classes() -> anyhow::Result<()> {
     let mut srv = Spawn::http(Mode::Dispatcher, fixture("dispatcher/verbs-worker.php"))
         .json_log()
         .spawn();
-    let (status, body) = drain(submit(srv.addr, req("/?probe=verb-edges"))?);
-    assert_eq!((status, body.as_str()), (200, "try-busy;neg-timeout"));
+    let StatusBody { status, body } = drain(submit(srv.addr, req("/?probe=verb-edges"))?);
+    assert_eq!(
+        (status, body.as_str()),
+        (
+            200,
+            r"try-busy;ValueError: Rapira\Internal\Http\Dispatcher::receive(): Argument #1 ($timeout) must be greater than or equal to -1"
+        )
+    );
     srv.stop();
 
     let records = server_log::app_contexts(&srv.log_file(), "head-after-eos");
@@ -175,21 +212,21 @@ fn verb_edges_throw_their_documented_classes() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The polling verbs' success paths: a unit comes out of `tryReceive()`, and out of `receive(1s)` after the fixture flips modes.
+/// The success paths of the polling verbs. A unit comes out of `tryReceive()`, and after a `mode=timed` request it comes out of `receive(1s)`.
 #[test]
 fn try_and_timed_receive_serve_units() -> anyhow::Result<()> {
     let srv = Spawn::http(Mode::Dispatcher, fixture("dispatcher/poll-worker.php")).spawn();
 
-    let (status, body) = drain(submit(srv.addr, req("/one"))?);
+    let StatusBody { status, body } = drain(submit(srv.addr, req("/one"))?);
     assert_eq!((status, body.as_str()), (200, "served-by=try target=/one"));
 
-    let (status, body) = drain(submit(srv.addr, req("/two?mode=timed"))?);
+    let StatusBody { status, body } = drain(submit(srv.addr, req("/two?mode=timed"))?);
     assert_eq!(
         (status, body.as_str()),
         (200, "served-by=try target=/two?mode=timed")
     );
 
-    let (status, body) = drain(submit(srv.addr, req("/three"))?);
+    let StatusBody { status, body } = drain(submit(srv.addr, req("/three"))?);
     assert_eq!(
         (status, body.as_str()),
         (200, "served-by=timed target=/three")
@@ -208,7 +245,7 @@ fn interim_head_leaves_the_final_head_open() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// 101 is the carve-out in the 1xx interim rule: it commits as the final head and locks out later `writeHead()`.
+/// 101 is the exception to the 1xx interim rule. It commits as the final head and blocks a later `writeHead()`.
 /// The plugin cannot forward a final 1xx, so the client gets a 502 with no body.
 #[test]
 fn writehead_101_commits_as_final() -> anyhow::Result<()> {
@@ -224,18 +261,18 @@ fn writehead_101_commits_as_final() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Buffered chunks concatenate and the first commits the implicit 200: a later `writeHead()` must throw instead of restamping the status.
+/// Buffered chunks concatenate, and the first chunk commits the implicit 200. A later `writeHead()` must throw and must not change the status.
 #[test]
 fn chunked_body_buffers_and_locks_the_head() -> anyhow::Result<()> {
-    let (status, body) = verbs_probe("/?probe=chunks")?;
+    let StatusBody { status, body } = verbs_probe("/?probe=chunks")?;
     assert_eq!((status, body.as_str()), (200, "one-mid=false"));
 
-    let (status, body) = verbs_probe("/?probe=head-after-chunk")?;
+    let StatusBody { status, body } = verbs_probe("/?probe=head-after-chunk")?;
     assert_eq!((status, body.as_str()), (200, "partial|locked"));
     Ok(())
 }
 
-/// Multi-value lists flatten to one field line per value, and PHP references at both nesting levels are seen through.
+/// Multi-value lists flatten to one field line per value, and PHP references at both nesting levels resolve to their values.
 #[test]
 fn multi_value_and_reference_headers_flatten() -> anyhow::Result<()> {
     let srv = Spawn::http(Mode::Dispatcher, fixture("dispatcher/verbs-worker.php")).spawn();
@@ -250,24 +287,26 @@ fn multi_value_and_reference_headers_flatten() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `receive()` while a unit is unfinalized throws the single-flight `\Error` instead of deadlocking the worker on itself.
+/// `receive()` while a unit is unfinalized throws the single-flight `\Error`, so the worker does not deadlock on itself.
 #[test]
 fn receive_while_unfinalized_throws() -> anyhow::Result<()> {
-    let (status, body) = verbs_probe("/?probe=busy")?;
+    let StatusBody { status, body } = verbs_probe("/?probe=busy")?;
     assert_eq!(status, 200);
     assert!(
-        body.contains("busy:this worker holds one unit at a time, and its Rapira\\Http\\Exchange is unfinalized"),
+        body.contains(
+            "busy:this worker holds one unit at a time, and its Rapira\\Http\\Exchange is unfinalized"
+        ),
         "single-flight error must surface: {body:?}"
     );
     Ok(())
 }
 
-/// An Exchange dropped without finalizing fails that unit only: the plugin answers 500 and the worker serves the next unit.
+/// A lost Exchange fails that unit only. The plugin answers 500, and the worker serves the next unit.
 #[test]
-fn abandoned_exchange_fails_that_unit_only() -> anyhow::Result<()> {
+fn lost_exchange_fails_that_unit_only() -> anyhow::Result<()> {
     let srv = Spawn::http(Mode::Dispatcher, fixture("dispatcher/verbs-worker.php")).spawn();
 
-    let resp = drain_resp(submit(srv.addr, req("/?probe=abandon"))?);
+    let resp = drain_resp(submit(srv.addr, req("/?probe=lose"))?);
     assert_eq!(
         (
             resp.status(),
@@ -276,19 +315,19 @@ fn abandoned_exchange_fails_that_unit_only() -> anyhow::Result<()> {
             resp.ended
         ),
         (500, &b""[..], false, true),
-        "an abandoned unit is failed by the plugin with a complete 500"
+        "a lost unit is failed by the plugin with a complete 500"
     );
 
-    let (status, body) = drain(submit(srv.addr, req("/"))?);
+    let StatusBody { status, body } = drain(submit(srv.addr, req("/"))?);
     assert_eq!(
         (status, body.as_str()),
         (200, "state=false"),
-        "the worker must keep serving after an abandoned unit"
+        "the worker must keep serving after a lost unit"
     );
     Ok(())
 }
 
-/// A unit that dies with the cycle is a worker death, not an abandonment: the reply closes with no head, so the plugin answers 502, not the 500 of an abandoned unit.
+/// A unit that ends with the cycle is a worker death, not a lost unit. The reply closes with no head, so the plugin answers 502 and not the 500 of a lost unit.
 #[test]
 fn bailout_with_unit_out_dies_unsent() -> anyhow::Result<()> {
     let srv = Spawn::http(Mode::Dispatcher, fixture("dispatcher/verbs-worker.php")).spawn();
@@ -300,36 +339,45 @@ fn bailout_with_unit_out_dies_unsent() -> anyhow::Result<()> {
         "a cycle-death loss must get no head from PHP"
     );
 
-    let (status, body) = drain(submit(srv.addr, req("/"))?);
+    let StatusBody { status, body } = drain(submit(srv.addr, req("/"))?);
     assert_eq!(
         (status, body.as_str()),
         (200, "state=false"),
         "the recycled worker must keep serving"
     );
+    wait_serving(&srv, "http", 1);
+    wait_handled(&srv, "http", 2, 1);
+    wait_restarts(&srv, "http", 1);
     Ok(())
 }
 
-/// An Exchange abandoned after the head reached the wire cannot become a 500: the plugin ends the stream truncated so the client detects it.
+/// An Exchange lost after the head reached the wire cannot become a 500. The plugin ends the stream truncated, so the client detects the loss.
 #[test]
-fn abandoned_mid_stream_exchange_truncates() -> anyhow::Result<()> {
+fn lost_mid_stream_exchange_truncates() -> anyhow::Result<()> {
     let srv = Spawn::http(Mode::Dispatcher, fixture("dispatcher/verbs-worker.php")).spawn();
 
-    let resp = drain_resp(submit(srv.addr, req("/?probe=abandon-mid"))?);
+    let resp = drain_resp(submit(srv.addr, req("/?probe=lose-mid"))?);
     assert_eq!(resp.status(), 200, "the committed head stands");
     assert_eq!(resp.body, b"partial");
     assert!(resp.truncated, "the cut must be visible to the client");
 
-    let (status, body) = drain(submit(srv.addr, req("/"))?);
+    let StatusBody { status, body } = drain(submit(srv.addr, req("/"))?);
     assert_eq!((status, body.as_str()), (200, "state=false"));
     Ok(())
 }
 
 const BOUNDARY: &str = "rapira-test-boundary";
 
-/// A POST of a multipart/form-data body; each part is its header lines and its content.
-fn multipart(uri: &str, parts: &[(&str, &str)]) -> http::Request<Vec<u8>> {
+/// One part of a multipart/form-data body: its header lines and its content.
+struct Part<'a> {
+    headers: &'a str,
+    content: &'a str,
+}
+
+/// A POST of a multipart/form-data body.
+fn multipart(uri: &str, parts: &[Part<'_>]) -> http::Request<Vec<u8>> {
     let mut body = String::new();
-    for (headers, content) in parts {
+    for Part { headers, content } in parts {
         body += &format!("--{BOUNDARY}\r\n{headers}\r\n\r\n{content}\r\n");
     }
     body += &format!("--{BOUNDARY}--\r\n");
@@ -350,34 +398,45 @@ fn uploads_server(fixture_name: &str) -> Server {
         .spawn()
 }
 
-/// The files in the worker spool dirs of `srv`. The plugin creates one spool dir per worker at start.
+/// The files in the subdirectories of the server's spool directory, read again until they are gone, for at most 5 s.
+/// The client can get the last byte of the response before seal() unlinks the spool files.
 fn spooled_files(srv: &Server) -> Vec<PathBuf> {
-    let uploads = srv.dir.join("uploads");
-    let dirs: Vec<PathBuf> = std::fs::read_dir(&uploads)
-        .unwrap_or_else(|e| panic!("read {}: {e}", uploads.display()))
-        .map(|e| e.expect("uploads dir entry").path())
-        .filter(|p| p.is_dir())
-        .collect();
-    assert!(!dirs.is_empty(), "no spool dir in {}", uploads.display());
-    dirs.iter()
-        .flat_map(|d| std::fs::read_dir(d).expect("read the spool dir"))
-        .map(|e| e.expect("spool dir entry").path())
-        .collect()
+    let spool = srv
+        .dir
+        .join("uploads")
+        .join(format!("rapira-spool-{}", srv.pid()));
+    let entries = |dir: &Path| -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .unwrap_or_else(|e| panic!("read {}: {e}", dir.display()))
+            .map(|e| e.expect("spool dir entry").path())
+            .collect()
+    };
+    let read = || -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        for subdir in entries(&spool) {
+            files.extend(entries(&subdir));
+        }
+        files
+    };
+    poll(Duration::from_secs(5), || {
+        Some(read()).filter(Vec::is_empty)
+    })
+    .unwrap_or_else(read)
 }
 
-/// An abandoned unit holding a plugin-parsed multipart body must unlink its spool the moment the exchange dies.
+/// A lost unit that holds a plugin-parsed multipart body must unlink its spool as soon as the exchange ends.
 #[test]
-fn abandoned_multipart_unit_unlinks_its_spool() -> anyhow::Result<()> {
+fn lost_multipart_unit_unlinks_its_spool() -> anyhow::Result<()> {
     let srv = uploads_server("dispatcher/verbs-worker.php");
 
     let rq = multipart(
-        "/?probe=abandon",
-        &[(
-            "content-disposition: form-data; name=\"f\"; filename=\"a.bin\"",
-            "PAYLOAD",
-        )],
+        "/?probe=lose",
+        &[Part {
+            headers: "content-disposition: form-data; name=\"f\"; filename=\"a.bin\"",
+            content: "PAYLOAD",
+        }],
     );
-    let (status, body) = drain(submit(srv.addr, rq)?);
+    let StatusBody { status, body } = drain(submit(srv.addr, rq)?);
     assert_eq!(
         (status, body.as_str()),
         (500, ""),
@@ -391,15 +450,15 @@ fn abandoned_multipart_unit_unlinks_its_spool() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `exit()` after serving must land as `Cycle::Recycle`: the script re-runs instead of shedding as a boot failure.
+/// `exit()` after serving must end as `Cycle::Recycle` and must not count as a boot failure. The worker runs the entrypoint again.
 #[test]
 fn exit_after_serving_recycles_the_worker() -> anyhow::Result<()> {
     let srv = Spawn::http(Mode::Dispatcher, fixture("dispatcher/verbs-worker.php")).spawn();
 
-    let (status, body) = drain(submit(srv.addr, req("/?probe=exit"))?);
+    let StatusBody { status, body } = drain(submit(srv.addr, req("/?probe=exit"))?);
     assert_eq!((status, body.as_str()), (200, "bye"));
 
-    let (status, body) = drain(submit(srv.addr, req("/"))?);
+    let StatusBody { status, body } = drain(submit(srv.addr, req("/"))?);
     assert_eq!(
         (status, body.as_str()),
         (200, "state=false"),
@@ -409,7 +468,9 @@ fn exit_after_serving_recycles_the_worker() -> anyhow::Result<()> {
 }
 
 /// HEAD answers with the GET status, and a 204 head stays 204 when PHP writes a body after it. HTTP framing keeps both bodies empty on the wire.
+/// The host computes no content-length from the dropped bytes.
 /// https://www.rfc-editor.org/rfc/rfc9112#section-6.3
+/// https://www.rfc-editor.org/rfc/rfc9110#section-8.6
 #[test]
 fn head_and_204_drop_the_body() -> anyhow::Result<()> {
     let srv = Spawn::http(Mode::Dispatcher, fixture("dispatcher/verbs-worker.php")).spawn();
@@ -432,7 +493,7 @@ fn request_fields_reach_php() -> anyhow::Result<()> {
     const TARGET: &str = "http://example.test/path%2Fa?x=1";
     let srv = Spawn::http(Mode::Dispatcher, fixture("dispatcher/request-worker.php")).spawn();
 
-    // A raw socket, so the test knows the client address that PHP gets as `remote`.
+    // A raw socket, so the test knows the client address that PHP gets as the remote property.
     let stream = TcpStream::connect(srv.addr)?;
     stream.set_read_timeout(Some(READ))?;
     let remote = stream.local_addr()?;
@@ -450,7 +511,7 @@ fn request_fields_reach_php() -> anyhow::Result<()> {
          \r\n\
          hello"
     );
-    let (status, body) = raw_exchange(stream, request.as_bytes())?;
+    let StatusBody { status, body } = raw_exchange(stream, request.as_bytes())?;
     assert_eq!(status, 200, "body: {body:?}");
     let target_hex = format!(
         "target-hex={}",
@@ -486,7 +547,7 @@ fn request_fields_reach_php() -> anyhow::Result<()> {
         assert!(body.contains(line), "missing {line:?} in {body:?}");
     }
 
-    let (status, body) = drain(submit(srv.addr, req("/again"))?);
+    let StatusBody { status, body } = drain(submit(srv.addr, req("/again"))?);
     assert_eq!(status, 200, "body: {body:?}");
     assert!(
         body.contains("memo-same=true"),
@@ -495,15 +556,43 @@ fn request_fields_reach_php() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[test]
+fn first_request_access_after_finalization_keeps_the_body() -> anyhow::Result<()> {
+    let srv = Spawn::http(Mode::Dispatcher, fixture("dispatcher/late-request.php")).spawn();
+    let mut post = req("/late?x=%2F");
+    *post.method_mut() = Method::POST;
+    *post.body_mut() = (0..=u8::MAX).cycle().take(262_144).collect();
+    post.body_mut().extend_from_slice(b"\xff\0!");
+    let sealed = drain_resp(submit(srv.addr, post)?);
+    assert_eq!(
+        (sealed.status(), sealed.body.as_slice()),
+        (200, &b"sealed\n"[..])
+    );
+    let late = drain_resp(submit(srv.addr, req("/next"))?);
+    assert_eq!(late.status(), 200);
+    let saved: serde_json::Value = serde_json::from_slice(&late.body)?;
+    assert_eq!(
+        saved,
+        serde_json::json!({
+            "final": true, "same": true, "method": "POST", "target": "/late?x=%2F",
+            "uri": "http://localhost/late?x=%2F", "length": 262147,
+            "sha256": "a6236f3d7af8393a1dcfb51f3c913cecc839339c641c580f80dd43723141b7f9"
+        })
+    );
+    Ok(())
+}
+
 /// The protocol spelling that the plugin stamps, and the no-authority `$uri` fallback to the server socket. Only an HTTP/1.0 request may omit Host.
 #[test]
 fn plugin_stamped_fields_pass_through() -> anyhow::Result<()> {
-    let srv = Spawn::http(Mode::Dispatcher, fixture("dispatcher/request-worker.php")).spawn();
+    let srv = Spawn::http(Mode::Dispatcher, fixture("dispatcher/request-worker.php"))
+        .http_extra("server_name = \"public.example\"\nserver_port = 8443")
+        .spawn();
 
     let mut rq = req("/p");
     *rq.version_mut() = Version::HTTP_10;
     rq.headers_mut().remove(HOST);
-    let (status, body) = drain(submit(srv.addr, rq)?);
+    let StatusBody { status, body } = drain(submit(srv.addr, rq)?);
     assert_eq!(status, 200);
     let uri = format!("uri=http://{}/p", srv.addr);
     for line in ["protocol=HTTP/1.0", "authority=NULL", &uri] {
@@ -521,7 +610,7 @@ fn uri_synthesis_covers_asterisk_form() -> anyhow::Result<()> {
     *rq.method_mut() = Method::OPTIONS;
     rq.headers_mut()
         .insert(HOST, HeaderValue::from_str(&srv.addr.to_string())?);
-    let (status, body) = drain(submit(srv.addr, rq)?);
+    let StatusBody { status, body } = drain(submit(srv.addr, rq)?);
     assert_eq!(status, 200);
     let uri = format!("uri=http://{}/", srv.addr);
     for line in ["method=OPTIONS", &uri, "target-hex=2a"] {
@@ -530,7 +619,7 @@ fn uri_synthesis_covers_asterisk_form() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Multipart data reaches PHP. Finalization removes its spool files before the chunked response ends.
+/// A plugin-parsed Multipart reaches PHP as the object graph, and seal() unlinks the spool when the exchange finalizes.
 #[test]
 fn multipart_body_reaches_php_and_spools_die_at_seal() -> anyhow::Result<()> {
     let srv = uploads_server("dispatcher/multipart-worker.php");
@@ -538,15 +627,18 @@ fn multipart_body_reaches_php_and_spools_die_at_seal() -> anyhow::Result<()> {
     let rq = multipart(
         "/",
         &[
-            ("content-disposition: form-data; name=\"note\"", "hello"),
-            (
-                "content-disposition: form-data; name=\"f\"; filename=\"a.bin\"\r\n\
-                 content-type: application/octet-stream",
-                "PAYLOAD",
-            ),
+            Part {
+                headers: "content-disposition: form-data; name=\"note\"",
+                content: "hello",
+            },
+            Part {
+                headers: "content-disposition: form-data; name=\"f\"; filename=\"a.bin\"\r\n\
+                          content-type: application/octet-stream",
+                content: "PAYLOAD",
+            },
         ],
     );
-    let (status, body) = drain(submit(srv.addr, rq)?);
+    let StatusBody { status, body } = drain(submit(srv.addr, rq)?);
     assert_eq!(status, 200, "body: {body:?}");
     for line in [
         "class=Rapira\\Http\\Multipart",
@@ -561,12 +653,12 @@ fn multipart_body_reaches_php_and_spools_die_at_seal() -> anyhow::Result<()> {
     assert_eq!(
         spooled_files(&srv),
         Vec::<PathBuf>::new(),
-        "finalization must remove the spool before the chunked response ends"
+        "seal() must unlink the spool"
     );
     Ok(())
 }
 
-/// Two fields and two files: the graph must pair each part with its own headers, spool path, and size by index.
+/// Two fields and two files. The graph must pair each part with its own headers, spool path and size by index.
 #[test]
 fn multipart_parts_stay_index_aligned() -> anyhow::Result<()> {
     let srv = uploads_server("dispatcher/multipart-worker.php");
@@ -574,19 +666,25 @@ fn multipart_parts_stay_index_aligned() -> anyhow::Result<()> {
     let rq = multipart(
         "/",
         &[
-            ("content-disposition: form-data; name=\"one\"", "1"),
-            ("content-disposition: form-data; name=\"two\"", "22"),
-            (
-                "content-disposition: form-data; name=\"fa\"; filename=\"a.bin\"",
-                "AAA",
-            ),
-            (
-                "content-disposition: form-data; name=\"fb\"; filename=\"b.bin\"",
-                "BBBBB",
-            ),
+            Part {
+                headers: "content-disposition: form-data; name=\"one\"",
+                content: "1",
+            },
+            Part {
+                headers: "content-disposition: form-data; name=\"two\"",
+                content: "22",
+            },
+            Part {
+                headers: "content-disposition: form-data; name=\"fa\"; filename=\"a.bin\"",
+                content: "AAA",
+            },
+            Part {
+                headers: "content-disposition: form-data; name=\"fb\"; filename=\"b.bin\"",
+                content: "BBBBB",
+            },
         ],
     );
-    let (status, body) = drain(submit(srv.addr, rq)?);
+    let StatusBody { status, body } = drain(submit(srv.addr, rq)?);
     assert_eq!(status, 200, "body: {body:?}");
     for line in [
         "counts=2/2",
@@ -605,13 +703,95 @@ fn multipart_parts_stay_index_aligned() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The parse outcomes that the client sees: a file part between two fields keeps document order, an empty filename makes a file part, an empty name is a 400, and a field over the limit after a file part is a 413.
+/// hyper delivers a 1 MiB body in several frames, so the parse reads a file part across the frame boundaries. PHP must get the same field values and file bytes that the client sent.
+#[test]
+fn multipart_file_part_across_frames_keeps_its_bytes() -> anyhow::Result<()> {
+    let srv = uploads_server("dispatcher/multipart-worker.php");
+
+    let file = patterned(1 << 20);
+    let mut body = format!(
+        "--{BOUNDARY}\r\ncontent-disposition: form-data; name=\"a\"\r\n\r\none\r\n\
+         --{BOUNDARY}\r\ncontent-disposition: form-data; name=\"f\"; filename=\"p.bin\"\r\n\r\n"
+    )
+    .into_bytes();
+    body.extend_from_slice(&file);
+    body.extend_from_slice(
+        format!(
+            "\r\n--{BOUNDARY}\r\ncontent-disposition: form-data; name=\"b\"\r\n\r\ntwo\r\n--{BOUNDARY}--\r\n"
+        )
+        .as_bytes(),
+    );
+    let mut rq = req("/");
+    *rq.method_mut() = Method::POST;
+    rq.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_str(&format!("multipart/form-data; boundary={BOUNDARY}"))?,
+    );
+    *rq.body_mut() = body;
+    let resp = drain_resp(submit(srv.addr, rq)?);
+    let text = resp.body_string();
+    assert_eq!(resp.status(), 200, "body: {text:.300}");
+    for line in ["counts=2/1", "field0=a=one", "field1=b=two"] {
+        assert!(text.contains(line), "missing {line:?} in {text:.300}");
+    }
+    let prefix = b"file0=f:p.bin:1048576:";
+    let at = resp
+        .body
+        .windows(prefix.len())
+        .position(|w| w == prefix)
+        .with_context(|| format!("no file line in {text:.300}"))?;
+    let echoed = &resp.body[at + prefix.len()..];
+    assert!(
+        echoed.starts_with(&file) && echoed.get(file.len()) == Some(&b'\n'),
+        "the echoed file bytes differ from the sent bytes"
+    );
+    Ok(())
+}
+
+/// The file parts of a multipart body are in the spool directory. A queued upload must reserve only the rest of its body in the 64 MiB body budget of the pool, so three queued uploads with a file part of 22 MiB each get their responses.
+#[test]
+fn queued_uploads_leave_the_body_budget_free() -> anyhow::Result<()> {
+    let srv = Spawn::http(Mode::Dispatcher, fixture("dispatcher/held-worker.php"))
+        .json_log()
+        .http_extra(
+            "max_body_size_mb = 32\n[http.uploads]\ndir = \"uploads\"\nmax_file_size_mb = 32",
+        )
+        .spawn();
+    let release = srv.dir.join("release");
+    let uri = format!("/?release={}", release.to_string_lossy().replace('\\', "/"));
+    // The first unit holds the only worker, so each upload waits in the queue.
+    let held = submit(srv.addr, req(&uri))?;
+    server_log::wait_app_record(&srv.log_file(), "held");
+    let content = "x".repeat(22 << 20);
+    let mut uploads = Vec::new();
+    for _ in 0..3 {
+        let part = Part {
+            headers: "content-disposition: form-data; name=\"f\"; filename=\"a.bin\"",
+            content: &content,
+        };
+        uploads.push(submit(srv.addr, multipart(&uri, &[part]))?);
+    }
+    wait_queued(&srv, "http", 3);
+    std::fs::write(release, "")?;
+    assert_eq!(drain(held).body, "done");
+    for upload in uploads {
+        let done = StatusBody {
+            status: 200,
+            body: "done".to_owned(),
+        };
+        assert_eq!(drain(upload), done);
+    }
+    Ok(())
+}
+
+/// The parse outcomes that the client sees: a file part between two fields keeps document order, an empty filename makes a file part, a file part of 300 KiB reaches PHP complete, an empty name is a 400, and a field over the limit after a file part is a 413.
+/// Part header names keep the case that the client sent, and the values of one name keep their line order (contract FormField and UploadedFile `$headers`).
 /// No spool file outlives its request, also when a later part rejects the body after a file part was spooled.
 #[test]
 fn multipart_parse_outcomes_leave_no_spool_file() -> anyhow::Result<()> {
     struct Case<'a> {
         name: &'static str,
-        parts: Vec<(&'static str, &'a str)>,
+        parts: Vec<Part<'a>>,
         status: u16,
         lines: &'static [&'static str],
     }
@@ -622,13 +802,19 @@ fn multipart_parse_outcomes_leave_no_spool_file() -> anyhow::Result<()> {
         Case {
             name: "file part between two fields",
             parts: vec![
-                ("content-disposition: form-data; name=\"a\"", "one"),
-                (
-                    "content-disposition: form-data; name=\"f\"; filename=\"x.bin\"\r\n\
+                Part {
+                    headers: "content-disposition: form-data; name=\"a\"",
+                    content: "one",
+                },
+                Part {
+                    headers: "content-disposition: form-data; name=\"f\"; filename=\"x.bin\"\r\n\
                               content-type: application/octet-stream",
-                    "PAYLOAD",
-                ),
-                ("content-disposition: form-data; name=\"b\"", "two"),
+                    content: "PAYLOAD",
+                },
+                Part {
+                    headers: "content-disposition: form-data; name=\"b\"",
+                    content: "two",
+                },
             ],
             status: 200,
             lines: &[
@@ -642,76 +828,67 @@ fn multipart_parse_outcomes_leave_no_spool_file() -> anyhow::Result<()> {
         },
         Case {
             name: "empty filename",
-            parts: vec![(
-                "content-disposition: form-data; name=\"f\"; filename=\"\"",
-                "",
-            )],
+            parts: vec![Part {
+                headers: "content-disposition: form-data; name=\"f\"; filename=\"\"",
+                content: "",
+            }],
             status: 200,
             lines: &["counts=0/1", "file0=f::0:"],
         },
         Case {
             name: "empty name",
-            parts: vec![("content-disposition: form-data; name=\"\"", "v")],
+            parts: vec![Part {
+                headers: "content-disposition: form-data; name=\"\"",
+                content: "v",
+            }],
             status: 400,
             lines: &[],
         },
         Case {
-            name: "file part in a body over 256 KiB",
-            parts: vec![(
-                "content-disposition: form-data; name=\"f\"; filename=\"big.bin\"",
-                &big,
-            )],
+            name: "file part of 300 KiB",
+            parts: vec![Part {
+                headers: "content-disposition: form-data; name=\"f\"; filename=\"big.bin\"",
+                content: &big,
+            }],
             status: 200,
             lines: &["counts=0/1", "file0=f:big.bin:307200:yyyy"],
         },
         Case {
-            name: "file count over max_files",
-            parts: vec![
-                (
-                    "content-disposition: form-data; name=\"f\"; filename=\"a\"",
-                    "x",
-                ),
-                (
-                    "content-disposition: form-data; name=\"g\"; filename=\"b\"",
-                    "y",
-                ),
-            ],
-            status: 413,
-            lines: &[],
-        },
-        Case {
             name: "field over the limit after a file part",
             parts: vec![
-                (
-                    "content-disposition: form-data; name=\"f\"; filename=\"a\"",
-                    "DATA",
-                ),
-                ("content-disposition: form-data; name=\"x\"", &long),
+                Part {
+                    headers: "content-disposition: form-data; name=\"f\"; filename=\"a\"",
+                    content: "DATA",
+                },
+                Part {
+                    headers: "content-disposition: form-data; name=\"x\"",
+                    content: &long,
+                },
             ],
             status: 413,
             lines: &[],
         },
         Case {
             name: "two spellings of one part header name stay two keys",
-            parts: vec![(
-                "content-disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\
+            parts: vec![Part {
+                headers: "content-disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\
                           Content-Type: a/b\r\n\
                           content-type: c/d",
-                "z",
-            )],
+                content: "z",
+            }],
             status: 200,
             lines: &[r#""Content-Type":["a/b"],"content-type":["c/d"]"#],
         },
         Case {
             name: "three lines of one part header keep their order",
-            parts: vec![(
-                "content-disposition: form-data; name=\"v\"\r\n\
+            parts: vec![Part {
+                headers: "content-disposition: form-data; name=\"v\"\r\n\
                           x-a: 3\r\n\
                           x-b: z\r\n\
                           x-a: 1\r\n\
                           x-a: 2",
-                "w",
-            )],
+                content: "w",
+            }],
             status: 200,
             lines: &[r#""x-a":["3","1","2"],"x-b":["z"]"#],
         },
@@ -719,44 +896,47 @@ fn multipart_parse_outcomes_leave_no_spool_file() -> anyhow::Result<()> {
         // php-src unescapes only \\ and \", https://github.com/php/php-src/blob/php-8.5.8/main/rfc1867.c#L495
         Case {
             name: "backslash inside filename",
-            parts: vec![(
-                r#"content-disposition: form-data; name="f"; filename="a\b.txt""#,
-                "x",
-            )],
+            parts: vec![Part {
+                headers: r#"content-disposition: form-data; name="f"; filename="a\b.txt""#,
+                content: "x",
+            }],
             status: 200,
             lines: &["counts=0/1", r"file0=f:a\b.txt:1:x"],
         },
         Case {
             name: "backslash inside name",
-            parts: vec![(r#"content-disposition: form-data; name="a\b""#, "v")],
+            parts: vec![Part {
+                headers: r#"content-disposition: form-data; name="a\b""#,
+                content: "v",
+            }],
             status: 200,
             lines: &["counts=1/0", r"field0=a\b=v"],
         },
         Case {
             name: "escaped backslash inside filename",
-            parts: vec![(
-                r#"content-disposition: form-data; name="f"; filename="a\\b.txt""#,
-                "x",
-            )],
+            parts: vec![Part {
+                headers: r#"content-disposition: form-data; name="f"; filename="a\\b.txt""#,
+                content: "x",
+            }],
             status: 200,
             lines: &["counts=0/1", r"file0=f:a\b.txt:1:x"],
         },
         Case {
             name: "escaped quote inside filename",
-            parts: vec![(
-                r#"content-disposition: form-data; name="f"; filename="a\"b.txt""#,
-                "x",
-            )],
+            parts: vec![Part {
+                headers: r#"content-disposition: form-data; name="f"; filename="a\"b.txt""#,
+                content: "x",
+            }],
             status: 200,
             lines: &["counts=0/1", r#"file0=f:a"b.txt:1:x"#],
         },
     ];
 
     let srv = Spawn::http(Mode::Dispatcher, fixture("dispatcher/multipart-worker.php"))
-        .http_extra("[http.uploads]\ndir = \"uploads\"\nmax_field_size_kb = 1\nmax_files = 1")
+        .http_extra("[http.uploads]\ndir = \"uploads\"\nmax_field_size_kb = 1")
         .spawn();
     for case in cases {
-        let (status, body) = drain(submit(srv.addr, multipart("/", &case.parts))?);
+        let StatusBody { status, body } = drain(submit(srv.addr, multipart("/", &case.parts))?);
         assert_eq!(status, case.status, "{}: {body:?}", case.name);
         for line in case.lines {
             assert!(
@@ -775,21 +955,42 @@ fn multipart_parse_outcomes_leave_no_spool_file() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// At boot the master removes each spool dir under `http.uploads.dir` whose pid is gone. It keeps the dir of a live pid and every name that is not `rapira-spool-<positive pid>`.
+/// At boot the server removes the spool directory of a process that died with an upload in progress. It keeps directories for live processes and unrelated names.
 #[test]
 fn spool_sweep_removes_only_dead_pid_dirs() -> anyhow::Result<()> {
     struct Case {
         name: String,
         kept: bool,
     }
-    let mut child = std::process::Command::new("cmd.exe")
-        .args(["/C", "exit 0"])
-        .spawn()?;
-    let dead = child.id();
-    child.wait()?;
+    let uploads = scratch_dir();
+    let config = format!(
+        "[http.uploads]\ndir = {}",
+        toml_string(&uploads.display().to_string())
+    );
+    let mut first = Spawn::http(Mode::Dispatcher, fixture("dispatcher/held-worker.php"))
+        .http_extra(&config)
+        .json_log()
+        .spawn();
+    let release = first.dir.join("release");
+    let upload = submit(
+        first.addr,
+        multipart(
+            &format!("/?release={}", release.to_string_lossy().replace('\\', "/")),
+            &[Part {
+                headers: "content-disposition: form-data; name=\"f\"; filename=\"a.bin\"",
+                content: "PAYLOAD",
+            }],
+        ),
+    )?;
+    server_log::wait_app_record(&first.log_file(), "held");
+    let stale = format!("rapira-spool-{}", first.pid());
+    assert_eq!(std::fs::read_dir(uploads.join(&stale))?.count(), 1);
+    first.child.kill()?;
+    first.wait_exit(READ).context("server did not exit")?;
+    drop(upload);
     let cases = [
         Case {
-            name: format!("rapira-spool-{dead}"),
+            name: stale,
             kept: false,
         },
         Case {
@@ -817,14 +1018,14 @@ fn spool_sweep_removes_only_dead_pid_dirs() -> anyhow::Result<()> {
             kept: true,
         },
     ];
-    let uploads = scratch_dir();
     for case in &cases {
-        std::fs::create_dir(uploads.join(&case.name))?;
+        if case.kept {
+            std::fs::create_dir(uploads.join(&case.name))?;
+        }
     }
 
-    // The master sweeps before it binds the listener, so the sweep is done when the spawn returns.
-    let _srv = Spawn::http(Mode::Dispatcher, fixture("dispatcher/multipart-worker.php"))
-        .http_extra(&format!("[http.uploads]\ndir = '{}'", uploads.display()))
+    let next = Spawn::http(Mode::Dispatcher, fixture("dispatcher/multipart-worker.php"))
+        .http_extra(&config)
         .spawn();
     for case in &cases {
         assert_eq!(
@@ -834,10 +1035,12 @@ fn spool_sweep_removes_only_dead_pid_dirs() -> anyhow::Result<()> {
             case.name
         );
     }
+    drop(next);
+    std::fs::remove_dir_all(uploads)?;
     Ok(())
 }
 
-/// A malformed or over-limit multipart body answers before dispatch and never reaches PHP; an accepted body reaches PHP raw. Sources: RFC 7578 (multipart/form-data needs a boundary), RFC 9110 §8.3 (content-type is a singleton field).
+/// A malformed or over-limit multipart body gets its answer before dispatch and never reaches PHP; an accepted body reaches PHP raw. Sources: RFC 7578 (multipart/form-data needs a boundary), RFC 9110 §8.3 (content-type is a singleton field).
 #[test]
 fn rejected_bodies_never_reach_php() -> anyhow::Result<()> {
     struct Case {
@@ -845,7 +1048,7 @@ fn rejected_bodies_never_reach_php() -> anyhow::Result<()> {
         method: &'static str,
         content_type: &'static [&'static str],
         body: Vec<u8>,
-        /// None: the request reaches PHP with `body` unparsed.
+        /// None when the request reaches PHP with `body` unparsed.
         status: Option<u16>,
     }
     const MULTIPART: &str = "multipart/form-data; boundary=B";
@@ -873,6 +1076,13 @@ fn rejected_bodies_never_reach_php() -> anyhow::Result<()> {
             status: Some(413),
         },
         Case {
+            name: "file parts over max_files",
+            method: "POST",
+            content_type: &[MULTIPART],
+            body: b"--B\r\ncontent-disposition: form-data; name=f; filename=a\r\n\r\nx\r\n--B\r\ncontent-disposition: form-data; name=g; filename=b\r\n\r\ny\r\n--B--".to_vec(),
+            status: Some(413),
+        },
+        Case {
             name: "empty multipart body",
             method: "POST",
             content_type: &[MULTIPART],
@@ -884,6 +1094,13 @@ fn rejected_bodies_never_reach_php() -> anyhow::Result<()> {
             method: "POST",
             content_type: &["text/plain"],
             body: b"--B\r\nnot really\r\n--B--".to_vec(),
+            status: None,
+        },
+        Case {
+            name: "1 MiB patterned octet-stream body",
+            method: "POST",
+            content_type: &["application/octet-stream"],
+            body: patterned(1 << 20),
             status: None,
         },
         Case {
@@ -918,7 +1135,7 @@ fn rejected_bodies_never_reach_php() -> anyhow::Result<()> {
 
     // The file limit is whole MiB, so the over-limit file part is one byte over 1 MiB.
     let srv = Spawn::http(Mode::Dispatcher, fixture("dispatcher/echo-loop-worker.php"))
-        .http_extra("[http.uploads]\ndir = \"uploads\"\nmax_file_size_mb = 1")
+        .http_extra("[http.uploads]\ndir = \"uploads\"\nmax_file_size_mb = 1\nmax_files = 1")
         .spawn();
     let mut accepted = 0;
     for case in cases {
@@ -929,89 +1146,120 @@ fn rejected_bodies_never_reach_php() -> anyhow::Result<()> {
                 .append(CONTENT_TYPE, HeaderValue::from_static(line));
         }
         *rq.body_mut() = case.body.clone();
-        let (status, body) = drain(submit(srv.addr, rq)?);
+        let resp = drain_resp(submit(srv.addr, rq)?);
+        let body = resp.body_string();
         assert_eq!(
-            status,
+            resp.status(),
             case.status.unwrap_or(200),
-            "{}: {body:?}",
+            "{}: {body:.300}",
             case.name
         );
         if case.status.is_none() {
             // echo-loop-worker.php cannot print a parsed Multipart, so a parsed body fails the status check above.
-            let raw = String::from_utf8_lossy(&case.body);
-            assert_eq!(
-                body,
-                format!("method={} body={raw}", case.method),
-                "{}",
-                case.name
-            );
+            // A byte compare, because the lossy text maps each non-UTF-8 byte of a body to the same U+FFFD.
+            let mut want = format!("method={} body=", case.method).into_bytes();
+            want.extend_from_slice(&case.body);
+            assert!(resp.body == want, "{}: {body:.300}", case.name);
             accepted += 1;
         }
     }
-    // The slot counts a unit before its response goes out, so the count is final here.
-    let slot = slot_line(&srv, "");
-    assert!(
-        slot.contains(&format!(" handled {accepted} ")),
-        "only the accepted bodies reach PHP: {slot}"
-    );
+    wait_handled(&srv, "http", accepted, 0);
     Ok(())
 }
 
-/// `getInfo()` while handling: the outstanding unit counts as active and was already decremented from `pending` at pull.
+/// Empty multipart requests without a boundary reach PHP raw under both Content-Length: 0 and chunked framing; non-empty and repeated-header requests still answer 400.
+#[test]
+fn empty_chunked_multipart_without_boundary_reaches_php() -> anyhow::Result<()> {
+    struct Case {
+        name: &'static str,
+        raw: &'static [u8],
+        want_status: u16,
+    }
+    let cases = [
+        Case {
+            name: "empty chunked multipart without boundary reaches php",
+            raw: b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: multipart/form-data\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n",
+            want_status: 200,
+        },
+        Case {
+            name: "empty content-length 0 multipart without boundary reaches php",
+            raw: b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: multipart/form-data\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            want_status: 200,
+        },
+        Case {
+            name: "non-empty chunked multipart without boundary returns 400",
+            raw: b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: multipart/form-data\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\nbody\r\n0\r\n\r\n",
+            want_status: 400,
+        },
+        Case {
+            name: "empty chunked repeated multipart content-type returns 400",
+            raw: b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\nContent-Type: multipart/form-data\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n",
+            want_status: 400,
+        },
+    ];
+
+    let srv = Spawn::http(Mode::Dispatcher, fixture("dispatcher/echo-loop-worker.php"))
+        .http_extra("[http.uploads]\ndir = \"uploads\"")
+        .spawn();
+    let timeout = Duration::from_secs(10);
+
+    for case in cases {
+        let mut conn = crate::harness::Conn::open(srv.addr, timeout)?;
+        conn.send(case.raw)?;
+        let head = conn.read_head(timeout)?;
+        assert_eq!(
+            head.status,
+            case.want_status,
+            "{}\n{}",
+            case.name,
+            crate::harness::diagnostics(&srv)
+        );
+    }
+    Ok(())
+}
+
+/// `getInfo()` during the handling of a unit. The outstanding unit counts as active, and the pull already took it out of `pending`.
 #[test]
 fn get_info_counts_the_outstanding_unit() -> anyhow::Result<()> {
-    let (status, body) = verbs_probe("/?probe=info")?;
+    let StatusBody { status, body } = verbs_probe("/?probe=info")?;
     assert_eq!((status, body.as_str()), (200, "pending=0 active=1"));
     Ok(())
 }
 
+/// `getInfo()` reports the `server_name` and `server_port` of the `http` section. These are the configured values, or else `localhost` and the listen port.
 #[test]
-fn get_info_reports_server_identity_before_the_first_receive() -> anyhow::Result<()> {
+fn get_info_reports_the_server_identity() -> anyhow::Result<()> {
     struct Case {
         name: &'static str,
-        extra: &'static str,
-        server: &'static str,
-        port: Option<u16>,
+        http_extra: &'static str,
+        want_name: &'static str,
+        /// `None` for the listen port.
+        want_port: Option<u16>,
     }
     let cases = [
         Case {
-            name: "listen defaults",
-            extra: "",
-            server: "localhost",
-            port: None,
+            name: "defaults",
+            http_extra: "",
+            want_name: "localhost",
+            want_port: None,
         },
         Case {
-            name: "configured identity",
-            extra: "server_name = \"app.example\"\nserver_port = 8443",
-            server: "app.example",
-            port: Some(8443),
+            name: "configured",
+            http_extra: "server_name = \"app.example\"\nserver_port = 8443",
+            want_name: "app.example",
+            want_port: Some(8443),
         },
     ];
+
     for case in cases {
-        let srv = Spawn::http(Mode::Dispatcher, fixture("dispatcher/identity-worker.php"))
-            .http_extra(case.extra)
-            .processes(8, 1)
-            .json_log()
+        let srv = Spawn::http(Mode::Dispatcher, fixture("dispatcher/verbs-worker.php"))
+            .http_extra(case.http_extra)
             .spawn();
-        let want = format!(
-            "name={} port={}",
-            case.server,
-            case.port.unwrap_or(srv.addr.port())
-        );
-        let booted = poll(READ, || {
-            let records = server_log::app_contexts(&srv.log_file(), "identity");
-            (records.len() == 8).then_some(records)
-        })
-        .context("every interpreter reports its boot identity")?;
-        assert!(
-            booted.iter().all(|record| record.contains(&want)),
-            "{}: {booted:?}",
-            case.name
-        );
-        let response = drain_resp(submit(srv.addr, req("/"))?);
+        let want_port = case.want_port.unwrap_or(srv.addr.port());
+        let StatusBody { status, body } = drain(submit(srv.addr, req("/?probe=server"))?);
         assert_eq!(
-            (response.status(), response.body_string()),
-            (200, want),
+            (status, body),
+            (200, format!("name={} port={want_port}", case.want_name)),
             "{}",
             case.name
         );
@@ -1019,21 +1267,66 @@ fn get_info_reports_server_identity_before_the_first_receive() -> anyhow::Result
     Ok(())
 }
 
+/// Every worker reads the server identity at boot, before its first `receive()`. The first boot of each worker sees the configured values, and no boot fails on them.
+#[test]
+fn get_info_reports_the_server_identity_at_boot() -> anyhow::Result<()> {
+    let workers = 16;
+    let mut srv = Spawn::http(
+        Mode::Dispatcher,
+        fixture_path("lifecycle/boot-identity-worker.php"),
+    )
+    .workers(workers)
+    .json_log()
+    .spawn();
+    let want = format!("name=localhost port={}", srv.addr.port());
+    // A failed boot runs again after a short wait, so a worker whose first boot failed still logs a record in this window.
+    let booted = poll(Duration::from_secs(15), || {
+        let results = server_log::app_results(&srv.log_file(), "boot-identity");
+        (results.len() >= workers).then_some(results)
+    });
+    srv.stop();
+    let failed: Vec<String> = server_log::app_records(&srv.log_file())
+        .php_messages
+        .into_iter()
+        .filter(|m| m.contains("serverName failed"))
+        .collect();
+    assert_eq!(
+        failed,
+        Vec::<String>::new(),
+        "boots that failed on serverName()"
+    );
+    let booted = booted.context("every worker logs its boot identity")?;
+    assert!(
+        booted.iter().all(|r| *r == want),
+        "want {want:?} from every boot, got {booted:?}"
+    );
+    Ok(())
+}
+
 // ---- streaming (stream-worker.php): the frame protocol past the buffered one-shot
 
+/// A running pool and the frames of one request to it.
+struct StreamProbe {
+    srv: Server,
+    frames: tokio::sync::mpsc::Receiver<Frame>,
+}
+
 /// A dispatcher pool over stream-worker.php with a JSON log, and the frames of one request to `query`.
-fn stream_probe(query: &str) -> anyhow::Result<(Server, tokio::sync::mpsc::Receiver<Frame>)> {
+fn stream_probe(query: &str) -> anyhow::Result<StreamProbe> {
     let srv = Spawn::http(Mode::Dispatcher, fixture("dispatcher/stream-worker.php"))
         .json_log()
         .spawn();
-    let rx = submit(srv.addr, req(query))?;
-    Ok((srv, rx))
+    let frames = submit(srv.addr, req(query))?;
+    Ok(StreamProbe { srv, frames })
 }
 
 /// `flush()` puts the head on the wire while the body is still 300ms away.
 #[test]
 fn flush_puts_the_head_on_the_wire_before_eos() -> anyhow::Result<()> {
-    let (_srv, mut rx) = stream_probe("/?probe=flush-park")?;
+    let StreamProbe {
+        srv: _srv,
+        frames: mut rx,
+    } = stream_probe("/?probe=flush-park")?;
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let first = loop {
@@ -1090,7 +1383,10 @@ fn flush_puts_the_head_on_the_wire_before_eos() -> anyhow::Result<()> {
 /// `writeBody(eos: false)` chunks stream in order and the head carries no computed length.
 #[test]
 fn streamed_chunks_arrive_in_order() -> anyhow::Result<()> {
-    let (_srv, rx) = stream_probe("/?probe=chunks")?;
+    let StreamProbe {
+        srv: _srv,
+        frames: rx,
+    } = stream_probe("/?probe=chunks")?;
     let resp = drain_resp(rx);
 
     assert_eq!(resp.status(), 200);
@@ -1101,6 +1397,7 @@ fn streamed_chunks_arrive_in_order() -> anyhow::Result<()> {
 }
 
 /// The prefix rule on an exceeded content-length: the fitting bytes are sent, the response completes per its declaration, the write throws.
+/// HEAD drops the bytes but counts them toward the declared length, so the write throws as on GET.
 #[test]
 fn content_length_exceeded_sends_the_fitting_prefix() -> anyhow::Result<()> {
     struct Case {
@@ -1157,7 +1454,7 @@ fn content_length_exceeded_sends_the_fitting_prefix() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Dropping the receiver mid-unit makes the next write throw WorkDiscardedException, the unit report cancelled and finalized, and the worker keep serving.
+/// When the client drops the receiver in the middle of a unit, the next write throws WorkDiscardedException. The unit then reports cancelled and finalized, and the worker keeps serving.
 #[test]
 fn dropped_client_discards_the_unit() -> anyhow::Result<()> {
     let srv = Spawn::http(Mode::Dispatcher, fixture("dispatcher/stream-worker.php"))
@@ -1182,10 +1479,13 @@ fn dropped_client_discards_the_unit() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A declared content-length rides the head as the framing. On an under-run the plugin cuts the body, and nothing is PHP-visible.
+/// A declared content-length goes with the head frame as the framing. On an under-run, the plugin cuts the body, and PHP sees nothing of it.
 #[test]
 fn declared_content_length_rides_the_head_frame() -> anyhow::Result<()> {
-    let (_srv, rx) = stream_probe("/?probe=declared-cl")?;
+    let StreamProbe {
+        srv: _srv,
+        frames: rx,
+    } = stream_probe("/?probe=declared-cl")?;
     let resp = drain_resp(rx);
 
     assert_eq!(resp.content_length, Some(10));
@@ -1234,7 +1534,7 @@ fn with_path_header(query: &str, path: &Path) -> http::Request<Vec<u8>> {
     rq
 }
 
-/// A one-shot sendFile: the head carries a real content-length and the file bytes ride a File frame.
+/// A one-shot sendFile. The head carries a real content-length, and the file bytes go in a File frame.
 #[test]
 fn sendfile_one_shot_carries_the_file_length() -> anyhow::Result<()> {
     let srv = sendfile_server();
@@ -1251,7 +1551,7 @@ fn sendfile_one_shot_carries_the_file_length() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A range response is the handler's own 206 plus content-range with the slice passed as offset/length; sendFile applies no HTTP semantics.
+/// A range response is the 206 of the handler with a content-range, and the slice goes to sendFile as offset and length. sendFile applies no HTTP semantics.
 #[test]
 fn sendfile_slice_serves_the_named_bytes() -> anyhow::Result<()> {
     let srv = sendfile_server();
@@ -1278,64 +1578,62 @@ fn sendfile_missing_file_still_answers_404() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[test]
-fn sendfile_past_the_declared_length_writes_nothing() -> anyhow::Result<()> {
-    struct Case {
-        name: &'static str,
-        query: &'static str,
-        body: &'static [u8],
-    }
-    let srv = sendfile_server();
-    let path = sendfile_payload(&srv);
-    let cases = [
-        Case {
-            name: "whole file exceeds length",
-            query: "",
-            body: b"fixed",
-        },
-        Case {
-            name: "slice exceeds length",
-            query: "&offset=2&length=6",
-            body: b"fixed",
-        },
-        Case {
-            name: "slice fits length",
-            query: "&offset=2&length=5",
-            body: b"cdefg",
-        },
-        Case {
-            name: "remaining file fits length",
-            query: "&offset=21",
-            body: b"vwxyz",
-        },
-    ];
-    for case in cases {
-        let target = format!("/?probe=sendfile-over-cl{}", case.query);
-        let resp = drain_resp(submit(srv.addr, with_path_header(&target, &path))?);
-        assert_eq!(resp.status(), 200, "{}", case.name);
-        assert_eq!(resp.content_length, Some(5), "{}", case.name);
-        assert_eq!(resp.body, case.body, "{}", case.name);
-        assert!(resp.ended && !resp.truncated, "{}", case.name);
-    }
-    Ok(())
-}
-
-/// A path outside the configured root is not sendable, symlinks resolved.
+/// A path outside the configured root is not sendable. The check resolves symlinks first.
 #[test]
 fn sendfile_outside_the_root_is_denied() -> anyhow::Result<()> {
+    let outside_dir = scratch_dir();
+    let outside = outside_dir.join("outside.txt");
+    std::fs::write(&outside, b"secret")?;
     let srv = sendfile_server();
     let resp = drain_resp(submit(
         srv.addr,
-        with_path_header("/?probe=sendfile-escape", &std::env::current_exe()?),
+        with_path_header("/?probe=sendfile-escape", &outside),
     )?);
+    let _ = std::fs::remove_dir_all(&outside_dir);
 
     assert_eq!(resp.status(), 403);
     assert_eq!(resp.body_string(), "denied");
     Ok(())
 }
 
+/// A relative sendFile() path resolves against the cwd of PHP: the entrypoint directory at the app start, and the target of a chdir() after it.
+/// Both directories hold a file with the same name, so the body tells which directory the path resolved against.
+#[test]
+fn sendfile_relative_path_follows_the_php_cwd() -> anyhow::Result<()> {
+    struct Case {
+        name: &'static str,
+        target: &'static str,
+        body: &'static str,
+    }
+    let srv = sendfile_server();
+    let entrypoint_dir = srv.dir.join("http");
+    std::fs::create_dir(entrypoint_dir.join("nested"))?;
+    std::fs::write(entrypoint_dir.join("same"), "entrypoint")?;
+    std::fs::write(entrypoint_dir.join("nested/same"), "nested")?;
+    // The app keeps its cwd across units, so the cases run in this order.
+    let cases = [
+        Case {
+            name: "before chdir",
+            target: "/?probe=sendfile-cwd",
+            body: "entrypoint",
+        },
+        Case {
+            name: "after chdir",
+            target: "/?probe=sendfile-cwd&nested=1",
+            body: "nested",
+        },
+    ];
+    for case in cases {
+        let resp = drain_resp(submit(srv.addr, req(case.target))?);
+        assert_eq!(resp.status(), 200, "{}", case.name);
+        assert_eq!(resp.body_string(), case.body, "{}", case.name);
+    }
+    Ok(())
+}
+
 /// sendFile rejects a directory, an offset or a slice past the end of the file, and a symlink out of the root before anything is written, so the handler answers 403.
-/// A slice longer than two 256 KiB reads keeps its offset across the reads.
+/// A symlink inside the root stays sendable, and a slice longer than two 256 KiB plugin reads keeps its offset across the reads.
+/// A negative offset or a length below 1 is a ValueError, and the handler answers 400 with its message.
 #[test]
 fn sendfile_validates_the_path_and_the_slice() -> anyhow::Result<()> {
     struct Case {
@@ -1345,6 +1643,9 @@ fn sendfile_validates_the_path_and_the_slice() -> anyhow::Result<()> {
         status: u16,
         body: Vec<u8>,
     }
+    let outside_dir = scratch_dir();
+    let outside = outside_dir.join("outside.txt");
+    std::fs::write(&outside, b"secret")?;
     let srv = sendfile_server();
     let payload = sendfile_payload(&srv);
     // A prime period, so a read at a wrong offset returns other bytes.
@@ -1352,10 +1653,12 @@ fn sendfile_validates_the_path_and_the_slice() -> anyhow::Result<()> {
     let patterned = srv.dir.join("patterned");
     std::fs::write(&patterned, &pattern)?;
     let link_in = srv.dir.join("link-in");
-    std::os::windows::fs::symlink_file(&payload, &link_in)?;
+    let has_symlinks = try_symlink_file(&payload, &link_in);
     let link_out = srv.dir.join("link-out");
-    std::os::windows::fs::symlink_file(std::env::current_exe()?, &link_out)?;
-    let cases = [
+    if has_symlinks {
+        assert!(try_symlink_file(&outside, &link_out));
+    }
+    let mut cases = vec![
         Case {
             name: "directory",
             path: srv.dir.clone(),
@@ -1378,27 +1681,43 @@ fn sendfile_validates_the_path_and_the_slice() -> anyhow::Result<()> {
             body: b"denied".to_vec(),
         },
         Case {
-            name: "escaping symlink",
-            path: link_out,
-            query: "",
-            status: 403,
-            body: b"denied".to_vec(),
-        },
-        Case {
-            name: "intra-root symlink",
-            path: link_in,
-            query: "",
-            status: 200,
-            body: b"abcdefghijklmnopqrstuvwxyz".to_vec(),
-        },
-        Case {
             name: "slice over three plugin reads",
             path: patterned,
             query: "&offset=1024&length=540672",
             status: 200,
             body: pattern[1024..1024 + 528 * 1024].to_vec(),
         },
+        Case {
+            name: "negative offset",
+            path: payload.clone(),
+            query: "&offset=-1",
+            status: 400,
+            body: br"ValueError: Rapira\Internal\Http\Exchange::sendFile(): Argument #2 ($offset) must be greater than or equal to 0".to_vec(),
+        },
+        Case {
+            name: "zero length",
+            path: payload.clone(),
+            query: "&length=0",
+            status: 400,
+            body: br"ValueError: Rapira\Internal\Http\Exchange::sendFile(): Argument #3 ($length) must be greater than or equal to 1".to_vec(),
+        },
     ];
+    if has_symlinks {
+        cases.push(Case {
+            name: "escaping symlink",
+            path: link_out,
+            query: "",
+            status: 403,
+            body: b"denied".to_vec(),
+        });
+        cases.push(Case {
+            name: "intra-root symlink",
+            path: link_in,
+            query: "",
+            status: 200,
+            body: b"abcdefghijklmnopqrstuvwxyz".to_vec(),
+        });
+    }
 
     for case in cases {
         let target = format!("/?probe=sendfile-range{}", case.query);
@@ -1420,17 +1739,62 @@ fn sendfile_validates_the_path_and_the_slice() -> anyhow::Result<()> {
             assert!(resp.ended && !resp.truncated, "{}", case.name);
         }
     }
+    let _ = std::fs::remove_dir_all(&outside_dir);
     Ok(())
 }
 
-/// A file that shrinks after sendFile() committed its slice ends the body with an error: the chunked body has no last chunk, and the plugin logs the cut. The bytes before the error are a prefix of the file up to the cut. The error gives hyper one flush pass, so a client that reads slowly can get fewer bytes than the file holds.
+/// sendFile() raises ContentLengthExceededError "before this call writes anything" when the bytes it would send go past the declared content-length (contract `Exchange::sendFile`).
+/// The check counts the slice, not the file size. The head declares 5 bytes, and the handler sends `fixed` when it gets the error.
+#[test]
+fn sendfile_past_the_declared_length_writes_nothing() -> anyhow::Result<()> {
+    struct Case {
+        name: &'static str,
+        query: &'static str,
+        body: &'static [u8],
+    }
+    let srv = sendfile_server();
+    let path = sendfile_payload(&srv);
+    let cases = [
+        Case {
+            name: "whole file",
+            query: "",
+            body: b"fixed",
+        },
+        Case {
+            name: "slice longer than the length",
+            query: "&offset=2&length=6",
+            body: b"fixed",
+        },
+        Case {
+            name: "slice of the length",
+            query: "&offset=2&length=5",
+            body: b"cdefg",
+        },
+        Case {
+            name: "rest of the file of the length",
+            query: "&offset=21",
+            body: b"vwxyz",
+        },
+    ];
+    for case in cases {
+        let target = format!("/?probe=sendfile-over-cl{}", case.query);
+        let resp = drain_resp(submit(srv.addr, with_path_header(&target, &path))?);
+        assert_eq!(resp.status(), 200, "{}", case.name);
+        assert_eq!(resp.content_length, Some(5), "{}", case.name);
+        assert_eq!(resp.body, case.body, "{}", case.name);
+        assert!(resp.ended && !resp.truncated, "{}", case.name);
+    }
+    Ok(())
+}
+
+/// A file that shrinks after sendFile() committed its slice ends the body with an error. The chunked body has no last chunk, and the plugin logs the cut. The bytes before the error are a prefix of the file up to the cut. The error gives hyper one flush pass, so a client that reads slowly can get fewer bytes than the file holds.
 #[test]
 fn sendfile_of_a_shrunken_file_ends_short() -> anyhow::Result<()> {
     const SIZE: u64 = 64 * 1024 * 1024;
     const CUT: u64 = 32 * 1024 * 1024;
     let srv = sendfile_server();
     let path = srv.dir.join("shrinking");
-    // A sparse file: the size costs no memory.
+    // A sparse file, so the size costs no memory.
     std::fs::File::create(&path)?.set_len(SIZE)?;
     let marker = srv.dir.join("shrinking.shrunk");
 
@@ -1460,7 +1824,10 @@ fn sendfile_of_a_shrunken_file_ends_short() -> anyhow::Result<()> {
         head.contains("\r\ntransfer-encoding: chunked"),
         "head: {head:?}"
     );
-    let (body, last_chunk) = dechunk(&raw[split + 4..])?;
+    let Dechunked {
+        data: body,
+        last_chunk,
+    } = dechunk(&raw[split + 4..])?;
     assert!(
         body.len() as u64 <= CUT,
         "the body stops at the cut: {} bytes",
@@ -1484,7 +1851,10 @@ fn sendfile_of_a_shrunken_file_ends_short() -> anyhow::Result<()> {
 /// `writeTrailers()` after streamed chunks ends the response cleanly. The plugin does not forward response trailers.
 #[test]
 fn trailers_end_a_streamed_response() -> anyhow::Result<()> {
-    let (_srv, rx) = stream_probe("/?probe=trailers")?;
+    let StreamProbe {
+        srv: _srv,
+        frames: rx,
+    } = stream_probe("/?probe=trailers")?;
     let resp = drain_resp(rx);
 
     assert_eq!(resp.status(), 200);
@@ -1493,10 +1863,13 @@ fn trailers_end_a_streamed_response() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A trailers-only response keeps real length framing: content-length 0, not empty chunked.
+/// A trailers-only response keeps real length framing. It has content-length 0 and no empty chunked body.
 #[test]
 fn trailers_only_response_keeps_length_framing() -> anyhow::Result<()> {
-    let (_srv, rx) = stream_probe("/?probe=trailers-only")?;
+    let StreamProbe {
+        srv: _srv,
+        frames: rx,
+    } = stream_probe("/?probe=trailers-only")?;
     let resp = drain_resp(rx);
 
     assert_eq!(resp.status(), 200);
@@ -1508,7 +1881,7 @@ fn trailers_only_response_keeps_length_framing() -> anyhow::Result<()> {
 /// Trailers before any head throw a catchable HeadNotWrittenError and the unit still serves.
 #[test]
 fn trailers_before_a_head_throw_head_not_written() -> anyhow::Result<()> {
-    let (srv, rx) = stream_probe("/?probe=trailers-no-head")?;
+    let StreamProbe { srv, frames: rx } = stream_probe("/?probe=trailers-no-head")?;
     let resp = drain_resp(rx);
 
     assert_eq!(resp.status(), 200, "the handler recovers with a body");
@@ -1521,7 +1894,10 @@ fn trailers_before_a_head_throw_head_not_written() -> anyhow::Result<()> {
 /// A field from the forbidden categories raises `\ValueError` regardless of protocol; the handler recovers.
 #[test]
 fn forbidden_trailer_field_is_rejected() -> anyhow::Result<()> {
-    let (_srv, rx) = stream_probe("/?probe=trailers-forbidden")?;
+    let StreamProbe {
+        srv: _srv,
+        frames: rx,
+    } = stream_probe("/?probe=trailers-forbidden")?;
     let resp = drain_resp(rx);
 
     assert_eq!(resp.status(), 200);
@@ -1529,14 +1905,24 @@ fn forbidden_trailer_field_is_rejected() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Decodes the chunked body `raw`; returns the data and whether the last chunk arrived.
+/// The decoded data of a chunked body.
+struct Dechunked {
+    data: Vec<u8>,
+    /// True if the last chunk arrived.
+    last_chunk: bool,
+}
+
+/// Decodes the chunked body `raw`.
 /// https://www.rfc-editor.org/rfc/rfc9112#section-7.1
-fn dechunk(mut raw: &[u8]) -> anyhow::Result<(Vec<u8>, bool)> {
+fn dechunk(mut raw: &[u8]) -> anyhow::Result<Dechunked> {
     let mut data = Vec::new();
     while let Some(eol) = raw.windows(2).position(|w| w == b"\r\n") {
         let size = usize::from_str_radix(std::str::from_utf8(&raw[..eol])?, 16)?;
         if size == 0 {
-            return Ok((data, true));
+            return Ok(Dechunked {
+                data,
+                last_chunk: true,
+            });
         }
         raw = &raw[eol + 2..];
         data.extend_from_slice(&raw[..size.min(raw.len())]);
@@ -1545,7 +1931,10 @@ fn dechunk(mut raw: &[u8]) -> anyhow::Result<(Vec<u8>, bool)> {
         }
         raw = &raw[size + 2..];
     }
-    Ok((data, false))
+    Ok(Dechunked {
+        data,
+        last_chunk: false,
+    })
 }
 
 #[test]
@@ -1575,7 +1964,7 @@ fn request_header_iterator_keeps_values() -> anyhow::Result<()> {
             "GET / HTTP/1.1\r\nHost: e2e\r\n{}Connection: close\r\n\r\n",
             case.headers
         );
-        let (status, body) = raw_exchange(stream, request.as_bytes())?;
+        let StatusBody { status, body } = raw_exchange(stream, request.as_bytes())?;
         assert_eq!(status, 200, "{}: {body:?}", case.name);
         assert!(
             body.lines().any(|line| line == case.expected),

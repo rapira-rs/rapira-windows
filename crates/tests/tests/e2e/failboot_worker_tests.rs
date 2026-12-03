@@ -1,44 +1,50 @@
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
-use rapira_sapi::Mode;
+use rapira_config::Mode;
 use tests::grpc::{Conn, ECHO_PATH, HI_FRAME, Wire, status_details};
 use tests::wire::submit;
-use tests::{drain_resp_deadline, fixture, req};
+use tests::{drain_resp_deadline, fixture, poll, req};
 
 use crate::harness::{
-    MASTER_EXIT_FAILBOOT, MASTER_EXIT_OK, Spawn, assert_exit_code, listen, send_ctrl_break,
+    EXIT_FAILBOOT, EXIT_OK, Exited, Spawn, assert_exit_code, diagnostics, fixture_path, http_get,
+    listen, send_ctrl_break, wait_log_contains, wait_serving,
 };
 
-// A worker that fatals before its receive loop must 503 the queued job, and the graceful stop must not wait on a boot that retries forever.
+// A worker with a fatal error before its receive loop must answer the queued unit with 503. Ctrl+Break stop must not wait for an endless boot loop.
 #[test]
 fn failboot_worker_serves_503_and_drops_cleanly() -> anyhow::Result<()> {
     let mut srv = Spawn::http(
         Mode::Dispatcher,
         fixture("failboot_worker_tests/failboot-worker.php"),
     )
+    // No failure limit: with the default limit, the server stops 7.5 s after the first failed boot.
+    .http_pool("max_boot_failures = 0")
     .spawn();
     let deadline = Instant::now() + Duration::from_secs(10);
 
     let mut rx = submit(srv.addr, req("/"))?;
     let resp = drain_resp_deadline(&mut rx, deadline)
-        .expect("broken worker black-holed the request (A6 regression)");
+        .expect("broken worker dropped the request without a response");
     assert_eq!(
         resp.status(),
         503,
-        "a boot-failed worker must 503 the queued job"
+        "a boot-failed worker must 503 the queued unit"
     );
 
     send_ctrl_break(srv.pid());
     let status = srv.wait_exit(deadline.saturating_duration_since(Instant::now()));
-    assert_exit_code(status, MASTER_EXIT_OK, &srv);
+    assert_exit_code(status, EXIT_OK, &srv);
     Ok(())
 }
 
-// A gRPC worker that fatals before its receive loop sheds the queued call with UNAVAILABLE, as the HTTP worker sheds with 503.
+// A gRPC worker that fails before its receive loop sheds the queued call with UNAVAILABLE.
 #[test]
 fn failboot_grpc_worker_sheds_with_unavailable() -> anyhow::Result<()> {
-    let srv = Spawn::grpc(fixture("failboot_worker_tests/failboot-worker.php")).spawn();
+    // No failure limit: with the default limit, the server stops 7.5 s after the first failed boot.
+    let srv = Spawn::grpc(fixture("failboot_worker_tests/failboot-worker.php"))
+        .grpc_pool("max_boot_failures = 0")
+        .spawn();
     let listen = listen(&srv);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -79,35 +85,185 @@ fn failboot_grpc_worker_sheds_with_unavailable() -> anyhow::Result<()> {
     Ok(())
 }
 
-// UNHEALTHY_AFTER (5) consecutive boot failures must flag the worker unhealthy, each failed boot 503ing its queued job.
-// The boot runs failed cycle 1, and each shed job starts the next cycle. So cycle 5 follows job 4 and flags the worker. The flag stops the worker, and the master failboots because the gen-0 pool never served.
+// The default limit gives four retry waits: 0.5, 1, 2, and 4 seconds. Requests get 503 without shortening those waits.
 #[test]
-fn failboot_worker_flags_unhealthy_after_threshold() -> anyhow::Result<()> {
+fn requests_during_the_boot_wait_get_503_and_start_no_boot() -> anyhow::Result<()> {
+    let started = Instant::now();
     let mut srv = Spawn::http(
         Mode::Dispatcher,
         fixture("failboot_worker_tests/failboot-worker.php"),
     )
     .spawn();
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(20);
 
     let mut statuses = Vec::new();
     for _ in 0..4 {
         let mut rx = submit(srv.addr, req("/"))?;
-        let resp = drain_resp_deadline(&mut rx, deadline)
-            .expect("boot-failing worker hung (unhealthy regression)");
+        let resp =
+            drain_resp_deadline(&mut rx, deadline).expect("no response during the boot retry wait");
         statuses.push(resp.status());
     }
-    assert!(
-        statuses.iter().all(|&s| s == 503),
-        "each boot-failed job must 503 (got {statuses:?})"
-    );
+    assert_eq!(statuses, [503; 4], "each request during the wait gets 503");
 
     let status = srv.wait_exit(deadline.saturating_duration_since(Instant::now()));
-    assert_exit_code(status, MASTER_EXIT_FAILBOOT, &srv);
-    let log = std::fs::read_to_string(srv.log_file())?;
+    assert_exit_code(status, EXIT_FAILBOOT, &srv);
+    let took = started.elapsed();
     assert!(
-        log.contains("worker keeps failing to boot; flagged unhealthy"),
-        "5 consecutive boot failures must flag the worker unhealthy\n{log}"
+        took >= Duration::from_millis(7500),
+        "the requests started boots: the server stopped after {took:?}\n{}",
+        diagnostics(&srv)
+    );
+    Ok(())
+}
+
+// A pool that never serves exits 70 after the configured count of consecutive boot failures.
+#[test]
+fn a_pool_that_never_boots_gives_up_after_max_boot_failures() {
+    struct Case {
+        name: &'static str,
+        /// Keys inside `[http.pool]`.
+        pool: &'static str,
+        /// Number of boots before exit.
+        boots: usize,
+        /// Sum of the waits between those boots.
+        waits: Duration,
+    }
+    let cases = [
+        Case {
+            name: "the default limit",
+            pool: "",
+            boots: 5,
+            waits: Duration::from_millis(7500),
+        },
+        Case {
+            name: "the smallest limit",
+            pool: "max_boot_failures = 1",
+            boots: 1,
+            waits: Duration::ZERO,
+        },
+    ];
+    for case in cases {
+        let started = Instant::now();
+        let Exited { status, log } = Spawn::http(
+            Mode::Worker,
+            fixture("failboot_worker_tests/logged-failboot-worker.php"),
+        )
+        .http_pool(case.pool)
+        .boot_failure();
+        let took = started.elapsed();
+        assert_eq!(status.code(), Some(EXIT_FAILBOOT), "{}\n{log}", case.name);
+        assert_eq!(
+            log.matches("boot attempt").count(),
+            case.boots,
+            "{}\n{log}",
+            case.name
+        );
+        assert!(
+            took >= case.waits,
+            "{}: the server stopped after {took:?}\n{log}",
+            case.name
+        );
+    }
+}
+
+// With no boot failure limit, the server keeps shedding requests after the sixth failed boot.
+#[test]
+fn max_boot_failures_zero_keeps_a_worker_that_never_boots() -> anyhow::Result<()> {
+    let mut srv = Spawn::http(
+        Mode::Worker,
+        fixture("failboot_worker_tests/logged-failboot-worker.php"),
+    )
+    .http_pool("max_boot_failures = 0")
+    .spawn();
+    let log = srv.log_file();
+    poll(Duration::from_secs(30), || {
+        let text = std::fs::read_to_string(&log).ok()?;
+        (text.matches("boot attempt").count() >= 6).then_some(())
+    })
+    .unwrap_or_else(|| panic!("fewer than 6 boots\n{}", diagnostics(&srv)));
+
+    let mut rx = submit(srv.addr, req("/"))?;
+    let resp = drain_resp_deadline(&mut rx, Instant::now() + Duration::from_secs(10))
+        .unwrap_or_else(|| panic!("no response\n{}", diagnostics(&srv)));
+    assert_eq!(resp.status(), 503, "\n{}", diagnostics(&srv));
+    assert_eq!(
+        srv.try_status(),
+        None,
+        "the server keeps running\n{}",
+        diagnostics(&srv)
+    );
+    Ok(())
+}
+
+// The boot failure exit does not wait for an idle keep-alive connection to close.
+#[test]
+fn a_pool_that_never_served_exits_even_with_an_open_connection() -> anyhow::Result<()> {
+    let mut srv = Spawn::http(
+        Mode::Worker,
+        fixture("failboot_worker_tests/logged-failboot-worker.php"),
+    )
+    .http_pool("max_boot_failures = 3")
+    .toml("[server]\nstop_timeout_secs = 30")
+    .spawn();
+    let read = Duration::from_secs(10);
+    assert!(
+        wait_log_contains(&srv, "boot attempt", read),
+        "no boot\n{}",
+        diagnostics(&srv)
+    );
+    // The connection stays open until the end of the test.
+    let mut conn = crate::harness::Conn::open(srv.addr, read)?;
+    conn.send(b"GET / HTTP/1.1\r\nHost: e2e\r\n\r\n")?;
+    let head = conn.read_head(read)?;
+    assert_eq!(
+        (
+            head.status,
+            head.fields.iter().find(|(k, _)| k == "connection")
+        ),
+        (503, None),
+        "a kept-alive 503 of the boot wait\n{}",
+        diagnostics(&srv)
+    );
+
+    let status = srv.wait_exit(Duration::from_secs(5));
+    assert_exit_code(status, EXIT_FAILBOOT, &srv);
+    let log = std::fs::read_to_string(srv.log_file())?;
+    assert_eq!(log.matches("boot attempt").count(), 3, "{log}");
+    Ok(())
+}
+
+#[test]
+fn a_pool_that_served_retries_past_the_limit_and_recovers() -> anyhow::Result<()> {
+    let srv = Spawn::http(
+        Mode::Dispatcher,
+        fixture_path("lifecycle/reboot-fails-worker.php"),
+    )
+    .http_pool("max_boot_failures = 1")
+    .json_log()
+    .spawn();
+    let read = Duration::from_secs(10);
+    wait_serving(&srv, "http", 1);
+    let served = http_get(srv.addr, "/", read)?;
+    assert_eq!(
+        (served.status, served.body.as_slice()),
+        (200, b"ok".as_slice())
+    );
+    poll(read, || {
+        (tests::server_log::app_contexts(&srv.log_file(), "reboot failed").len() >= 2).then_some(())
+    })
+    .unwrap_or_else(|| {
+        panic!(
+            "the app did not retry past the limit\n{}",
+            diagnostics(&srv)
+        )
+    });
+    assert_eq!(http_get(srv.addr, "/", read)?.status, 503);
+    std::fs::remove_file(srv.dir.join("http/served.flag"))?;
+    wait_serving(&srv, "http", 1);
+    let recovered = http_get(srv.addr, "/", read)?;
+    assert_eq!(
+        (recovered.status, recovered.body.as_slice()),
+        (200, b"ok".as_slice())
     );
     Ok(())
 }

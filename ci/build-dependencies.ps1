@@ -5,7 +5,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'build-common.ps1')
 
-# The PHP SDK has no ARM64 dependency packages.
+# The PHP SDK has no ARM64 dependency packages for PHP 8.4 and 8.5. Build them from source.
 # https://downloads.php.net/~windows/php-sdk/deps/
 function Build-Arm64Dependencies {
     param(

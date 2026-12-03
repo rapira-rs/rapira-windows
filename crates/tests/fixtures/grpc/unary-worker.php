@@ -1,6 +1,6 @@
 <?php
 
-// The message bytes select the probe: a gRPC call has no request target.
+// The message bytes select the probe, because a gRPC call has no request target.
 
 use Rapira\Exception\AlreadyFinalizedError;
 use Rapira\Exception\ClosedException;
@@ -76,8 +76,17 @@ function serve(GrpcDispatcher $d, UnaryCall $call): void
             $call->respond('busy');
             return;
         case 'drop':
-            unset($call); // never finalized: the plugin loses this call
+            unset($call); // the app never finalizes this call, so the call is lost
             return;
+        case 'keep-md':
+            $md = $call->getResponseMetadata();
+            unset($call);
+            try {
+                $d->tryReceive();
+            } catch (\Error $e) {
+                \Rapira\log('keep-md', context: ['result' => $e->getMessage()]);
+            }
+            return; // the return frees $md, the last reference to the call, so the call is lost
         case 'throw':
             throw new \RuntimeException('uncaught');
         case 'info':
@@ -112,7 +121,7 @@ function serve(GrpcDispatcher $d, UnaryCall $call): void
             return;
         case 'md-rules':
             $md = $call->getResponseMetadata();
-            probe('the accumulator is memoized', fn () => var_export($md === $call->getResponseMetadata(), true));
+            probe('getResponseMetadata() returns the call', fn () => var_export($call->getResponseMetadata() === $call, true));
             probe('an upper-case name is normalized', static function () use ($md): string {
                 $md->addHeader('X-Up', 'v');
                 return implode(',', array_keys($md->headers()->entries));
@@ -123,14 +132,15 @@ function serve(GrpcDispatcher $d, UnaryCall $call): void
                 $md->addBinaryHeader('x-raw-bin', "\x01\x02");
                 return bin2hex($md->headers()->values('x-raw-bin')[0]);
             });
+            probe('trailers() holds the trailers half', static function () use ($md): string {
+                $md->addTrailer('x-tr', 'w');
+                return implode(',', array_keys($md->trailers()->entries));
+            });
             $call->respond('md-rules');
             probe('add after respond', fn () => $md->addHeader('x-late', 'v'));
-            unset($call);
-            probe('add after the call object is gone', fn () => $md->addHeader('x-gone', 'v'));
-            probe('headers() after the call object is gone', fn () => json_encode($md->headers()->entries));
             return;
         case 'cancel':
-            \Rapira\log('got'); // the call is out; the test may drop the receiver
+            \Rapira\log('got'); // the app holds the call, and the test may drop the receiver after this record
             for ($i = 0; $i < 1000 && !$call->isCancelled(); $i++) {
                 usleep(10_000);
             }
@@ -149,7 +159,7 @@ function serve(GrpcDispatcher $d, UnaryCall $call): void
 
 $d = \Rapira\get_dispatcher();
 
-// A call queued before the boot comes out of tryReceive(); the tests wait for this record before they call.
+// tryReceive() returns a call that was queued before the boot. The tests wait for this record before they send a call.
 $first = $d->tryReceive();
 \Rapira\log('try', context: ['result' => $first === null ? 'NULL' : $first::class]);
 if ($first !== null) {

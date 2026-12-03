@@ -1,9 +1,12 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::time::Duration;
 
+use rapira_config::Mode;
+use tests::StatusBody;
+
 use crate::harness::{
-    Server, diagnostics, fan_out, fixture_path, http_get, http_get_with_headers, spawn_with_config,
-    spawn_with_phprc_and_config, wait_workers,
+    Server, Spawn, diagnostics, fan_out, fixture_path, http_get, http_get_with_headers,
+    wait_serving,
 };
 
 const REQ: Duration = Duration::from_secs(10);
@@ -16,11 +19,14 @@ fn rng_draw(body: &str) -> (String, String) {
     (pid.to_owned(), first.to_owned())
 }
 
-/// Each interpreter keeps its first draw and has a distinct value.
+/// Each interpreter keeps its first RNG draw and produces a distinct value.
 fn assert_distinct_first_draws(fixture: &str) {
-    let srv = spawn_with_config(fixture, 4, "");
-    let workers = wait_workers(&srv, Duration::from_secs(20), "4 workers", |p| p.len() == 4);
-    if http_get(srv.addr, "/", REQ).expect("GET /").1 == b"skip" {
+    const WORKERS: usize = 4;
+    let srv = Spawn::http(Mode::Dispatcher, fixture_path(fixture))
+        .workers(WORKERS)
+        .spawn();
+    wait_serving(&srv, "http", WORKERS);
+    if http_get(srv.addr, "/", REQ).expect("GET /").body == b"skip" {
         tests::assert_skip_allowed(fixture);
         return;
     }
@@ -38,18 +44,18 @@ fn assert_distinct_first_draws(fixture: &str) {
             match per_pid.get(&pid) {
                 Some(prev) => assert_eq!(
                     prev, &first,
-                    "a worker's cached first draw must not change (pid {pid})"
+                    "a worker cached first draw must not change (pid {pid})"
                 ),
                 None => {
                     per_pid.insert(pid, first);
                 }
             }
         }
-        if per_pid.len() == workers.len() {
+        if per_pid.len() == WORKERS {
             break;
         }
     }
-    // accept scheduling may starve a worker (seen on macOS); two distinct pids prove the claim
+    // Accept scheduling can starve a worker, so two distinct pids prove distinct draws.
     assert!(
         per_pid.len() >= 2,
         "at least two workers must answer\n{}",
@@ -76,67 +82,70 @@ fn interpreter_threads_have_distinct_sodium_draws() {
 }
 
 fn browscap_ini() -> String {
+    let browscap = fixture_path("browscap/rapira-browscap.ini")
+        .to_string_lossy()
+        .replace('\\', "/");
     format!(
-        "browscap = \"{}\"\ndisplay_errors = On\nerror_reporting = E_ALL\nmax_execution_time = 0\nsession.gc_probability = 0\n",
-        fixture_path("browscap/rapira-browscap.ini").display()
+        "browscap = \"{browscap}\"\ndisplay_errors = On\nerror_reporting = E_ALL\nmax_execution_time = 0\nsession.gc_probability = 0\n",
     )
 }
 
 fn browscap_probe(srv: &Server, ua: &str) -> String {
-    let (code, body) =
+    let StatusBody { status: code, body } =
         http_get_with_headers(srv.addr, "/", &[("User-Agent", ua)], REQ).expect("GET /");
     assert_eq!(code, 200, "UA {ua:?}\n{}", diagnostics(srv));
     String::from_utf8_lossy(&body).into_owned()
 }
 
-/// MINIT parses `browscap` once into persistent memory before the interpreter threads start.
+/// MINIT reads the `browscap` file once. Each request uses its own user agent.
 #[test]
 fn get_browser_uses_browscap_and_isolates_user_agent_requests() {
-    let srv = spawn_with_phprc_and_config(
-        "browscap/browscap-worker.php",
-        1,
-        &browscap_ini(),
-        "mode = \"worker\"\n",
-    );
-    wait_workers(&srv, Duration::from_secs(20), "1 worker", |p| p.len() == 1);
+    let srv = Spawn::http(Mode::Worker, fixture_path("browscap/browscap-worker.php"))
+        .php_ini(&browscap_ini())
+        .spawn();
+    wait_serving(&srv, "http", 1);
 
+    struct Case {
+        ua: &'static str,
+        expected: &'static str,
+    }
     let cases = [
-        (
-            "Rapira/1.0 (Linux x86_64) Bot/9",
-            "browser=RapiraBot\n\
+        Case {
+            ua: "Rapira/1.0 (Linux x86_64) Bot/9",
+            expected: "browser=RapiraBot\n\
              platform=unknown\n\
              crawler=1\n\
              version=1.0\n\
              parent=RapiraBase\n\
              browser_name_pattern=Rapira/1.0 (Linux*) Bot*\n\
              browser_name_regex=~^rapira/1\\.0 \\(linux.*\\) bot.*$~",
-        ),
-        (
-            "Rapira/1.0 (Darwin)",
-            "browser=RapiraProbe\n\
+        },
+        Case {
+            ua: "Rapira/1.0 (Darwin)",
+            expected: "browser=RapiraProbe\n\
              platform=unknown\n\
              crawler=\n\
              version=1.0\n\
              parent=RapiraBase\n\
              browser_name_pattern=Rapira/1.0*\n\
              browser_name_regex=~^rapira/1\\.0.*$~",
-        ),
-        (
-            "curl/8.5.0",
-            "browser=RapiraDefault\n\
+        },
+        Case {
+            ua: "curl/8.5.0",
+            expected: "browser=RapiraDefault\n\
              platform=unknown\n\
              crawler=\n\
              version=0\n\
              parent=<unset>\n\
              browser_name_pattern=Default Browser Capability Settings\n\
              browser_name_regex=~^default browser capability settings$~",
-        ),
+        },
     ];
-    for (ua, expected) in cases {
+    for Case { ua, expected } in cases {
         assert_eq!(browscap_probe(&srv, ua), expected, "UA {ua:?}");
     }
 
-    let (code, body) = http_get(srv.addr, "/", REQ).expect("GET /");
+    let StatusBody { status: code, body } = http_get(srv.addr, "/", REQ).expect("GET /");
     let body = String::from_utf8_lossy(&body);
     assert_eq!(code, 200, "{}", diagnostics(&srv));
     assert!(
@@ -145,48 +154,26 @@ fn get_browser_uses_browscap_and_isolates_user_agent_requests() {
     );
 }
 
-fn table_and_pid(body: &str) -> (String, String) {
-    let (table, pid) = body
-        .rsplit_once("\npid=")
-        .unwrap_or_else(|| panic!("no pid line in {body:?}"));
-    (table.to_owned(), pid.to_owned())
-}
-
-/// One MINIT parse serves every interpreter with the same data on each request.
+/// Each worker reads the same browser table across requests.
 #[test]
 fn browscap_table_is_shared_and_stable_across_workers() {
-    let srv = spawn_with_phprc_and_config(
-        "browscap/browscap-worker.php",
-        3,
-        &browscap_ini(),
-        "mode = \"worker\"\n",
-    );
-    let workers = wait_workers(&srv, Duration::from_secs(20), "3 workers", |p| p.len() == 3);
-    let mut tables: Vec<String> = Vec::new();
-    let mut pids: Vec<String> = Vec::new();
+    const WORKERS: usize = 3;
+    let srv = Spawn::http(Mode::Worker, fixture_path("browscap/browscap-worker.php"))
+        .workers(WORKERS)
+        .php_ini(&browscap_ini())
+        .spawn();
+    wait_serving(&srv, "http", WORKERS);
+    let expected = browscap_probe(&srv, "Rapira/1.0 (Darwin)");
+    let mut apps = BTreeSet::new();
     for _ in 0..5 {
-        for (table, pid) in fan_out(srv.addr, "/?probe=pid", 4, 10, table_and_pid) {
-            tables.push(table);
-            pids.push(pid);
+        for body in fan_out(srv.addr, "/?probe=app", 4, 10, str::to_owned) {
+            let (table, app) = body.rsplit_once("\napp=").expect("table and boot token");
+            assert_eq!(table, expected, "browser table of app {app}");
+            apps.insert(app.to_owned());
         }
-        pids.sort_unstable();
-        pids.dedup();
-        if pids.len() == workers.len() {
+        if apps.len() == WORKERS {
             break;
         }
     }
-    // accept scheduling may starve a worker (seen on macOS); two distinct pids prove the claim
-    assert!(
-        pids.len() >= 2,
-        "at least two workers must answer\n{}",
-        diagnostics(&srv)
-    );
-    tables.sort();
-    tables.dedup();
-    assert_eq!(
-        tables.len(),
-        1,
-        "every worker must serve the identical table (got {} variants)",
-        tables.len()
-    );
+    assert_eq!(apps.len(), WORKERS, "serving apps: {apps:?}");
 }

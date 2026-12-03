@@ -1,3 +1,5 @@
+//! The auth interceptor of the grpc plugin. A call needs one authorization value with a configured bearer token. The health service needs none.
+
 mod config;
 
 pub use config::{Section, Settings, resolve};
@@ -6,22 +8,31 @@ use anyhow::{Context, bail};
 use connectrpc::http::header::{AUTHORIZATION, WWW_AUTHENTICATE};
 use connectrpc::http::{HeaderMap, HeaderValue};
 use connectrpc::{ConnectError, Interceptor, RequestHead};
+use sha2::{Digest, Sha256};
+use subtle::{Choice, ConstantTimeEq};
 
+/// The gRPC health service. Kubernetes gRPC probes cannot send metadata, so it needs no token.
 const HEALTH: &str = "/grpc.health.v1.Health/";
 
+/// Accepts a call that carries one of the configured bearer tokens.
 pub struct Auth {
-    tokens: Vec<String>,
+    digests: Vec<[u8; 32]>,
 }
 
 impl Auth {
     pub fn load(settings: &Settings) -> anyhow::Result<Auth> {
         let path = settings.tokens_file.display();
-        let text = std::fs::read_to_string(&settings.tokens_file)
+        let text = rapira_bundle::read_to_string(&settings.tokens_file)
             .with_context(|| format!("reading grpc.auth.tokens_file `{path}`"))?;
-        let tokens = parse(&text).with_context(|| format!("grpc.auth.tokens_file `{path}`"))?;
-        Ok(Auth { tokens })
+        let digests = parse(&text)
+            .with_context(|| format!("grpc.auth.tokens_file `{path}`"))?
+            .into_iter()
+            .map(|token| token_digest(token.as_bytes()))
+            .collect();
+        Ok(Auth { digests })
     }
 
+    /// True for exactly one `authorization` value `Bearer <token>` with a configured token.
     fn accepts(&self, headers: &HeaderMap) -> bool {
         let mut values = headers.get_all(AUTHORIZATION).iter();
         let (Some(value), None) = (values.next(), values.next()) else {
@@ -30,7 +41,12 @@ impl Auth {
         let Some(token) = bearer_token(value.as_bytes()) else {
             return false;
         };
-        self.tokens.iter().any(|t| same(t.as_bytes(), token))
+        let got = token_digest(token);
+        let matched = self
+            .digests
+            .iter()
+            .fold(Choice::from(0u8), |acc, digest| acc | digest.ct_eq(&got));
+        bool::from(matched)
     }
 }
 
@@ -40,7 +56,7 @@ impl Interceptor for Auth {
         if head.path().starts_with(HEALTH) || self.accepts(head.headers()) {
             return Ok(());
         }
-        // A 401 response must include a challenge. https://www.rfc-editor.org/rfc/rfc9110#section-15.5.2
+        // A 401 must carry a challenge. See https://www.rfc-editor.org/rfc/rfc9110#section-15.5.2
         let mut challenge = HeaderMap::new();
         challenge.insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
         Err(
@@ -50,7 +66,7 @@ impl Interceptor for Auth {
     }
 }
 
-/// Returns the text after `Bearer 1*SP`. Only configured tokens can match. https://www.rfc-editor.org/rfc/rfc6750#section-2.1
+/// Returns the text after `Bearer 1*SP`. `parse` checks the b64token grammar of the configured tokens, so a value with other characters matches none. https://www.rfc-editor.org/rfc/rfc6750#section-2.1
 fn bearer_token(value: &[u8]) -> Option<&[u8]> {
     let (scheme, rest) = value.split_at_checked(6)?;
     if !scheme.eq_ignore_ascii_case(b"Bearer") {
@@ -69,12 +85,12 @@ fn is_b64token(token: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-._~+/".contains(&b))
 }
 
-/// Compares every byte when the lengths are equal.
-fn same(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0, |diff, (x, y)| diff | (x ^ y)) == 0
+/// Hashes a token to a fixed-size digest so comparison reveals neither length nor position.
+fn token_digest(token: &[u8]) -> [u8; 32] {
+    Sha256::digest(token).into()
 }
 
-/// Errors identify the line without its text.
+/// Reads one token per line and skips blank lines and `#` lines. Strips a leading UTF-8 BOM. An error names the line, never its text.
 fn parse(text: &str) -> anyhow::Result<Vec<String>> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut tokens = Vec::new();
@@ -97,9 +113,8 @@ fn parse(text: &str) -> anyhow::Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use connectrpc::http::{HeaderValue, header::AUTHORIZATION};
 
-    /// Token syntax follows RFC 6750. The file format permits blank lines and comments. https://www.rfc-editor.org/rfc/rfc6750#section-2.1
+    /// Expected values: the `b64token` grammar of RFC 6750 §2.1, and the tokens file format (one token per line, trimmed, blank lines and `#` lines skipped, at least one token).
     #[test]
     fn tokens_file_parses() {
         struct Case {
@@ -189,7 +204,7 @@ mod tests {
         }
     }
 
-    /// Accept exactly one configured token. The scheme is case-insensitive. https://www.rfc-editor.org/rfc/rfc9110#section-11.1
+    /// Expected values: RFC 6750 §2.1 (`credentials = "Bearer" 1*SP b64token`) and RFC 9110 §11.1, which makes the scheme case-insensitive. The interceptor accepts exactly one `authorization` value.
     #[test]
     fn authorization_is_checked() {
         struct Case {
@@ -290,7 +305,7 @@ mod tests {
             },
         ];
         let auth = Auth {
-            tokens: vec!["alpha".into(), "beta==".into()],
+            digests: vec![token_digest(b"alpha"), token_digest(b"beta==")],
         };
         for case in cases {
             let mut headers = HeaderMap::new();

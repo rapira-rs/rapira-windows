@@ -10,7 +10,7 @@ This repository contains the Windows server, the PHP SAPI, and the HTTP and gRPC
 - Native LLVM with `clang.exe` and `libclang.dll`
 - Native CMake for ARM64 dependency builds
 - Rust stable; `rust-toolchain.toml` selects the stable channel
-- Network access to the official PHP 8.4 or 8.5 release source
+- Network access to the official PHP 8.4, 8.5, or 8.6 release source
 - The [latest supported Microsoft Visual C++ Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist) for the native architecture
 
 Use only tools and PHP files that match the host architecture. CI builds x64 on `windows-latest` and ARM64 on `windows-11-vs2026-arm`. Do not cross-build or run binaries for the other architecture locally.
@@ -20,7 +20,7 @@ Use only tools and PHP files that match the host architecture. CI builds x64 on 
 Run all commands in this section in the same native PowerShell 7 session. Resolve an exact PHP release and build its native ZTS runtime and development tree from verified source. `ci/build-php.ps1` accepts only an install directory below the runner or process temporary directory and exports the paths required by Rapira.
 
 ```powershell
-$php = .\ci\resolve-php.ps1 -Branch 8.5 | ConvertFrom-Json
+$php = .\ci\resolve-php.ps1 -Branch 8.6 | ConvertFrom-Json
 $architecture = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
 $tempRoot = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [IO.Path]::GetTempPath() }
 $install = Join-Path $tempRoot "rapira-php-$($php.php_version)-$architecture"
@@ -28,9 +28,9 @@ $install = Join-Path $tempRoot "rapira-php-$($php.php_version)-$architecture"
 .\dev.ps1 -Devel $env:PHP_DEVEL_DIR -Runtime $env:PHP_RUNTIME -Task build
 ```
 
-The PHP helper verifies source hashes, native tools and output binaries, ZTS headers, PHP identity, and required modules. It reuses a valid install at the same path. The profile is in `ci/php-configure-flags.txt`. x64 uses pinned PHP SDK dependencies. ARM64 builds its dependencies from pinned source with native tools, including a native Perl build. Pass `-Llvm` to `dev.ps1` when LLVM is outside `C:\Program Files\LLVM\bin`.
+The PHP helper verifies source hashes, native tools and output binaries, ZTS headers, PHP identity, and required modules. It reuses a valid install at the same path. The profile is in `ci/php-configure-flags.txt`. x64 builds and PHP 8.6 ARM64 builds use pinned PHP SDK dependencies. PHP 8.4 and 8.5 ARM64 builds compile their dependencies from pinned source with native tools, including a native Perl build. Pass `-Llvm` to `dev.ps1` when LLVM is outside `C:\Program Files\LLVM\bin`.
 
-ARM64 dependencies have a separate cache below the temporary directory. Both PHP versions use the same dependency profile. CI saves this cache before PHP compilation, so a PHP build failure retains the completed dependencies. The source manifest and dependency build scripts determine the cache key.
+PHP 8.4 and 8.5 ARM64 dependencies have a separate cache below the temporary directory. Both versions use the same dependency profile. CI saves this cache before PHP compilation, so a PHP build failure retains the completed dependencies. The source manifest and dependency build scripts determine the cache key.
 
 ## Tests
 
@@ -50,7 +50,7 @@ Run the workspace unit tests and the binary-driven end-to-end tests:
 
 Use a separate `CARGO_TARGET_DIR` for each PHP minor. The PHP build helper sets `RAPIRA_REQUIRE_EXTS`, which makes a test fail if a required extension is missing.
 
-Run every test task with PHP 8.4 and PHP 8.5 on your native architecture before release-sensitive changes. CI runs both PHP versions on native x64 and ARM64 hosts.
+Run every test task with PHP 8.4, PHP 8.5, and PHP 8.6 on your native architecture before release-sensitive changes. CI runs all three PHP versions on native x64 and ARM64 hosts.
 
 ## Lint and format
 
@@ -75,17 +75,19 @@ clangd reads the generated commands from the ignored `target/clangd` directory. 
 
 | Path | Contents |
 | --- | --- |
-| `src/` | CLI, configuration boot, logging, pidfile, and interpreter pool startup |
-| `crates/sapi` | PHP SAPI, interpreter pools, C glue, bindings, request loops, and base PHP stubs |
+| `src/` | CLI (`serve`, `pack`), configuration boot, logging, pidfile, console control, and interpreter pool startup |
+| `crates/bundle` | Application archive encoding, PE64 executable trailer embedding, content-addressed extraction, and in-memory `/app` VFS |
+| `crates/sapi` | PHP SAPI, interpreter pools, per-thread states and counters, shared pool work queues, watchdog, C glue, bindings, request loops, and base PHP stubs |
 | `crates/php_build` | Native PHP discovery, C compilation, and linking |
-| `crates/config` | Shared configuration types |
-| `crates/net` | Prepared TCP listeners |
-| `crates/scoreboard` | Per-thread states and counters, and shared pool queue counters |
+| `crates/config` | Shared `[server]`, `[log]`, pool settings, listener addresses, and pipeline validation |
+| `crates/net` | Prepared TCP listeners and `WSAEventSelect` accept loop |
+| `crates/http_middleware` | Push-based `Middleware` and `BodyEncoder` traits, `MiddlewareChain`, `RequestCtx`, and `ResponseHead` |
 | `crates/observability` | TCP metrics and readiness probes on a PHP-free thread |
-| `crates/interceptors/auth` | gRPC bearer-token authentication |
-| `crates/plugins/http` | HTTP server and PHP API |
-| `crates/plugins/grpc` | Unary gRPC, gRPC-Web, Connect, and PHP API |
-| `crates/middleware` | Built-in HTTP middleware |
+| `crates/interceptors/auth` | gRPC bearer-token authentication with constant-time SHA-256 verification |
+| `crates/plugins/http` | HTTP/1.1 server, sharded `LocalSet` I/O, and `Rapira\Http` PHP API |
+| `crates/plugins/grpc` | Unary and server-streaming gRPC, gRPC-Web, Connect, and `Rapira\Grpc` PHP API |
+| `crates/middleware/static_files` | Built-in `static` HTTP middleware |
+| `crates/middleware/compress` | Built-in `compress` HTTP middleware for gzip and zstd responses |
 | `crates/tests` | Binary-driven tests, clients, and fixtures |
 
 ## Pull requests
@@ -102,6 +104,6 @@ To select a release version, add a `Release-As: <version>` footer to a commit bo
 
 Edit release notes in the release pull request. Use the core changelog style: short linked bullets under the applicable Core, plugin, Observability, and PHP Packages sections. List breaking changes first. Include only changes that apply to Windows.
 
-Release Please updates the release pull request after each merge to `main`. Merging that pull request creates the tag and starts four native Windows builds: PHP 8.4 and 8.5 on x64 and ARM64. Each build creates the matching PHP runtime from official release source before it builds Rapira. The release stays in draft state until all four archives and the two architecture checksum files are ready. Re-run failed jobs when a release pipeline fails.
+Release Please updates the release pull request after each merge to `main`. Merging that pull request creates the tag and starts six native Windows builds: PHP 8.4, 8.5, and 8.6 on x64 and ARM64. Each build creates the matching PHP runtime from official release source before it builds Rapira. The release stays in draft state until all six archives and the two architecture checksum files are ready. Re-run failed jobs when a release pipeline fails.
 
 If Release Please creates a tag but the binary workflow does not start, run `build-binaries.yml` with that tag as `ref` and `upload_to`. Set `version` to the tag without `v`. Publish the draft after all assets upload.

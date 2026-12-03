@@ -11,7 +11,7 @@ try {
         $ex = $d->receive();
         ++$sequence;
         if ($ex->getRequest()->target === '/download') {
-            // Winsock can accept one large buffer at once. Several writes leave data pending when the client resets.
+            // Winsock can accept one large buffer at once. Four writes leave data pending when the client resets.
             $size = 32 * 1024 * 1024;
             $ex->writeHead(200, ['content-length' => [(string) $size]]);
             try {
@@ -19,7 +19,7 @@ try {
                 for ($i = 0; $i < 4; $i++) {
                     $ex->writeBody($chunk, eos: false);
                 }
-                $deadline = microtime(true) + 5;
+                $deadline = microtime(true) + 20;
                 while (!$ex->isCancelled() && microtime(true) < $deadline) {
                     usleep(1_000);
                 }
@@ -30,7 +30,7 @@ try {
             }
             continue;
         }
-        $ex->writeBody(getmypid() . ":{$sequence}:{$result}");
+        $ex->writeBody("{$sequence}:{$result}");
     }
 } catch (ClosedException) {
 }

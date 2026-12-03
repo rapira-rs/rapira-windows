@@ -1,5 +1,5 @@
 /* This is a generated file, edit the .stub.php file instead.
- * Stub hash: bf6aff84c8b5c422a1368b163198f55bed4ad8ca */
+ * Stub hash: e42af5aaf5acd25345acdd874b96d61e64a35319 */
 
 static zend_class_entry *register_class_Rapira_Exception_RapiraThrowable(zend_class_entry *class_entry_Throwable)
 {

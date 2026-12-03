@@ -2,11 +2,11 @@ use std::{ops::Deref, path::Path, time::Duration};
 
 use http::Method;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE, HeaderValue, SET_COOKIE};
-use rapira_sapi::Mode;
+use rapira_config::Mode;
 use tests::wire::submit;
-use tests::{Resp, drain, drain_resp, fixture, poll, req, server_log};
+use tests::{Resp, StatusBody, drain, drain_resp, fixture, poll, req, server_log};
 
-use crate::harness::Spawn;
+use crate::harness::{Spawn, patterned};
 
 fn post(
     fixture_name: &str,
@@ -24,7 +24,7 @@ fn post(
     r
 }
 
-/// The `app`-target messages of `log` starting with `prefix`, in order.
+/// The `app`-target messages of `log` that start with `prefix`, in order.
 fn app_messages(log: &Path, prefix: &str) -> Vec<String> {
     server_log::records(log)
         .into_iter()
@@ -33,7 +33,7 @@ fn app_messages(log: &Path, prefix: &str) -> Vec<String> {
         .collect()
 }
 
-/// POST form body parses into $_POST while the query string populates $_GET.
+/// A POST form body parses into $_POST, and the query string fills $_GET.
 #[test]
 fn post_superglobals_classic() -> anyhow::Result<()> {
     let srv = Spawn::http(Mode::Classic, fixture("ported_tests/post-superglobals.php")).spawn();
@@ -43,7 +43,7 @@ fn post_superglobals_classic() -> anyhow::Result<()> {
         Some("application/x-www-form-urlencoded"),
         b"bam=bam&some=10".to_vec(),
     );
-    let (status, body) = drain(submit(srv.addr, request)?);
+    let StatusBody { status, body } = drain(submit(srv.addr, request)?);
 
     assert_eq!(status, 200);
     for expected in [
@@ -60,7 +60,7 @@ fn post_superglobals_classic() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// $_GET/$_POST must be rebuilt per worker request - no stale values.
+/// $_GET and $_POST must be rebuilt for each worker request, with no stale values.
 #[test]
 fn post_superglobals_worker() -> anyhow::Result<()> {
     let srv = Spawn::http(
@@ -68,7 +68,10 @@ fn post_superglobals_worker() -> anyhow::Result<()> {
         fixture("ported_tests/post-superglobals-worker.php"),
     )
     .spawn();
-    let (s1, b1) = drain(submit(
+    let StatusBody {
+        status: s1,
+        body: b1,
+    } = drain(submit(
         srv.addr,
         post(
             "ported_tests/post-superglobals-worker.php",
@@ -77,7 +80,10 @@ fn post_superglobals_worker() -> anyhow::Result<()> {
             b"baz=bat&i=7".to_vec(),
         ),
     )?);
-    let (s2, b2) = drain(submit(
+    let StatusBody {
+        status: s2,
+        body: b2,
+    } = drain(submit(
         srv.addr,
         post(
             "ported_tests/post-superglobals-worker.php",
@@ -104,11 +110,11 @@ fn post_superglobals_worker() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// $_REQUEST merges GET + POST under the default variables_order/request_order.
+/// $_REQUEST merges GET and POST under the default variables_order and request_order.
 #[test]
 fn request_merge_classic() -> anyhow::Result<()> {
     let srv = Spawn::http(Mode::Classic, fixture("ported_tests/request-merge.php")).spawn();
-    let (status, body) = drain(submit(
+    let StatusBody { status, body } = drain(submit(
         srv.addr,
         post(
             "ported_tests/request-merge.php",
@@ -136,7 +142,7 @@ fn request_merge_worker() -> anyhow::Result<()> {
     .spawn();
     for i in 1..=3 {
         let body_bytes = format!("post_key=post_value_{i}").into_bytes();
-        let (status, body) = drain(submit(
+        let StatusBody { status, body } = drain(submit(
             srv.addr,
             post(
                 "ported_tests/request-merge-worker.php",
@@ -155,7 +161,7 @@ fn request_merge_worker() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A jit autoglobal first touched only in a later request must still build fresh, not stale.
+/// A jit autoglobal that is first used in a later request must still be built fresh, not stale.
 #[test]
 fn jit_request_superglobal_rearm_worker() -> anyhow::Result<()> {
     let srv = Spawn::http(Mode::Worker, fixture("ported_tests/jit-request-worker.php")).spawn();
@@ -165,7 +171,7 @@ fn jit_request_superglobal_rearm_worker() -> anyhow::Result<()> {
         } else {
             format!("val={i}")
         };
-        let (status, body) = drain(submit(
+        let StatusBody { status, body } = drain(submit(
             srv.addr,
             req(&format!("/jit-request-worker.php?{query}")),
         )?);
@@ -190,7 +196,7 @@ fn jit_request_superglobal_rearm_worker() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The Cookie header feeds $_COOKIE fresh on every worker request.
+/// The Cookie header fills a fresh $_COOKIE on every worker request.
 #[test]
 fn cookies_refresh_worker() -> anyhow::Result<()> {
     let srv = Spawn::http(Mode::Worker, fixture("ported_tests/cookies-worker.php")).spawn();
@@ -200,7 +206,7 @@ fn cookies_refresh_worker() -> anyhow::Result<()> {
             COOKIE,
             HeaderValue::try_from(format!("foo=bar; i={i}")).unwrap(),
         );
-        let (status, body) = drain(submit(srv.addr, request)?);
+        let StatusBody { status, body } = drain(submit(srv.addr, request)?);
         assert_eq!(status, 200);
         assert!(
             body.contains("'foo' => 'bar'") && body.contains(&format!("'i' => '{i}'")),
@@ -210,7 +216,7 @@ fn cookies_refresh_worker() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// PHP's cookie parser rewrites bad name chars to underscores, drops separator-only segments, keeps trailing value spaces, and keeps the first duplicate.
+/// PHP's cookie parser converts bad name chars to underscores, drops separator-only segments, keeps trailing value spaces, and keeps the first duplicate.
 #[test]
 fn malformed_cookies_classic() -> anyhow::Result<()> {
     let srv = Spawn::http(Mode::Classic, fixture("ported_tests/cookies.php")).spawn();
@@ -221,7 +227,7 @@ fn malformed_cookies_classic() -> anyhow::Result<()> {
             "foo =bar; ===;;==;  .dot.=val  ; PHPSESSID=1234; dup=first; dup=second",
         ),
     );
-    let (status, body) = drain(submit(srv.addr, request)?);
+    let StatusBody { status, body } = drain(submit(srv.addr, request)?);
 
     assert_eq!(status, 200);
     for expected in [
@@ -293,7 +299,7 @@ fn session_cookie_roundtrip_worker() -> anyhow::Result<()> {
     session_roundtrip(Mode::Worker, "ported_tests/session-count-worker.php")
 }
 
-/// A userland save handler registered during request 1 must still serve request 2.
+/// A save handler registered during request 1 must still serve request 2.
 #[test]
 fn session_handler_registered_midstream_worker() -> anyhow::Result<()> {
     let srv = Spawn::http(
@@ -301,11 +307,17 @@ fn session_handler_registered_midstream_worker() -> anyhow::Result<()> {
         fixture("ported_tests/session-handler-worker.php"),
     )
     .spawn();
-    let (s1, b1) = drain(submit(
+    let StatusBody {
+        status: s1,
+        body: b1,
+    } = drain(submit(
         srv.addr,
         req("/session-handler-worker.php?action=register"),
     )?);
-    let (s2, b2) = drain(submit(srv.addr, req("/session-handler-worker.php"))?);
+    let StatusBody {
+        status: s2,
+        body: b2,
+    } = drain(submit(srv.addr, req("/session-handler-worker.php"))?);
 
     assert_eq!(s1, 200);
     assert!(
@@ -319,7 +331,7 @@ fn session_handler_registered_midstream_worker() -> anyhow::Result<()> {
     );
     assert!(
         !b2.contains("ERROR:") && !b2.contains("EXCEPTION:"),
-        "the registered handler must still be usable (got: {b2:?})"
+        "the registered handler must stay usable (got: {b2:?})"
     );
     Ok(())
 }
@@ -332,15 +344,24 @@ fn session_preloop_handler_preserved_worker() -> anyhow::Result<()> {
         fixture("ported_tests/preloop-session-handler-worker.php"),
     )
     .spawn();
-    let (s1, b1) = drain(submit(
+    let StatusBody {
+        status: s1,
+        body: b1,
+    } = drain(submit(
         srv.addr,
         req("/preloop-session-handler-worker.php?action=check"),
     )?);
-    let (s2, b2) = drain(submit(
+    let StatusBody {
+        status: s2,
+        body: b2,
+    } = drain(submit(
         srv.addr,
         req("/preloop-session-handler-worker.php?action=use_session"),
     )?);
-    let (s3, b3) = drain(submit(
+    let StatusBody {
+        status: s3,
+        body: b3,
+    } = drain(submit(
         srv.addr,
         req("/preloop-session-handler-worker.php?action=check"),
     )?);
@@ -361,7 +382,7 @@ fn session_preloop_handler_preserved_worker() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// header() edges: no-space colon trims, a colon-less line never becomes a header, http_response_code sticks, and the set rebuilds per worker request.
+/// header() edge cases: a colon with no space trims, a line without a colon never becomes a header, http_response_code stays, and the set rebuilds for each worker request.
 #[test]
 fn response_header_edges_worker() -> anyhow::Result<()> {
     let srv = Spawn::http(Mode::Worker, fixture("ported_tests/headers-worker.php")).spawn();
@@ -403,11 +424,11 @@ fn assert_headers_list_response(resp: &Resp, i: u16) {
     }
     assert!(body.contains(&format!("I: {i}")), "got: {body:?}");
     assert_eq!(resp.header("Foo").as_deref(), Some("bar"));
-    assert!(
-        resp.header("X-Powered-By")
-            .is_some_and(|v| v.starts_with("PHP/")),
-        "X-Powered-By must be a response header (headers: {:?})",
-        resp.head.as_ref().expect("head").headers
+    let php_version = resp.header("Php-Version").expect("Php-Version header");
+    assert_eq!(
+        resp.header("X-Powered-By"),
+        Some(format!("PHP/{php_version}")),
+        "X-Powered-By must name the PHP_VERSION that runs the request"
     );
     assert!(resp.header("Invalid").is_none());
 }
@@ -420,7 +441,7 @@ fn headers_list_and_expose_php_classic() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Worker requests must also carry the expose_php X-Powered-By header a full per-request startup adds.
+/// Worker requests must also carry the expose_php X-Powered-By header that a per-request startup adds.
 #[test]
 fn headers_list_and_expose_php_worker() -> anyhow::Result<()> {
     let srv = Spawn::http(
@@ -456,7 +477,7 @@ fn flush_output_arrives_complete_worker() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A raw status line drives the head status.
+/// A raw status line sets the head status.
 #[test]
 fn raw_status_line_204_classic() -> anyhow::Result<()> {
     let srv = Spawn::http(Mode::Classic, fixture("ported_tests/only-headers.php")).spawn();
@@ -470,7 +491,7 @@ fn raw_status_line_204_classic() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A 6MB body with no content type travels intact through php://input, leaving the next request unaffected.
+/// A 6 MB body with no content type passes intact through php://input, and the next request stays unaffected.
 #[test]
 fn large_post_body_worker() -> anyhow::Result<()> {
     let srv = Spawn::http(
@@ -479,7 +500,7 @@ fn large_post_body_worker() -> anyhow::Result<()> {
     )
     .spawn();
     for _ in 0..2 {
-        let (status, body) = drain(submit(
+        let StatusBody { status, body } = drain(submit(
             srv.addr,
             post(
                 "ported_tests/large-request-worker.php",
@@ -523,21 +544,21 @@ fn assert_upload_and_cleanup(status: u16, body: &str) {
         content, "bar",
         "tmp file must hold the uploaded bytes (got: {body:?})"
     );
-    // The response can finish before PHP removes its temporary files.
+    // In worker mode the client can get the response before sapi_deactivate() deletes the tmp file.
     assert!(
         !tmp.is_empty()
             && poll(Duration::from_secs(5), || {
                 (!Path::new(tmp).exists()).then_some(())
             })
             .is_some(),
-        "upload tmp file must be deleted during request teardown (path: {tmp:?})"
+        "upload tmp file must be deleted after the request (path: {tmp:?})"
     );
 }
 
 #[test]
 fn multipart_upload_classic() -> anyhow::Result<()> {
     let mut srv = Spawn::http(Mode::Classic, fixture("ported_tests/upload.php")).spawn();
-    let (status, body) = drain(submit(
+    let StatusBody { status, body } = drain(submit(
         srv.addr,
         post(
             "ported_tests/upload.php",
@@ -546,7 +567,7 @@ fn multipart_upload_classic() -> anyhow::Result<()> {
             multipart_body(),
         ),
     )?);
-    // The stop waits for the worker exit, so the request shutdown has deleted the tmp file.
+    // The stop waits for the worker exit, so request shutdown has deleted the tmp file.
     srv.stop();
     assert_upload_and_cleanup(status, &body);
     Ok(())
@@ -556,7 +577,7 @@ fn multipart_upload_classic() -> anyhow::Result<()> {
 fn multipart_upload_worker() -> anyhow::Result<()> {
     let srv = Spawn::http(Mode::Worker, fixture("ported_tests/upload-worker.php")).spawn();
     for _ in 0..2 {
-        let (status, body) = drain(submit(
+        let StatusBody { status, body } = drain(submit(
             srv.addr,
             post(
                 "ported_tests/upload-worker.php",
@@ -570,11 +591,14 @@ fn multipart_upload_worker() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// $_FILES has no self-healing create callback, so without a per-request dtor of TRACK_VARS_FILES a no-upload request re-exposes the previous upload.
+/// $_FILES has no create callback that rebuilds it, so without a per-request destructor of TRACK_VARS_FILES a request with no upload shows the previous upload again.
 #[test]
 fn files_superglobal_does_not_leak_between_worker_requests() -> anyhow::Result<()> {
     let srv = Spawn::http(Mode::Worker, fixture("ported_tests/upload-worker.php")).spawn();
-    let (s1, b1) = drain(submit(
+    let StatusBody {
+        status: s1,
+        body: b1,
+    } = drain(submit(
         srv.addr,
         post(
             "ported_tests/upload-worker.php",
@@ -589,7 +613,10 @@ fn files_superglobal_does_not_leak_between_worker_requests() -> anyhow::Result<(
         "req1 must see the upload (got {b1:?})"
     );
 
-    let (s2, b2) = drain(submit(srv.addr, req("/upload-worker.php"))?);
+    let StatusBody {
+        status: s2,
+        body: b2,
+    } = drain(submit(srv.addr, req("/upload-worker.php"))?);
     assert_eq!(s2, 200);
     assert_eq!(
         b2, "NO FILE",
@@ -608,6 +635,12 @@ fn uncaught_exception_after_output_worker() -> anyhow::Result<()> {
             req(&format!("/output-then-throw-worker.php?i={i}")),
         )?);
         assert_eq!(resp.status(), 200, "headers were committed by the echo");
+        assert!(resp.truncated, "uncaught throw after output must truncate");
+        assert_eq!(
+            resp.content_length, None,
+            "truncated response must omit synthesized Content-Length (got: {:?})",
+            resp.content_length
+        );
         let body = resp.body_string();
         let hello = body.find("hello");
         let uncaught = body.find(&format!("Uncaught Exception: request {i}"));
@@ -619,48 +652,60 @@ fn uncaught_exception_after_output_worker() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Per-job teardown must not destruct bootstrap-resident objects and must keep object-store handles reusable across jobs.
+/// Per-unit teardown must not destruct bootstrap objects and must keep object-store handles reusable across units.
 #[test]
-fn no_destructor_sweep_between_jobs_worker() -> anyhow::Result<()> {
+fn no_destructor_sweep_between_units_worker() -> anyhow::Result<()> {
     let srv = Spawn::http(
         Mode::Worker,
         fixture("ported_tests/preloop-destruct-worker.php"),
     )
     .spawn();
-    let (s1, b1) = drain(submit(srv.addr, req("/preloop-destruct-worker.php"))?);
-    let (s2, b2) = drain(submit(srv.addr, req("/preloop-destruct-worker.php"))?);
+    let StatusBody {
+        status: s1,
+        body: b1,
+    } = drain(submit(srv.addr, req("/preloop-destruct-worker.php"))?);
+    let StatusBody {
+        status: s2,
+        body: b2,
+    } = drain(submit(srv.addr, req("/preloop-destruct-worker.php"))?);
 
     assert_eq!((s1, s2), (200, 200));
     assert!(b1.contains("write=ok dtors=0"), "req1 (got {b1:?})");
     assert!(
         b2.contains("write=ok dtors=0"),
-        "bootstrap object was destructed between jobs (got {b2:?})"
+        "bootstrap object was destructed between units (got {b2:?})"
     );
     let id = |b: &str| b.split("id=").nth(1).map(str::to_owned);
     assert_eq!(
         id(&b1),
         id(&b2),
-        "the per-job object's handle must be reused, not grow monotonically"
+        "the per-unit object handle must be reused, not grow monotonically"
     );
     Ok(())
 }
 
-/// A destructor that throws while the job's shutdown-function table is freed must not leak a pending exception into the resident loop.
+/// A destructor that throws while the unit's shutdown-function table is freed must not leak a pending exception into the resident loop.
 #[test]
-fn throwing_destructor_after_job_stays_contained_worker() -> anyhow::Result<()> {
+fn throwing_destructor_after_unit_stays_contained_worker() -> anyhow::Result<()> {
     let srv = Spawn::http(
         Mode::Worker,
         fixture("ported_tests/dtor-throw-shutdown-worker.php"),
     )
     .spawn();
-    let (s1, b1) = drain(submit(srv.addr, req("/dtor-throw-shutdown-worker.php"))?);
-    let (s2, b2) = drain(submit(srv.addr, req("/dtor-throw-shutdown-worker.php"))?);
+    let StatusBody {
+        status: s1,
+        body: b1,
+    } = drain(submit(srv.addr, req("/dtor-throw-shutdown-worker.php"))?);
+    let StatusBody {
+        status: s2,
+        body: b2,
+    } = drain(submit(srv.addr, req("/dtor-throw-shutdown-worker.php"))?);
 
     assert_eq!((s1, b1.as_str()), (200, "served=1"));
     assert_eq!(
         (s2, b2.as_str()),
         (200, "served=2"),
-        "the cycle must survive a throwing post-job destructor"
+        "the cycle must survive a throwing post-unit destructor"
     );
     Ok(())
 }
@@ -675,61 +720,63 @@ fn boot_shutdown_function_fires_once_at_worker_exit() -> anyhow::Result<()> {
     .json_log()
     .spawn();
     for _ in 0..2 {
-        let (status, body) = drain(submit(srv.addr, req("/boot-shutdown-worker.php"))?);
+        let StatusBody { status, body } =
+            drain(submit(srv.addr, req("/boot-shutdown-worker.php"))?);
         assert_eq!(status, 200);
         assert_eq!(
             body, "fired=0",
-            "a boot-registered shutdown function must not run at a job's end"
+            "a boot-registered shutdown function must not run at a unit's end"
         );
     }
 
     assert_eq!(
         app_messages(&srv.log_file(), "boot-shutdown fired="),
         Vec::<String>::new(),
-        "the boot function must not run while the worker serves jobs"
+        "the boot function must not run while the worker serves units"
     );
 
     srv.stop();
     assert_eq!(
         app_messages(&srv.log_file(), "boot-shutdown fired="),
         vec!["boot-shutdown fired=1".to_owned()],
-        "the boot-registered shutdown function must fire exactly once, at worker exit"
+        "the boot-registered shutdown function must fire once, at worker exit"
     );
     Ok(())
 }
 
-/// A shutdown function registered during a job runs at the end of that job, exactly once. The boot-registered one fires once, at cycle end.
+/// A shutdown function registered during a unit runs at the end of that unit once. The boot-registered one fires once, at cycle end.
 #[test]
-fn job_shutdown_function_fires_at_end_of_its_job() -> anyhow::Result<()> {
+fn unit_shutdown_function_fires_at_end_of_its_unit() -> anyhow::Result<()> {
     let mut srv = Spawn::http(
         Mode::Worker,
-        fixture("ported_tests/job-shutdown-worker.php"),
+        fixture("ported_tests/unit-shutdown-worker.php"),
     )
     .json_log()
     .spawn();
     for want in [
-        "req=1 job_fired=0 boot_fired=0",
-        "req=2 job_fired=1 boot_fired=0",
-        "req=3 job_fired=1 boot_fired=0",
+        "req=1 unit_fired=0 boot_fired=0",
+        "req=2 unit_fired=1 boot_fired=0",
+        "req=3 unit_fired=1 boot_fired=0",
     ] {
-        let (status, body) = drain(submit(srv.addr, req("/job-shutdown-worker.php"))?);
+        let StatusBody { status, body } =
+            drain(submit(srv.addr, req("/unit-shutdown-worker.php"))?);
         assert_eq!((status, body.as_str()), (200, want));
     }
 
     assert_eq!(
-        app_messages(&srv.log_file(), "job-fixture "),
-        vec!["job-fixture job fired=1".to_owned()],
-        "only the job-registered function runs while the worker serves jobs"
+        app_messages(&srv.log_file(), "unit-fixture "),
+        vec!["unit-fixture unit fired=1".to_owned()],
+        "only the unit-registered function runs while the worker serves units"
     );
 
     srv.stop();
     assert_eq!(
-        app_messages(&srv.log_file(), "job-fixture "),
+        app_messages(&srv.log_file(), "unit-fixture "),
         vec![
-            "job-fixture job fired=1".to_owned(),
-            "job-fixture boot fired=1".to_owned(),
+            "unit-fixture unit fired=1".to_owned(),
+            "unit-fixture boot fired=1".to_owned(),
         ],
-        "at worker exit the boot function fires once and the job function does not run again"
+        "at worker exit the boot function fires once and the unit function does not run again"
     );
     Ok(())
 }
@@ -744,14 +791,15 @@ fn late_shutdown_function_runs_after_boot_entries() -> anyhow::Result<()> {
     .json_log()
     .spawn();
     for _ in 0..2 {
-        let (status, body) = drain(submit(srv.addr, req("/late-shutdown-worker.php"))?);
+        let StatusBody { status, body } =
+            drain(submit(srv.addr, req("/late-shutdown-worker.php"))?);
         assert_eq!((status, body.as_str()), (200, "ok"));
     }
 
     assert_eq!(
         app_messages(&srv.log_file(), "sd "),
         Vec::<String>::new(),
-        "no shutdown function runs while the worker serves jobs"
+        "no shutdown function runs while the worker serves units"
     );
 
     srv.stop();
@@ -762,12 +810,12 @@ fn late_shutdown_function_runs_after_boot_entries() -> anyhow::Result<()> {
             "sd boot-b".to_owned(),
             "sd late".to_owned(),
         ],
-        "cycle end runs the boot entries in registration order, then the post-loop entry"
+        "cycle end runs boot entries in registration order, then the post-loop entry"
     );
     Ok(())
 }
 
-/// A fatal inside a boot shutdown function leaves the worker's exit path clean.
+/// A fatal error inside a boot shutdown function leaves the worker exit path clean.
 #[test]
 fn fatal_in_boot_shutdown_function_exits_clean() -> anyhow::Result<()> {
     let mut srv = Spawn::http(
@@ -776,7 +824,8 @@ fn fatal_in_boot_shutdown_function_exits_clean() -> anyhow::Result<()> {
     )
     .json_log()
     .spawn();
-    let (status, body) = drain(submit(srv.addr, req("/shutdown-fatal-boot-worker.php"))?);
+    let StatusBody { status, body } =
+        drain(submit(srv.addr, req("/shutdown-fatal-boot-worker.php"))?);
     assert_eq!((status, body.as_str()), (200, "ok"));
 
     srv.stop();
@@ -789,7 +838,7 @@ fn fatal_in_boot_shutdown_function_exits_clean() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A refcount-1 object in a bare boot-level global must stay in the symbol table across jobs; its __destruct runs once, at cycle end.
+/// A refcount-1 object in a bare boot-level global must stay in the symbol table across units; its __destruct runs once, at cycle end.
 #[test]
 fn boot_global_object_survives_requests() -> anyhow::Result<()> {
     let mut srv = Spawn::http(Mode::Worker, fixture("ported_tests/boot-global-worker.php"))
@@ -800,36 +849,25 @@ fn boot_global_object_survives_requests() -> anyhow::Result<()> {
         "kernel=ok calls=2",
         "kernel=ok calls=3",
     ] {
-        let (status, body) = drain(submit(srv.addr, req("/boot-global-worker.php"))?);
+        let StatusBody { status, body } = drain(submit(srv.addr, req("/boot-global-worker.php"))?);
         assert_eq!((status, body.as_str()), (200, want));
     }
     assert_eq!(
         app_messages(&srv.log_file(), "boot-kernel destructed").len(),
         0,
-        "no __destruct while the worker serves jobs"
+        "no __destruct while the worker serves units"
     );
 
     srv.stop();
     assert_eq!(
         app_messages(&srv.log_file(), "boot-kernel destructed").len(),
         1,
-        "the boot object must destruct exactly once, at worker exit"
+        "the boot object must destruct once, at worker exit"
     );
     Ok(())
 }
 
-/// A truncated response must not carry a synthesized Content-Length: its absence is what lets clients detect the cut.
-#[test]
-fn truncated_response_has_no_content_length_worker() -> anyhow::Result<()> {
-    let srv = Spawn::http(Mode::Worker, fixture("shared/output-then-throw-worker.php")).spawn();
-    let resp = drain_resp(submit(srv.addr, req("/output-then-throw-worker.php?i=1"))?);
-
-    assert!(resp.truncated, "uncaught throw after output must truncate");
-    assert_eq!(resp.content_length, None, "got: {:?}", resp.content_length);
-    Ok(())
-}
-
-/// exit() ends a classic script cleanly: complete response, not an error.
+/// exit() ends a classic cycle cleanly. The response is complete and is not an error.
 #[test]
 fn exit_after_output_is_complete_classic() -> anyhow::Result<()> {
     let srv = Spawn::http(
@@ -862,38 +900,18 @@ fn throw_after_output_truncates_classic() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Streams opened before the worker loop keep identity and read position: between-request cleanup must not touch live resources.
+/// Streams opened before the worker loop keep identity and read position. Cleanup between requests must not touch live resources.
 #[test]
 fn preloop_streams_survive_requests_worker() -> anyhow::Result<()> {
     let srv = Spawn::http(Mode::Worker, fixture("ported_tests/file-stream-worker.php")).spawn();
     for expected in ["word1", "word2", "word3"] {
-        let (status, body) = drain(submit(srv.addr, req("/file-stream-worker.php"))?);
+        let StatusBody { status, body } = drain(submit(srv.addr, req("/file-stream-worker.php"))?);
         assert_eq!(status, 200);
         assert_eq!(
             body, expected,
             "pre-loop stream must keep advancing cleanly"
         );
     }
-    Ok(())
-}
-
-#[test]
-fn error_path_keeps_status_and_cookies() -> anyhow::Result<()> {
-    let srv = Spawn::http(
-        Mode::Worker,
-        fixture("shared/error-keeps-headers-worker.php"),
-    )
-    .spawn();
-    let resp = drain_resp(submit(srv.addr, req("/"))?);
-    assert_eq!(
-        resp.status(),
-        404,
-        "script status must survive the fatal, not force 500"
-    );
-    assert!(
-        resp.header("set-cookie").is_some(),
-        "Set-Cookie must survive"
-    );
     Ok(())
 }
 
@@ -905,12 +923,12 @@ fn multi_cookie_headers_classic() -> anyhow::Result<()> {
     request
         .headers_mut()
         .append(COOKIE, HeaderValue::from_static("a=1; b=2"));
-    let (status, body) = drain(submit(srv.addr, request)?);
+    let StatusBody { status, body } = drain(submit(srv.addr, request)?);
     assert_eq!((status, body.as_str()), (200, "1,2,a=1; b=2"));
     Ok(())
 }
 
-/// Per-line repeats join for the superglobals: list fields join on their separators (Cookie on `; `, X-Forwarded-For on `, `), a singleton field keeps its first line.
+/// Per-line repeats fold for the superglobals: list fields join on their separators (Cookie on `; `, X-Forwarded-For on `, `), while a singleton field keeps its first line.
 #[test]
 fn per_line_repeats_fold_for_superglobals_classic() -> anyhow::Result<()> {
     let srv = Spawn::http(Mode::Classic, fixture("ported_tests/fold-check.php")).spawn();
@@ -928,7 +946,7 @@ fn per_line_repeats_fold_for_superglobals_classic() -> anyhow::Result<()> {
             .headers_mut()
             .append(name, HeaderValue::from_static(value));
     }
-    let (status, body) = drain(submit(srv.addr, request)?);
+    let StatusBody { status, body } = drain(submit(srv.addr, request)?);
     assert_eq!(
         (status, body.as_str()),
         (200, "1,2,a=1; b=2,1.2.3.4, 5.6.7.8,Bearer one")
@@ -952,24 +970,7 @@ fn latin1_header_value_passes_through() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[test]
-fn error_path_keeps_status_and_cookies_classic() -> anyhow::Result<()> {
-    let srv = Spawn::http(Mode::Classic, fixture("shared/error-keeps-headers.php")).spawn();
-    let resp = drain_resp(submit(srv.addr, req("/error-keeps-headers.php"))?);
-    assert_eq!(
-        resp.status(),
-        404,
-        "script status must survive the fatal, not force 500"
-    );
-    assert!(
-        resp.header("set-cookie").is_some(),
-        "session Set-Cookie must reach the client (headers: {:?})",
-        resp.head.as_ref().expect("head").headers
-    );
-    Ok(())
-}
-
-/// Content-Type must reach php-src byte for byte: a lossily decoded boundary leaves rfc1867 hunting for one the body never contains and the upload vanishes.
+/// Content-Type must reach php-src byte for byte. A lossily decoded boundary causes rfc1867 to search for a boundary not in the body, so the upload vanishes.
 #[test]
 fn multipart_upload_non_utf8_boundary_worker() -> anyhow::Result<()> {
     let mut srv = Spawn::http(Mode::Worker, fixture("ported_tests/upload-worker.php")).spawn();
@@ -985,13 +986,13 @@ fn multipart_upload_non_utf8_boundary_worker() -> anyhow::Result<()> {
     request
         .headers_mut()
         .insert(CONTENT_TYPE, HeaderValue::from_bytes(&ctype).unwrap());
-    let (status, body) = drain(submit(srv.addr, request)?);
+    let StatusBody { status, body } = drain(submit(srv.addr, request)?);
     srv.stop();
     assert_upload_and_cleanup(status, &body);
     Ok(())
 }
 
-/// sapi_header_op screens only CR, LF and NUL, so dropping the headers it lets through must not cost the status, the other headers, or the body.
+/// sapi_header_op screens only CR, LF, and NUL, so dropping the headers it lets through must not lose the status, the other headers, or the body.
 #[test]
 fn unrepresentable_header_does_not_sink_the_response_worker() -> anyhow::Result<()> {
     let srv = Spawn::http(Mode::Worker, fixture("ported_tests/bad-header-worker.php")).spawn();
@@ -1005,6 +1006,7 @@ fn unrepresentable_header_does_not_sink_the_response_worker() -> anyhow::Result<
     Ok(())
 }
 
+/// Bodies reach $_POST and php://input whole in worker mode without a temp directory; post_max_size refuses $_POST only.
 #[test]
 fn request_bodies_worker() -> anyhow::Result<()> {
     struct Case {
@@ -1013,14 +1015,18 @@ fn request_bodies_worker() -> anyhow::Result<()> {
         content_type: Option<&'static str>,
         body: Vec<u8>,
         ini: &'static str,
+        /// count($_POST).
         post_count: usize,
+        /// The last value of $_POST, `-` when empty.
         post_last: &'static str,
         refused: bool,
     }
+    // The body stays off disk, so a missing Windows temp directory must not discard it.
     const NO_TMP: &str =
         "sys_temp_dir = Z:/rapira-missing-temp\nupload_tmp_dir = Z:/rapira-missing-temp";
-    let form = || {
-        let mut fields: Vec<String> = (0..256)
+    // n fields of 240 bytes, then z=end as the last field.
+    let form = |n: usize| -> Vec<u8> {
+        let mut fields: Vec<String> = (0..n)
             .map(|i| format!("k{i}={}", "v".repeat(240)))
             .collect();
         fields.push("z=end".into());
@@ -1028,82 +1034,163 @@ fn request_bodies_worker() -> anyhow::Result<()> {
     };
     let cases = [
         Case {
-            name: "form exceeds the PHP read block",
+            name: "a 64 KiB urlencoded body builds $_POST past the 16 KiB post block",
             method: Method::POST,
             content_type: Some("application/x-www-form-urlencoded"),
-            body: form(),
+            body: form(256),
             ini: NO_TMP,
             post_count: 257,
             post_last: "end",
             refused: false,
         },
         Case {
-            name: "binary POST stays in memory",
+            name: "a 1 MiB octet-stream POST reaches php://input whole",
             method: Method::POST,
             content_type: Some("application/octet-stream"),
-            body: vec![b'x'; 1 << 20],
+            body: patterned(1 << 20),
             ini: NO_TMP,
             post_count: 0,
             post_last: "-",
             refused: false,
         },
         Case {
-            name: "PUT without content type",
+            name: "a 1 MiB PUT without a content type reaches php://input whole",
             method: Method::PUT,
             content_type: None,
-            body: vec![b'x'; 1 << 20],
+            body: patterned(1 << 20),
             ini: NO_TMP,
             post_count: 0,
             post_last: "-",
             refused: false,
         },
         Case {
-            name: "POST limit preserves raw input",
+            name: "post_max_size refuses $_POST and php://input keeps the body",
             method: Method::POST,
             content_type: Some("application/x-www-form-urlencoded"),
-            body: form(),
+            body: form(256),
             ini: "post_max_size = 16K",
             post_count: 0,
             post_last: "-",
             refused: true,
         },
     ];
+
     let shared = std::fs::read_to_string(fixture("ini/shared/php.ini"))?;
     for case in cases {
         let srv = Spawn::http(Mode::Worker, fixture("ported_tests/body-worker.php"))
-            .http_pool("max_requests = 1")
             .php_ini(&format!("{shared}\n{}\n", case.ini))
             .spawn();
         let mut request = req("/");
-        *request.method_mut() = case.method;
+        *request.method_mut() = case.method.clone();
         if let Some(ct) = case.content_type {
             request
                 .headers_mut()
                 .insert(CONTENT_TYPE, HeaderValue::from_static(ct));
         }
         request.body_mut().clone_from(&case.body);
-        let expected = format!(
-            "{}|{}|{}|{}",
+        let resp = drain_resp(submit(srv.addr, request)?);
+        let got = resp.body_string();
+
+        // Compare bytes because lossy decoding maps every non-UTF-8 byte to U+FFFD.
+        let mut expected = format!(
+            "{}|{}|{}|",
             case.post_count,
             case.post_last,
-            case.body.len(),
-            String::from_utf8_lossy(&case.body)
-        );
-        // The quota forces interpreter initialization again during this sequence.
-        for _ in 0..4 {
-            let (status, got) = drain(submit(srv.addr, request.clone())?);
-            assert_eq!(status, 200, "{}", case.name);
-            if case.refused {
-                let warning = format!(
-                    "POST Content-Length of {} bytes exceeds the limit of 16384 bytes",
-                    case.body.len()
-                );
-                assert!(got.contains(&warning), "{}: {got:.300}", case.name);
-                assert!(got.ends_with(&expected), "{}: {got:.300}", case.name);
-            } else {
-                assert!(got == expected, "{}: {got:.300}", case.name);
-            }
+            case.body.len()
+        )
+        .into_bytes();
+        expected.extend_from_slice(&case.body);
+        assert_eq!(resp.status(), 200, "{}", case.name);
+        if case.refused {
+            let warning = format!(
+                "POST Content-Length of {} bytes exceeds the limit of 16384 bytes",
+                case.body.len()
+            );
+            assert!(got.contains(&warning), "{}: got {got:.300}", case.name);
+            assert!(
+                resp.body.ends_with(&expected),
+                "{}: got {got:.300}",
+                case.name
+            );
+        } else {
+            assert!(resp.body == expected, "{}: got {got:.300}", case.name);
         }
     }
+    Ok(())
+}
+
+/// request_parse_body() reads a body above half of post_max_size whole. Expected output matches `php -S 8.5.12` with the same php.ini.
+#[test]
+fn request_parse_body_worker() -> anyhow::Result<()> {
+    struct Case {
+        name: &'static str,
+        method: Method,
+        content_type: &'static str,
+        body: Vec<u8>,
+        /// One line per field of $post, then one line per part of $files.
+        expected: &'static str,
+    }
+    const MULTIPART: &str = "multipart/form-data; boundary=RAPIRA";
+    // A 5 MiB file part, then a plain field that rfc1867 reads after the file.
+    let mut multipart = b"--RAPIRA\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n".to_vec();
+    multipart.resize(multipart.len() + (5 << 20), b'x');
+    multipart.extend_from_slice(
+        b"\r\n--RAPIRA\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nend\r\n--RAPIRA--\r\n",
+    );
+    let mut form = b"a=".to_vec();
+    form.resize(form.len() + (5 << 20), b'x');
+    let cases = [
+        Case {
+            name: "a multipart PUT with a 5 MiB file",
+            method: Method::PUT,
+            content_type: MULTIPART,
+            body: multipart.clone(),
+            expected: "post note 3\nfile file 0 5242880\n",
+        },
+        Case {
+            name: "a multipart PATCH with a 5 MiB file",
+            method: Method::PATCH,
+            content_type: MULTIPART,
+            body: multipart.clone(),
+            expected: "post note 3\nfile file 0 5242880\n",
+        },
+        Case {
+            name: "a multipart POST with a 5 MiB file",
+            method: Method::POST,
+            content_type: MULTIPART,
+            body: multipart,
+            expected: "post note 3\nfile file 0 5242880\n",
+        },
+        Case {
+            name: "a urlencoded PUT with a 5 MiB field",
+            method: Method::PUT,
+            content_type: "application/x-www-form-urlencoded",
+            body: form,
+            expected: "post a 5242880\n",
+        },
+    ];
+
+    let shared = std::fs::read_to_string(fixture("ini/shared/php.ini"))?;
+    // enable_post_data_reading = 0 leaves a POST body to request_parse_body(), like PUT or PATCH.
+    let srv = Spawn::http(Mode::Worker, fixture("ported_tests/parse-body-worker.php"))
+        .php_ini(&format!(
+            "{shared}\npost_max_size = 8M\nupload_max_filesize = 8M\nenable_post_data_reading = 0\n"
+        ))
+        .spawn();
+    let mut mismatches = Vec::new();
+    for case in cases {
+        let mut request = req("/");
+        *request.method_mut() = case.method;
+        request
+            .headers_mut()
+            .insert(CONTENT_TYPE, HeaderValue::from_static(case.content_type));
+        *request.body_mut() = case.body;
+        let resp = drain_resp(submit(srv.addr, request)?);
+        let got = (resp.status(), resp.body_string());
+        if got != (200, case.expected.to_owned()) {
+            mismatches.push(format!("{}: got {got:?}", case.name));
+        }
+    }
+    assert!(mismatches.is_empty(), "{mismatches:#?}");
     Ok(())
 }

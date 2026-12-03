@@ -1,97 +1,51 @@
-pub(crate) use std::{
-    cell::Cell,
-    ffi::{c_char, c_int},
-    path::Path,
-    time::Duration,
-};
-use std::{net::SocketAddr, sync::OnceLock};
+use std::{ffi::c_char, fmt::NumBuffer, io::Write, net::IpAddr, sync::OnceLock};
 
-pub(crate) use crate::work::{DispatcherClasses, Held, release};
-pub(crate) use crate::{
-    IS_NULL, RAPIRA_MODE_DISPATCHER, add_assoc_zval_ex,
-    callbacks::guard,
-    object_init_ex, rapira_array_init, rapira_ce_closed_exception, rapira_ce_inet_address,
-    rapira_ce_no_dispatcher_error, rapira_ce_timeout_exception, rapira_dispatcher_info_obj,
-    rapira_receive_timed, rapira_receive_untimed,
-    scoreboard::{Event, sb_update},
-    start::{Pulled, pending_depth, pull_unit_try, pull_unit_wait},
-    zend, zval, zval_add_ref, zval_ptr_dtor,
+pub use crate::context::Permanent;
+use crate::{
+    add_assoc_zval_ex, object_init_ex, rapira_array_init, rapira_ce_inet_address, types::Addr,
+    zend, zend_hash_update, zval,
 };
 
-mod receive;
-pub(crate) use receive::forget_dispatcher;
-
-thread_local! {
-    /// The dispatcher classes of the plugin this PHP thread serves; None outside dispatcher mode.
-    static CLASSES: Cell<Option<DispatcherClasses>> = const { Cell::new(None) };
+/// Returns the cycle count of this PHP thread so plugins detect worker recycles.
+pub fn cycle() -> u64 {
+    crate::worker::current_cycle()
 }
 
-pub(crate) fn set_classes(classes: DispatcherClasses) {
-    CLASSES.set(Some(classes));
-}
-
-fn classes() -> DispatcherClasses {
-    CLASSES
-        .get()
-        .expect("a dispatcher-mode worker started with no DispatcherClasses")
-}
-
-thread_local! {
-    pub(crate) static UNIT: Cell<Option<*mut dyn Held>> = const { Cell::new(None) };
-    pub(crate) static CLOSED_SEEN: Cell<bool> = const { Cell::new(false) };
-    pub(crate) static RECEIVED: Cell<bool> = const { Cell::new(false) };
-}
-
-/// Clears the cycle slot if it still points at `ptr`.
-pub(crate) fn forget_held(ptr: *const ()) {
-    if UNIT.get().is_some_and(|u| std::ptr::addr_eq(u, ptr)) {
-        UNIT.set(None);
-    }
-}
-
-pub(crate) fn cycle_reset() {
-    reclaim_current();
-    UNIT.set(None);
-    CLOSED_SEEN.set(false);
-    RECEIVED.set(false);
-    // RSHUTDOWN can bail out after PHP frees the cached object.
-    receive::DISPATCHER.set(None);
-}
-
-/// Reclaim a unit free_obj never saw (shutdown bailout / allocation bailout).
-pub(crate) fn reclaim_current() {
-    if let Some(ptr) = UNIT.get() {
-        // SAFETY: the pointer came from Box::into_raw in receive, and rapira_rs_exchange_drop clears the unit before it reclaims.
-        drop(unsafe { release(ptr) });
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct AddrOwned {
-    pub ip: String,
-    pub port: u16,
-}
-
-pub fn path_bytes(p: &Path) -> Vec<u8> {
-    p.to_string_lossy().as_bytes().to_vec()
-}
-
-impl AddrOwned {
-    pub fn new(a: &SocketAddr) -> Self {
-        Self {
-            ip: a.ip().to_string(),
-            port: a.port(),
+/// Writes the `Display` string of `ip` into `buf` and returns it as `&str`.
+pub fn ip_text(ip: IpAddr, buf: &mut [u8; 39]) -> &str {
+    let len = match ip {
+        IpAddr::V4(v4) => {
+            let mut len = 0;
+            for (i, octet) in v4.octets().into_iter().enumerate() {
+                if i > 0 {
+                    buf[len] = b'.';
+                    len += 1;
+                }
+                let mut digits = NumBuffer::new();
+                let digits = octet.format_into(&mut digits).as_bytes();
+                buf[len..len + digits.len()].copy_from_slice(digits);
+                len += digits.len();
+            }
+            len
         }
-    }
+        IpAddr::V6(v6) => {
+            let mut rest = &mut buf[..];
+            write!(rest, "{v6}").expect("39 bytes hold the Display of an Ipv6Addr");
+            let free = rest.len();
+            buf.len() - free
+        }
+    };
+    std::str::from_utf8(&buf[..len]).expect("an IP text is ASCII")
 }
 
-/// add_assoc_zval_ex moves the list ref in: the hash-update family never addrefs.
+/// Inserts a list of header values under `name`, using `perm` when pre-interned.
 /// # Safety
-/// `dst` a live array; engine active on this thread.
-pub unsafe fn add_list<'v>(
+/// `dst` is a live array, and the engine is active on this thread.
+#[inline]
+pub unsafe fn add_list_with<'v>(
     dst: *mut zval,
-    key: *const c_char,
-    key_len: usize,
+    name: &str,
+    perm: Option<Permanent>,
     values: impl Iterator<Item = &'v [u8]>,
 ) {
     unsafe {
@@ -100,13 +54,23 @@ pub unsafe fn add_list<'v>(
         for v in values {
             crate::add_next_index_stringl(&mut list, zend::ptr_or_empty(v), v.len());
         }
-        add_assoc_zval_ex(dst, key, key_len, &mut list);
+        if let Some(perm) = perm {
+            zend_hash_update((*dst).value.arr, perm.as_ptr(), &mut list);
+        } else {
+            add_assoc_zval_ex(dst, header_key(name), name.len(), &mut list);
+        }
     }
 }
 
-/// The key pointer of a header name for add_assoc_zval_ex.
-/// The symtable prefilter in add_assoc_zval_ex reads the byte after a leading `-`. For the name "-" that byte is past the name, so a NUL-terminated copy replaces it.
-pub fn header_key(name: &str) -> *const c_char {
+/// Inserts a list of header values under `name`.
+/// # Safety
+/// `dst` is a live array, and the engine is active on this thread.
+pub unsafe fn add_list<'v>(dst: *mut zval, name: &str, values: impl Iterator<Item = &'v [u8]>) {
+    unsafe { add_list_with(dst, name, None, values) }
+}
+
+/// Returns the key pointer for `add_assoc_zval_ex`, handling the one-byte "-" prefilter case.
+fn header_key(name: &str) -> *const c_char {
     if name == "-" {
         c"-".as_ptr()
     } else {
@@ -114,32 +78,85 @@ pub fn header_key(name: &str) -> *const c_char {
     }
 }
 
-/// Slot offsets of `InetAddress` (ip, port); the class is fixed after MINIT.
+/// Slot offsets of `InetAddress` (`ip`, `port`); classes are fixed after MINIT.
 static INET_SLOTS: OnceLock<[u32; 2]> = OnceLock::new();
 
+/// Populates `dst` with a `Rapira\InetAddress` instance for `addr`.
 /// # Safety
-/// `dst` writable; engine active on this thread.
-pub unsafe fn build_address(dst: *mut zval, addr: &AddrOwned) {
-    let AddrOwned { ip, port } = addr;
+/// `dst` is writable, and the engine is active on this thread.
+pub unsafe fn build_address(dst: *mut zval, addr: &Addr) {
     unsafe {
+        let mut buf = [0; _];
+        let ip = ip_text(addr.ip(), &mut buf);
         let ce = rapira_ce_inet_address;
         let [ip_slot, port_slot] =
             *INET_SLOTS.get_or_init(|| [c"ip", c"port"].map(|n| zend::prop_offset(ce, n)));
         let _ = object_init_ex(dst, ce);
         let o = (*dst).value.obj;
         zend::slot_stringl(o, ip_slot, ip.as_bytes());
-        zend::slot_long(o, port_slot, i64::from(*port));
+        zend::slot_long(o, port_slot, i64::from(addr.port()));
     }
 }
 
-/// `fn $name(obj) -> *mut $t` recovers the enclosing C struct: the C fields sit before `std` (the layouts in rapira_sapi.h and the plugin headers).
-#[macro_export]
-macro_rules! container_of {
-    ($vis:vis $name:ident, $t:ty) => {
-        $vis unsafe fn $name(obj: *mut $crate::zend_object) -> *mut $t {
-            unsafe { obj.byte_sub(std::mem::offset_of!($t, std)).cast() }
-        }
-    };
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{SocketAddr, SocketAddrV6};
 
-container_of!(info_from, rapira_dispatcher_info_obj);
+    #[test]
+    fn ip_text_is_the_display_of_the_ip() {
+        struct Case {
+            name: &'static str,
+            addr: SocketAddr,
+            want: &'static str,
+        }
+        let v6 = |segments: [u16; 8], scope| {
+            SocketAddr::V6(SocketAddrV6::new(segments.into(), 0, 0, scope))
+        };
+        let cases = [
+            Case {
+                name: "ipv4 client",
+                addr: ([10, 0, 0, 1], 5000).into(),
+                want: "10.0.0.1",
+            },
+            Case {
+                name: "ipv4 zero address",
+                addr: ([0, 0, 0, 0], 0).into(),
+                want: "0.0.0.0",
+            },
+            Case {
+                name: "ipv4 octets of three and one digits",
+                addr: ([192, 168, 100, 9], 65535).into(),
+                want: "192.168.100.9",
+            },
+            Case {
+                name: "ipv4 loopback",
+                addr: ([127, 0, 0, 1], 0).into(),
+                want: "127.0.0.1",
+            },
+            Case {
+                name: "ipv6 with a compressed zero run",
+                addr: v6([0x2001, 0xdb8, 0, 0, 0, 0, 0, 1], 0),
+                want: "2001:db8::1",
+            },
+            Case {
+                name: "ipv6 scope id stays out of the ip",
+                addr: v6([0xfe80, 0, 0, 0, 0, 0, 0, 1], 3),
+                want: "fe80::1",
+            },
+            Case {
+                name: "ipv4-mapped ipv6",
+                addr: v6([0, 0, 0, 0, 0, 0xffff, 0x0102, 0x0304], 0),
+                want: "::ffff:1.2.3.4",
+            },
+            Case {
+                name: "longest ipv6 text fills the buffer",
+                addr: v6([0xffff; 8], 0),
+                want: "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            },
+        ];
+        for c in cases {
+            assert_eq!(ip_text(c.addr.ip(), &mut [0; _]), c.want, "{}", c.name);
+        }
+    }
+}

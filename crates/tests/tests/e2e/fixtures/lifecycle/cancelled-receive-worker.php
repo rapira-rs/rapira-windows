@@ -12,7 +12,8 @@ try {
         if ($ex->getRequest()->target === '/events') {
             $ex->writeHead(200, ['content-type' => ['text/event-stream']]);
             $ex->writeBody("data: connected\n\n", eos: false);
-            // Bounded, so a stuck test fails on the state assertion instead of a read timeout.
+            \Rapira\log('waiting for exchange cancellation');
+            // The wait has a limit, so a stuck test fails on the state assertion and not on a read timeout.
             $deadline = microtime(true) + 20;
             while (!$ex->isCancelled() && microtime(true) < $deadline) {
                 usleep(1_000);
@@ -25,7 +26,7 @@ try {
             }
             continue;
         }
-        $ex->writeBody(getmypid() . ":{$sequence}:{$result}");
+        $ex->writeBody("{$sequence}:{$result}");
     }
 } catch (ClosedException) {
 }

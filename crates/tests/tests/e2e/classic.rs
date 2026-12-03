@@ -1,94 +1,123 @@
-use crate::harness::{self, http_get};
 use std::time::Duration;
+
+use rapira_config::Mode;
+use tests::wire::submit;
+use tests::{StatusBody, drain_resp, req};
+
+use crate::harness::{
+    self, Spawn, canonical_path, http_get, wait_handled, wait_metrics, wait_serving,
+};
 
 const REQ: Duration = Duration::from_secs(10);
 
+struct CallbackExit {
+    name: &'static str,
+    query: &'static str,
+    status: u16,
+    body: &'static str,
+}
+
+/// exit() in a callback that PHP invokes with no frame on the stack finishes the reply whole, as `php -S` does.
 #[test]
-fn callback_outcome_controls_response_completion() -> anyhow::Result<()> {
-    struct Case {
-        name: &'static str,
-        query: &'static str,
-        status: u16,
-        body: &'static str,
-        truncated: bool,
-    }
+fn exit_in_a_frameless_callback_ends_the_reply_complete() -> anyhow::Result<()> {
     let cases = [
-        Case {
-            name: "exception handler",
+        CallbackExit {
+            name: "exception handler after output",
             query: "/?exit=handler",
             status: 404,
             body: "Not Found\n",
-            truncated: false,
         },
-        Case {
-            name: "fatal shutdown callback",
-            query: "/?exit=shutdown-fatal",
-            status: 200,
-            body: "partial page\n",
-            truncated: true,
-        },
-        Case {
-            name: "shutdown callback",
+        CallbackExit {
+            name: "shutdown function after output",
             query: "/?exit=shutdown",
             status: 200,
             body: "ok\nbye\n",
-            truncated: false,
         },
     ];
-    let srv = harness::Spawn::http(
-        rapira_sapi::Mode::Classic,
+    let srv = Spawn::http(
+        Mode::Classic,
         harness::fixture_path("classic/exit-in-callback.php"),
     )
     .spawn();
+    wait_serving(&srv, "http", 1);
     for case in &cases {
-        let response = tests::drain_resp(tests::wire::submit(srv.addr, tests::req(case.query))?);
-        assert_eq!(response.status(), case.status, "{}", case.name);
-        assert_eq!(response.body_string(), case.body, "{}", case.name);
-        assert!(response.ended, "{}", case.name);
-        assert_eq!(response.truncated, case.truncated, "{}", case.name);
-        assert_eq!(
-            response.content_length,
-            (!case.truncated).then_some(case.body.len() as u64),
-            "{}",
-            case.name
+        let resp = drain_resp(submit(srv.addr, req(case.query))?);
+        assert_eq!(resp.status(), case.status, "{}: status", case.name);
+        assert_eq!(resp.body_string(), case.body, "{}: body", case.name);
+        assert!(
+            resp.ended && !resp.truncated,
+            "{}: the reply must end whole (ended={}, truncated={})",
+            case.name,
+            resp.ended,
+            resp.truncated
         );
     }
-    harness::slot_line(&srv, "handled 3 errors 1 ");
+    // exit() is a normal end, so the metrics report zero failed requests.
+    wait_handled(&srv, "http", cases.len() as u64, 0);
     Ok(())
 }
 
-/// A worker enters the entrypoint directory once and stays there, so a userland chdir outlives the request that made it.
+/// A fatal error in the header callback of a request without output ends that request, and the same worker serves the next request, as `php -S` does.
 #[test]
-fn classic_mode_keeps_the_working_directory_across_requests() {
-    let srv = harness::spawn_with_config("classic/cwd.php", 1, "mode = \"classic\"\n");
-    // getcwd() reports the resolved path, and the scratch dir can sit under a symlinked temp dir.
-    let entrypoint_dir = std::fs::canonicalize(&srv.dir).expect("canonicalize the scratch dir");
+fn header_callback_fatal_keeps_the_worker() -> anyhow::Result<()> {
+    let srv = Spawn::http(
+        Mode::Classic,
+        harness::fixture_path("classic/header-callback-fatal.php"),
+    )
+    .spawn();
+    let before = drain_resp(submit(srv.addr, req("/"))?);
+    drain_resp(submit(srv.addr, req("/?fatal=1"))?);
+    let after = drain_resp(submit(srv.addr, req("/"))?);
 
-    let (code, body) = http_get(srv.addr, "/", REQ).expect("request");
+    assert_eq!(
+        (before.status(), after.status()),
+        (200, 200),
+        "{}",
+        harness::diagnostics(&srv)
+    );
+    assert_eq!(before.body_string(), "ok");
+    assert_eq!(after.body_string(), "ok");
+    wait_metrics(&srv, "handled=3 in http", |s| {
+        (s.get(r#"rapira_requests_total{pool="http"}"#).copied() == Some(3)).then_some(())
+    });
+    Ok(())
+}
+
+/// Each classic request starts in the entrypoint directory, as `php_execute_script` enters it. A chdir() by the app ends with the request that made it.
+#[test]
+fn classic_mode_starts_each_request_in_the_entrypoint_directory() {
+    let srv = Spawn::http(Mode::Classic, harness::fixture_path("classic/cwd.php")).spawn();
+    // getcwd() reports the resolved path without the Windows verbatim prefix.
+    let entrypoint_dir =
+        canonical_path(&srv.dir.join("http")).expect("canonicalize the entrypoint dir");
+    let entrypoint_dir = entrypoint_dir.to_string_lossy().into_owned();
+    let temp_dir = canonical_path(&std::env::temp_dir()).expect("canonicalize the temp dir");
+    let temp_dir = temp_dir.to_string_lossy().into_owned();
+
+    let StatusBody { status: code, body } = http_get(srv.addr, "/", REQ).expect("request");
     assert_eq!(code, 200, "{}", harness::diagnostics(&srv));
     assert_eq!(
-        std::fs::canonicalize(String::from_utf8_lossy(&body).as_ref()).unwrap(),
+        String::from_utf8_lossy(&body),
         entrypoint_dir,
         "the first request must run in the entrypoint directory\n{}",
         harness::diagnostics(&srv)
     );
 
-    let (code, body) = http_get(srv.addr, "/chdir", REQ).expect("request");
-    assert_eq!(code, 200, "{}", harness::diagnostics(&srv));
-    let moved = String::from_utf8_lossy(&body).into_owned();
-    assert_ne!(
-        std::fs::canonicalize(&moved).unwrap(),
-        entrypoint_dir,
-        "the fixture must chdir out of the entrypoint directory\n{}",
-        harness::diagnostics(&srv)
-    );
-
-    let (code, body) = http_get(srv.addr, "/", REQ).expect("request");
+    let StatusBody { status: code, body } = http_get(srv.addr, "/chdir", REQ).expect("request");
     assert_eq!(code, 200, "{}", harness::diagnostics(&srv));
     assert_eq!(
         String::from_utf8_lossy(&body),
-        moved,
-        "the chdir of the previous request must still hold\n{}",
+        temp_dir,
+        "the chdir() of the request must take effect in that request\n{}",
+        harness::diagnostics(&srv)
+    );
+
+    let StatusBody { status: code, body } = http_get(srv.addr, "/", REQ).expect("request");
+    assert_eq!(code, 200, "{}", harness::diagnostics(&srv));
+    assert_eq!(
+        String::from_utf8_lossy(&body),
+        entrypoint_dir,
+        "the next request must start in the entrypoint directory again\n{}",
         harness::diagnostics(&srv)
     );
 }

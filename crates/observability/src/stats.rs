@@ -1,36 +1,11 @@
-use std::sync::Arc;
-use std::sync::atomic::Ordering::Relaxed;
+use rapira_sapi::pool::PoolSnapshot;
 
-use rapira_scoreboard::{Pool, SLOT_ACTIVE, SLOT_DRAINING, SLOT_IDLE, SLOT_STARTING};
-
-pub(crate) struct StateLabel {
-    pub state: u32,
-    pub label: &'static str,
-}
-
-pub(crate) const STATES: [StateLabel; 4] = [
-    StateLabel {
-        state: SLOT_STARTING,
-        label: "starting",
-    },
-    StateLabel {
-        state: SLOT_IDLE,
-        label: "idle",
-    },
-    StateLabel {
-        state: SLOT_ACTIVE,
-        label: "active",
-    },
-    StateLabel {
-        state: SLOT_DRAINING,
-        label: "draining",
-    },
-];
-
+/// The values of one pool at one scrape.
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct PoolStats {
     pub name: &'static str,
     pub configured: usize,
+    /// Worker counts in `State::ALL` order.
     pub states: [u64; 4],
     pub requests: u64,
     pub failed: u64,
@@ -39,112 +14,97 @@ pub(crate) struct PoolStats {
     pub script_restarts: u64,
 }
 
-pub(crate) fn board_stats(pools: &[Arc<Pool>]) -> Vec<PoolStats> {
-    pools
-        .iter()
-        .map(|pool| {
-            let shed = pool.shed.load(Relaxed);
-            let mut stats = PoolStats {
-                name: pool.name,
-                configured: pool.slots.len(),
-                requests: shed,
-                failed: shed,
-                failed_on_full_queue: pool.failed_on_full_queue.load(Relaxed),
-                queued: pool.pending.load(Relaxed),
-                ..Default::default()
-            };
-            for slot in pool.slots {
-                stats.requests += slot.handled.load(Relaxed);
-                stats.failed += slot.errors.load(Relaxed);
-                stats.script_restarts += slot.recycles.load(Relaxed);
-                let state = slot.state.load(Relaxed);
-                if slot.pid.load(Relaxed) != 0
-                    && let Some(i) = STATES.iter().position(|known| known.state == state)
-                {
-                    stats.states[i] += 1;
-                }
-            }
-            stats
-        })
-        .collect()
+pub(crate) fn pool_stats(pool: &PoolSnapshot) -> PoolStats {
+    let mut stats = PoolStats {
+        name: pool.name,
+        configured: pool.workers.len(),
+        requests: pool.refused,
+        failed: pool.refused,
+        queued: pool.pending,
+        failed_on_full_queue: pool.failed_on_full_queue,
+        ..Default::default()
+    };
+    for worker in &pool.workers {
+        stats.states[worker.state as usize] += 1;
+        stats.requests += worker.handled;
+        stats.failed += worker.errors;
+        stats.script_restarts += worker.recycles;
+    }
+    stats
 }
 
 #[cfg(test)]
 mod tests {
+    use rapira_sapi::pool::{State, WorkerSnapshot};
+
     use super::*;
-    use rapira_scoreboard::SLOT_FREE;
-    use std::sync::atomic::Ordering::Relaxed;
+
+    fn worker(state: State, handled: u64, errors: u64, recycles: u64) -> WorkerSnapshot {
+        WorkerSnapshot {
+            state,
+            handled,
+            errors,
+            recycles,
+            last_activity_ms: 0,
+        }
+    }
 
     #[test]
-    fn counts_retained_work_and_each_shared_queue_once() {
+    fn pool_stats_sums_the_workers_of_a_pool() {
         struct Case {
             name: &'static str,
-            states: [u32; 5],
-            expected_states: [[u64; 4]; 2],
+            pool: PoolSnapshot,
+            want: PoolStats,
         }
         let cases = [
             Case {
-                name: "two pools with different live states",
-                states: [
-                    SLOT_IDLE,
-                    SLOT_ACTIVE,
-                    SLOT_STARTING,
-                    SLOT_DRAINING,
-                    SLOT_FREE,
-                ],
-                expected_states: [[1, 1, 1, 0], [0, 0, 0, 1]],
+                name: "host refusals count once in both totals",
+                pool: PoolSnapshot {
+                    name: "http",
+                    pending: 6,
+                    failed_on_full_queue: 3,
+                    refused: 5,
+                    workers: vec![worker(State::Active, 7, 2, 1), worker(State::Idle, 4, 1, 2)],
+                },
+                want: PoolStats {
+                    name: "http",
+                    configured: 2,
+                    states: [0, 1, 1, 0],
+                    requests: 16,
+                    failed: 8,
+                    failed_on_full_queue: 3,
+                    queued: 6,
+                    script_restarts: 3,
+                },
             },
             Case {
-                name: "stopped slots retain totals",
-                states: [SLOT_FREE; 5],
-                expected_states: [[0; 4]; 2],
+                name: "a second pool has its own queue and worker counts",
+                pool: PoolSnapshot {
+                    name: "grpc",
+                    pending: 1,
+                    failed_on_full_queue: 0,
+                    refused: 2,
+                    workers: vec![
+                        worker(State::Starting, 0, 0, 0),
+                        worker(State::Draining, 3, 1, 4),
+                        worker(State::Draining, 0, 0, 0),
+                        worker(State::Active, 9, 0, 2),
+                    ],
+                },
+                want: PoolStats {
+                    name: "grpc",
+                    configured: 4,
+                    states: [1, 0, 1, 2],
+                    requests: 14,
+                    failed: 3,
+                    failed_on_full_queue: 0,
+                    queued: 1,
+                    script_restarts: 6,
+                },
             },
         ];
         for case in cases {
-            let slots = rapira_scoreboard::create(5).unwrap();
-            for (slot, state) in slots.iter().zip(case.states) {
-                slot.pid
-                    .store(if state == SLOT_FREE { 0 } else { 301 }, Relaxed);
-                slot.state.store(state, Relaxed);
-                slot.handled.store(10, Relaxed);
-                slot.errors.store(2, Relaxed);
-                slot.recycles.store(1, Relaxed);
-            }
-            let http = Arc::new(Pool::new("http", &slots[..3]));
-            http.pending.store(7, Relaxed);
-            http.failed_on_full_queue.store(5, Relaxed);
-            http.shed.store(3, Relaxed);
-            let grpc = Arc::new(Pool::new("grpc", &slots[3..]));
-            grpc.pending.store(4, Relaxed);
-            grpc.failed_on_full_queue.store(2, Relaxed);
-            grpc.shed.store(1, Relaxed);
-            assert_eq!(
-                board_stats(&[http, grpc]),
-                vec![
-                    PoolStats {
-                        name: "http",
-                        configured: 3,
-                        states: case.expected_states[0],
-                        requests: 33,
-                        failed: 9,
-                        failed_on_full_queue: 5,
-                        queued: 7,
-                        script_restarts: 3
-                    },
-                    PoolStats {
-                        name: "grpc",
-                        configured: 2,
-                        states: case.expected_states[1],
-                        requests: 21,
-                        failed: 5,
-                        failed_on_full_queue: 2,
-                        queued: 4,
-                        script_restarts: 2
-                    },
-                ],
-                "{}",
-                case.name
-            );
+            assert_eq!(pool_stats(&case.pool), case.want, "{}", case.name);
         }
     }
 }

@@ -1,56 +1,48 @@
+//! The http plugin. It serves HTTP/1.1 on the configured TCP listener, and PHP answers every request.
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Result, anyhow};
+use rapira_http_middleware::Middleware;
 use rapira_net::PreparedListener;
-use rapira_sapi::plugin::{Mode, Plugin, Worker};
-use rapira_sapi::work::DispatcherClasses;
+use rapira_sapi::plugin::{Plugin, ServeFuture};
+use rapira_sapi::rapira_plugin;
+use rapira_sapi::work::Intake;
+use tokio::sync::watch;
 
-use exchange::Exchange;
-
-mod bridge;
-mod check;
 pub mod config;
-mod exchange;
-mod handler;
-pub mod multipart;
-mod php;
-mod request;
-mod response;
+pub(crate) mod intake;
+mod io;
+pub(crate) mod multipart;
+pub(crate) mod php;
+mod responder;
 mod serve;
 
 pub use php::rapira_http_register_classes;
 
-pub(crate) struct Config {
+pub struct Config {
     pub listen: SocketAddr,
-    pub server_name: &'static str,
+    pub server_name: String,
     pub server_port: u16,
     pub max_body_size: usize,
     /// The classic and worker modes build the CGI view, so they drop the field names that alias a CGI variable.
     pub superglobals: bool,
-    pub entrypoint: String,
     pub write_timeout: Duration,
     pub keepalive_timeout: Duration,
-    pub static_files: Option<rapira_static_files::StaticFiles>,
-    /// Dispatcher uploads use one spool directory per HTTP pool.
+    /// `[http].middleware` in config order. The first entry is outermost.
+    pub middleware: Vec<Arc<dyn Middleware>>,
+    /// The multipart limits and the process spool directory for dispatcher mode.
     pub uploads: Option<multipart::Limits>,
-    /// sendFile() containment root.
+    /// The containment root of sendFile().
     pub sendfile_root: PathBuf,
 }
 
 pub struct Server {
     config: Config,
-    prepared: Option<PreparedListener>,
-}
-
-impl Server {
-    pub(crate) fn init(config: Config) -> Self {
-        Self {
-            config,
-            prepared: None,
-        }
-    }
+    prepared: PreparedListener,
+    spool: Option<multipart::SpoolDir>,
 }
 
 impl Plugin for Server {
@@ -58,31 +50,26 @@ impl Plugin for Server {
         "http"
     }
 
-    fn modes(&self) -> &'static [Mode] {
-        &[Mode::Classic, Mode::Worker, Mode::Dispatcher]
+    fn dispatcher(&self) -> *const rapira_plugin {
+        &raw const php::rapira_http_plugin
     }
 
-    fn dispatcher(&self) -> DispatcherClasses {
-        php::DISPATCHER_CLASSES
+    fn worker_init(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let identity =
+            rapira_sapi::HttpIdentity::new(&self.config.server_name, self.config.server_port);
+        let sendfile_root = self.config.sendfile_root.clone();
+        Arc::new(move || {
+            identity.enter();
+            php::set_sendfile_root(sendfile_root.clone());
+        })
     }
 
-    fn prepare(&mut self) -> Result<()> {
-        php::set_server_identity(self.config.server_name, self.config.server_port);
-        php::set_sendfile_root(self.config.sendfile_root.clone());
-        if let Some(uploads) = &self.config.uploads {
-            multipart::sweep_spool_dirs(&uploads.dir);
-        }
-        let prepared = rapira_net::bind(&self.config.listen)?;
-        tracing::info!(target: "http", "prepared listener on {}", prepared.addr());
-        self.prepared = Some(prepared);
-        Ok(())
-    }
-
-    fn serve(self: Box<Self>, worker: Worker) -> Result<()> {
-        let Self { config, prepared } = *self;
-        let Some(prepared) = prepared else {
-            return Err(anyhow!("http listener was not prepared"));
-        };
-        serve::serve(config, prepared, worker)
+    fn serve(
+        self: Box<Self>,
+        intake: Intake,
+        stop: watch::Receiver<bool>,
+        drain_grace: Duration,
+    ) -> ServeFuture {
+        Box::pin(serve::serve(*self, intake, stop, drain_grace))
     }
 }

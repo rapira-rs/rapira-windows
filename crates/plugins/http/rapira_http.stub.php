@@ -99,11 +99,13 @@ namespace Rapira\Http {
         ) {}
     }
 
-    /** The HTTP counters and configured server identity. */
+    /** The counters of the HTTP dispatcher and the server identity of the `http` section. */
     interface HttpDispatcherInfo extends \Rapira\DispatcherInfo
     {
+        /** The `server_name` of the `http` section. The default is `localhost`. */
         public function serverName(): string;
 
+        /** The `server_port` of the `http` section. The default is the listen port, or 80 on a unix socket. */
         public function serverPort(): int;
     }
 
@@ -196,9 +198,14 @@ namespace Rapira\Internal\Http {
      */
     final class Dispatcher implements \Rapira\Http\HttpDispatcher
     {
-        /** @implementation-alias rapira_sapi_dispatcher_construct */
+        /**
+         * Host-created: obtain it from \Rapira\get_dispatcher().
+         *
+         * @implementation-alias rapira_sapi_dispatcher_construct
+         */
         private function __construct() {}
 
+        /** @implementation-alias rapira_sapi_dispatcher_name */
         public function name(): string {}
 
         /** @implementation-alias rapira_sapi_try_receive */
@@ -217,7 +224,11 @@ namespace Rapira\Internal\Http {
      */
     final class DispatcherInfo implements \Rapira\Http\HttpDispatcherInfo
     {
-        /** @implementation-alias rapira_sapi_host_created */
+        /**
+         * Host-created.
+         *
+         * @implementation-alias rapira_sapi_host_created
+         */
         private function __construct() {}
 
         /** @implementation-alias rapira_sapi_pending_count */
@@ -244,8 +255,10 @@ namespace Rapira\Internal\Http {
          */
         private function __construct() {}
 
+        /** @implementation-alias rapira_sapi_is_finalized */
         public function isFinalized(): bool {}
 
+        /** @implementation-alias rapira_sapi_is_cancelled */
         public function isCancelled(): bool {}
 
         public function getRequest(): \Rapira\Http\Request {}

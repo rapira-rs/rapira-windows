@@ -1,18 +1,24 @@
-use crate::harness::*;
-use rapira_sapi::Mode;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use rapira_config::Mode;
+use tests::poll;
 use tests::server_log;
 use tracing::Level;
 
-/// `[log] format = "json"` shapes every record while `RUST_LOG` still owns the filter.
+use crate::harness::*;
+
+/// `[log] format = "json"` shapes every record, and `RUST_LOG` still sets the filter.
 #[test]
 fn json_format_shapes_the_log() {
-    let srv = spawn_with_config("shared/echo-worker.php", 1, "[log]\nformat = \"json\"\n");
-    let (code, _) = http_get(srv.addr, "/", Duration::from_secs(10)).expect("GET /");
+    let srv = Spawn::http(Mode::Dispatcher, fixture_path("shared/echo-worker.php"))
+        .json_log()
+        .spawn();
+    let code = http_get(srv.addr, "/", Duration::from_secs(10))
+        .expect("GET /")
+        .status;
     assert_eq!(code, 200, "\n{}", diagnostics(&srv));
 
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
+    poll(Duration::from_secs(2), || {
         let text = std::fs::read_to_string(srv.dir.join("server.log")).unwrap_or_default();
         let banner = text.lines().any(|l| {
             serde_json::from_str::<serde_json::Value>(l).is_ok_and(|v| {
@@ -31,52 +37,43 @@ fn json_format_shapes_the_log() {
                 diagnostics(&srv)
             );
         }
-        if banner {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "no JSON banner line in server.log\n{}",
-            diagnostics(&srv)
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+        banner.then_some(())
+    })
+    .unwrap_or_else(|| panic!("no JSON banner line in server.log\n{}", diagnostics(&srv)));
 }
 
-/// Default `[log]` on a redirected (non-tty) stderr emits no ANSI escapes.
+/// Default `[log]` emits no ANSI escapes on a redirected stderr that is not a tty.
 #[test]
 fn plain_format_is_uncolored_when_redirected() {
-    let srv = spawn_with_config("shared/echo-worker.php", 1, "");
-    let (code, _) = http_get(srv.addr, "/", Duration::from_secs(10)).expect("GET /");
+    let srv = Spawn::http(Mode::Dispatcher, fixture_path("shared/echo-worker.php")).spawn();
+    let code = http_get(srv.addr, "/", Duration::from_secs(10))
+        .expect("GET /")
+        .status;
     assert_eq!(code, 200, "\n{}", diagnostics(&srv));
 
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
+    poll(Duration::from_secs(2), || {
         let text = std::fs::read_to_string(srv.dir.join("server.log")).unwrap_or_default();
         assert!(
             !text.contains('\u{1b}'),
             "ANSI escape in a redirected log:\n{text}"
         );
-        if text
-            .lines()
+        text.lines()
             .any(|l| l.contains("INFO") && l.contains("rapira_windows v"))
-        {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "no plain banner line in server.log\n{}",
-            diagnostics(&srv)
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+            .then_some(())
+    })
+    .unwrap_or_else(|| panic!("no plain banner line in server.log\n{}", diagnostics(&srv)));
 }
 
-/// `[log.targets] php = "warn"` surfaces PHP diagnostics that `level = "error"` alone hides.
+/// `[log.targets] php = "warn"` shows the PHP diagnostics that `level = "error"` hides.
 #[test]
 fn log_targets_php_restores_php_diagnostics() {
-    let srv = spawn_without_rust_log("logging/warn-worker.php", 1, "[log]\nlevel = \"error\"\n");
-    let (code, _) = http_get(srv.addr, "/", Duration::from_secs(10)).expect("GET /");
+    let srv = Spawn::http(Mode::Dispatcher, fixture_path("logging/warn-worker.php"))
+        .toml("[log]\nlevel = \"error\"")
+        .no_rust_log()
+        .spawn();
+    let code = http_get(srv.addr, "/", Duration::from_secs(10))
+        .expect("GET /")
+        .status;
     assert_eq!(code, 200, "\n{}", diagnostics(&srv));
     std::thread::sleep(Duration::from_millis(300));
     let text = std::fs::read_to_string(srv.dir.join("server.log")).unwrap_or_default();
@@ -86,12 +83,13 @@ fn log_targets_php_restores_php_diagnostics() {
     );
     drop(srv);
 
-    let srv = spawn_without_rust_log(
-        "logging/warn-worker.php",
-        1,
-        "[log]\nlevel = \"error\"\n[log.targets]\nphp = \"warn\"\n",
-    );
-    let (code, _) = http_get(srv.addr, "/", Duration::from_secs(10)).expect("GET /");
+    let srv = Spawn::http(Mode::Dispatcher, fixture_path("logging/warn-worker.php"))
+        .toml("[log]\nlevel = \"error\"\n[log.targets]\nphp = \"warn\"")
+        .no_rust_log()
+        .spawn();
+    let code = http_get(srv.addr, "/", Duration::from_secs(10))
+        .expect("GET /")
+        .status;
     assert_eq!(code, 200, "\n{}", diagnostics(&srv));
     assert!(
         wait_log_contains(&srv, "WARN-MARK", Duration::from_secs(2)),
@@ -100,11 +98,15 @@ fn log_targets_php_restores_php_diagnostics() {
     );
 }
 
-/// `RUST_LOG` replaces the configured filter wholesale, so `RUST_LOG=info` beats `level = "error"`.
+/// `RUST_LOG` replaces the configured filter, so `RUST_LOG=info` beats `level = "error"`.
 #[test]
 fn rust_log_replaces_the_config_filter() {
-    let srv = spawn_with_config("logging/warn-worker.php", 1, "[log]\nlevel = \"error\"\n");
-    let (code, _) = http_get(srv.addr, "/", Duration::from_secs(10)).expect("GET /");
+    let srv = Spawn::http(Mode::Dispatcher, fixture_path("logging/warn-worker.php"))
+        .toml("[log]\nlevel = \"error\"")
+        .spawn();
+    let code = http_get(srv.addr, "/", Duration::from_secs(10))
+        .expect("GET /")
+        .status;
     assert_eq!(code, 200, "\n{}", diagnostics(&srv));
 
     assert!(
@@ -117,7 +119,7 @@ fn rust_log_replaces_the_config_filter() {
 const MARKS: &str = "logging_mv/marks-worker.php";
 const BANNER: &str = "rapira_windows v";
 
-/// A RUST_LOG with a directive replaces the `[log]` filter spec; a missing or blank one leaves the spec in charge, and a `[log.targets]` key matches as a target prefix.
+/// A RUST_LOG with a directive replaces `[log]`. A missing or blank value keeps the config spec, and `[log.targets]` matches target prefixes.
 #[test]
 fn log_filter_source_and_target_prefix() {
     struct Case {
@@ -159,14 +161,15 @@ fn log_filter_source_and_target_prefix() {
         },
     ];
     for case in cases {
+        let spawn = Spawn::http(Mode::Dispatcher, fixture_path(MARKS)).toml(case.log);
         let mut srv = match case.rust_log {
-            None => spawn_without_rust_log(MARKS, 1, case.log),
-            Some(filter) => Spawn::http(Mode::Dispatcher, fixture_path(MARKS))
-                .toml(case.log)
-                .rust_log(filter)
-                .spawn(),
-        };
-        let (code, _) = http_get(srv.addr, "/", Duration::from_secs(10)).expect("GET /");
+            None => spawn.no_rust_log(),
+            Some(filter) => spawn.rust_log(filter),
+        }
+        .spawn();
+        let code = http_get(srv.addr, "/", Duration::from_secs(10))
+            .expect("GET /")
+            .status;
         assert_eq!(code, 200, "{}\n{}", case.name, diagnostics(&srv));
         srv.stop();
         let text = std::fs::read_to_string(srv.log_file()).expect("read server.log");
@@ -187,13 +190,15 @@ fn log_filter_source_and_target_prefix() {
     }
 }
 
-/// A JSON record has event fields, target, level, and a UTC timestamp with microseconds.
+/// A JSON record nests event fields under `fields`, names the target and level, stamps UTC microseconds, and omits span keys.
 #[test]
 fn json_record_shape() {
     let mut srv = Spawn::http(Mode::Dispatcher, fixture_path(MARKS))
         .json_log()
         .spawn();
-    let (code, _) = http_get(srv.addr, "/", Duration::from_secs(10)).expect("GET /");
+    let code = http_get(srv.addr, "/", Duration::from_secs(10))
+        .expect("GET /")
+        .status;
     assert_eq!(code, 200, "\n{}", diagnostics(&srv));
     srv.stop();
     let text = std::fs::read_to_string(srv.log_file()).expect("read server.log");
@@ -208,6 +213,7 @@ fn json_record_shape() {
     assert_eq!(v["fields"]["context"], r#"{"answer":42}"#, "{v}");
     assert_eq!(v["target"], "app", "{v}");
     assert_eq!(v["level"], "INFO", "{v}");
+    // The SystemTime timer writes RFC 3339 UTC with microsecond precision.
     let ts = v["timestamp"].as_str().expect("timestamp");
     assert_eq!(ts.len(), "2026-01-01T00:00:00.000000Z".len(), "{ts}");
     assert_eq!(&ts[19..20], ".", "{ts}");
@@ -245,22 +251,27 @@ fn filtered_log_context_does_not_call_the_serializer() {
         },
     ];
     for case in cases {
-        let mut srv = spawn_without_rust_log(
-            "logging/context-worker.php",
-            1,
-            &format!(
-                "[log]\nlevel = \"warn\"\nformat = \"json\"\n[log.targets]\n{}\n",
+        let mut srv = Spawn::http(Mode::Dispatcher, fixture_path("logging/context-worker.php"))
+            .toml(&format!(
+                "[log]\nlevel = \"warn\"\nformat = \"json\"\n[log.targets]\n{}",
                 case.targets
-            ),
-        );
-        let (status, body) = http_get(srv.addr, "/", Duration::from_secs(10)).expect("GET /");
+            ))
+            .no_rust_log()
+            .spawn();
+        let response = http_get(srv.addr, "/", Duration::from_secs(10)).expect("GET /");
         srv.stop();
-        assert_eq!(status, 200, "{}\n{}", case.name, diagnostics(&srv));
-        assert_eq!(body, case.body.as_bytes(), "{}", case.name);
-        let (records, _) = server_log::app_records(&srv.log_file());
+        assert_eq!(response.status, 200, "{}\n{}", case.name, diagnostics(&srv));
+        assert_eq!(response.body, case.body.as_bytes(), "{}", case.name);
+        let records = server_log::app_records(&srv.log_file()).records;
         let got: Vec<(Level, &str, &str)> = records
             .iter()
-            .map(|(level, message, context)| (*level, message.as_str(), context.as_str()))
+            .map(|record| {
+                (
+                    record.level,
+                    record.message.as_str(),
+                    record.context.as_str(),
+                )
+            })
             .collect();
         assert_eq!(got, case.records, "{}", case.name);
     }
