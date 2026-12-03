@@ -9,16 +9,17 @@ on:
 permissions:
     contents: read
 
+# github.sha of a workflow_run event is the last commit on main, so only the CI run of that commit publishes. See https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_run
 # GitHub evaluates concurrency before job conditions. Give an ineligible run a unique group so it cannot cancel an active publisher.
 # https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency
 concurrency:
-    group: nightly-${{ ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')) && 'publish' || github.run_id }}
+    group: nightly-${{ ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_sha == github.sha)) && 'publish' || github.run_id }}
     cancel-in-progress: true
 
 jobs:
     guard:
-        # A fork pull request can have a branch named main. Require the completed CI run to come from a push.
-        if: (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+        # A fork pull request can have a branch named main. Require the completed CI run to come from a push on the current HEAD commit.
+        if: (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_sha == github.sha)
         runs-on: ubuntu-latest
         timeout-minutes: 5
         outputs:

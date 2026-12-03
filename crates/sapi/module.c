@@ -1,10 +1,7 @@
 #include "rapira_sapi.h"
 
-#if PHP_VERSION_ID < 80700
+#include <Zend/zend_atomic.h>
 #include <main/php_content_types.h>
-#else
-#include <ctype.h>
-#endif
 
 // True while rapira_run_handler runs the handler and its shutdown functions.
 ZEND_TLS bool rapira_in_handler = false;
@@ -103,6 +100,8 @@ ZEND_TLS bool rapira_timer_armed = false;
 ZEND_TLS uint64_t rapira_timer_armed_ms = 0;
 // Estimated deadline (ms) for the active timeout; 0 when no timeout is active.
 ZEND_TLS uint64_t rapira_timeout_deadline_ms = 0;
+// Timeout value (seconds) corresponding to rapira_timeout_deadline_ms.
+ZEND_TLS zend_long rapira_last_timeout_seconds = 0;
 
 // zend_unset_timeout() is guarded because it calls zend_error_noreturn on API error.
 static void rapira_safe_unset_timeout(void) {
@@ -126,6 +125,7 @@ void rapira_receive_untimed(void) {
         EG(timeout_seconds) = 0;
         rapira_timer_armed = false;
         rapira_timeout_deadline_ms = 0;
+        rapira_last_timeout_seconds = 0;
     }
 }
 
@@ -140,6 +140,7 @@ void rapira_receive_timed(void) {
             EG(timeout_seconds) = 0;
             rapira_timer_armed = false;
             rapira_timeout_deadline_ms = 0;
+            rapira_last_timeout_seconds = 0;
         }
         return;
     }
@@ -158,28 +159,37 @@ void rapira_receive_timed(void) {
     rapira_timer_armed = true;
     rapira_timer_armed_ms = now_ms;
     rapira_timeout_deadline_ms = now_ms + (uint64_t)rapira_unit_timeout * 1000ULL;
+    rapira_last_timeout_seconds = rapira_unit_timeout;
 }
 
 bool rapira_timer_pause(rapira_timer *saved) {
-    if (EG(timeout_seconds) <= 0 || rapira_timeout_deadline_ms == 0) {
+    if (EG(timeout_seconds) <= 0) {
         return false;
     }
-    uint64_t now_ms = GetTickCount64();
-    if (now_ms >= rapira_timeout_deadline_ms) {
-        rapira_timer_armed = false;
-        rapira_timeout_deadline_ms = 0;
-        return false;
-    }
-    uint64_t diff_ms = rapira_timeout_deadline_ms - now_ms;
-    zend_long remaining = (zend_long)((diff_ms + 999ULL) / 1000ULL);
-    if (remaining < 1) {
-        remaining = 1;
+    zend_long remaining;
+    if (EG(timeout_seconds) != rapira_last_timeout_seconds ||
+        rapira_timeout_deadline_ms == 0) {
+        remaining = EG(timeout_seconds);
+    } else {
+        uint64_t now_ms = GetTickCount64();
+        if (now_ms >= rapira_timeout_deadline_ms) {
+            rapira_timer_armed = false;
+            rapira_timeout_deadline_ms = 0;
+            rapira_last_timeout_seconds = 0;
+            return false;
+        }
+        uint64_t diff_ms = rapira_timeout_deadline_ms - now_ms;
+        remaining = (zend_long)((diff_ms + 999ULL) / 1000ULL);
+        if (remaining < 1) {
+            remaining = 1;
+        }
     }
     rapira_safe_unset_timeout();
     saved->remaining = remaining;
     saved->active = true;
     rapira_timer_armed = false;
     rapira_timeout_deadline_ms = 0;
+    rapira_last_timeout_seconds = 0;
     return true;
 }
 
@@ -188,21 +198,26 @@ void rapira_timer_resume(const rapira_timer *saved) {
     rapira_timer_armed = false;
     if (!saved->active || saved->remaining <= 0) {
         rapira_timeout_deadline_ms = 0;
+        rapira_last_timeout_seconds = 0;
         return;
     }
     uint64_t now_ms = GetTickCount64();
     rapira_timeout_deadline_ms = now_ms + (uint64_t)saved->remaining * 1000ULL;
+    rapira_last_timeout_seconds = saved->remaining;
     rapira_safe_set_timeout(saved->remaining);
 }
 
 // Windows Zend execution timers always run on a Win32 timer queue wall clock.
 // Record the RINIT deadline so classic mode and boot scripts can pause timers cleanly.
-void rapira_timer_use_cpu_clock(void) {
+void rapira_timer_record_deadline(void) {
     if (EG(timeout_seconds) > 0) {
         uint64_t now_ms = GetTickCount64();
-        rapira_timeout_deadline_ms = now_ms + (uint64_t)EG(timeout_seconds) * 1000ULL;
+        rapira_timeout_deadline_ms =
+            now_ms + (uint64_t)EG(timeout_seconds) * 1000ULL;
+        rapira_last_timeout_seconds = EG(timeout_seconds);
     } else {
         rapira_timeout_deadline_ms = 0;
+        rapira_last_timeout_seconds = 0;
     }
 }
 
@@ -369,6 +384,9 @@ int rapira_run_handler(zend_fcall_info *fci, zend_fcall_info_cache *fcc) {
         if (rapira_report_uncaught(true)) { outcome = RAPIRA_THROW; }, outcome,
         observed_base);
 
+    // Clear stale timed_out after a timeout bailout so shutdown functions do not abort immediately.
+    zend_atomic_bool_store_ex(&EG(timed_out), false);
+
     // A destructor sweep per unit would run __destruct on live objects.
     php_call_shutdown_functions();
     rapira_observer_end_to(observed_base);
@@ -434,6 +452,7 @@ static void rapira_release_temporary_streams(void);
 int rapira_request_teardown(void) {
     int outcome = RAPIRA_OK;
     zend_execute_data *observed_base = EG(current_observed_frame);
+    zend_atomic_bool_store_ex(&EG(timed_out), false);
 
     // Flush the output and publish headers before module and SAPI teardown.
     RAPIRA_GUARD(
@@ -492,8 +511,6 @@ void rapira_clear_last_error(void) {
 #endif
 }
 
-bool rapira_has_execution_timers(void) { return true; }
-
 // Writes a permanent global INI override during MINIT.
 // https://github.com/php/php-src/blob/php-8.6.0/Zend/zend_ini.c#L144-L171
 void rapira_set_startup_ini_entry(const char *name, size_t name_len,
@@ -536,9 +553,11 @@ bool rapira_process_init(int expected_threads) {
 }
 
 // Only the thread that started TSRM can shut it down.
-void rapira_process_shutdown(void) {
+void rapira_process_shutdown(bool module_started) {
     rapira_watchdog_shutdown();
-    php_module_shutdown();
+    if (module_started) {
+        php_module_shutdown();
+    }
     sapi_shutdown();
     tsrm_shutdown();
 }
@@ -602,26 +621,6 @@ int rapira_opcache_state(zend_long *last_restart) {
     zend_catch { return -1; }
     zend_end_try();
     return state;
-}
-
-void rapira_opcache_reset(void) {
-    zend_function *fn = rapira_opcache_function("opcache_reset");
-    if (fn == NULL) {
-        return;
-    }
-    zval retval;
-    ZVAL_UNDEF(&retval);
-    zend_fcall_info fci = {
-        .size = sizeof(fci),
-        .retval = &retval,
-    };
-    ZVAL_UNDEF(&fci.function_name);
-    zend_fcall_info_cache fcc = {.function_handler = fn};
-    zend_try {
-        zend_call_function(&fci, &fcc);
-        zval_ptr_dtor(&retval);
-    }
-    zend_end_try();
 }
 
 // Zero-copy read-only body stream backed by Rust Bytes chunks (callbacks.rs).
@@ -817,41 +816,12 @@ static void rapira_post_reader(void) {
     rapira_install_body();
 }
 
-#if PHP_VERSION_ID < 80700
 static void rapira_default_post_reader(void) {
     if (!strcmp(SG(request_info).request_method, "POST") &&
         !SG(request_info).post_entry) {
         rapira_post_reader();
     }
 }
-#else
-ZEND_TLS const char *rapira_deferred_content_type = NULL;
-
-static bool rapira_has_post_entry(const char *ct) {
-    char buf[256];
-    size_t len = 0;
-    for (const char *p = ct; *p && *p != ';' && *p != ',' && *p != ' '; p++) {
-        if (len >= sizeof(buf)) {
-            return false;
-        }
-        buf[len++] = (char)tolower((unsigned char)*p);
-    }
-    return zend_hash_str_find_ptr(&SG(known_post_content_types), buf, len) !=
-           NULL;
-}
-
-static int rapira_pre_request_init(void) {
-    rapira_deferred_content_type = NULL;
-    if (SG(server_context) && PG(enable_post_data_reading) &&
-        SG(request_info).content_type && SG(request_info).request_method &&
-        !strcmp(SG(request_info).request_method, "POST") &&
-        !rapira_has_post_entry(SG(request_info).content_type)) {
-        rapira_deferred_content_type = SG(request_info).content_type;
-        SG(request_info).content_type = NULL;
-    }
-    return SUCCESS;
-}
-#endif
 
 // Tracks whether the current cycle or classic request entered the entrypoint directory.
 ZEND_TLS bool rapira_cwd_entered = false;
@@ -865,13 +835,6 @@ static int rapira_activate(void) {
         }
         rapira_cwd_entered = true;
     }
-#if PHP_VERSION_ID >= 80700
-    if (rapira_deferred_content_type != NULL) {
-        SG(request_info).content_type = rapira_deferred_content_type;
-        rapira_deferred_content_type = NULL;
-        rapira_post_reader();
-    }
-#endif
     if (!SG(request_info).request_body && !SG(request_info).post_entry) {
         rapira_install_body();
     }
@@ -880,12 +843,8 @@ static int rapira_activate(void) {
 }
 
 void rapira_register_post_reader(void) {
-#if PHP_VERSION_ID < 80700
     // https://github.com/php/php-src/blob/php-8.6.0/main/php_content_types.c#L39-L46
     sapi_register_default_post_reader(rapira_default_post_reader);
-#else
-    sapi_module.pre_request_init = rapira_pre_request_init;
-#endif
     sapi_module.activate = rapira_activate;
     php_stream_wrapper *orig = zend_hash_str_find_ptr(
         php_stream_get_url_stream_wrappers_hash_global(), "php", 3);
@@ -901,8 +860,7 @@ void rapira_register_post_reader(void) {
 ZEND_TLS HashTable *rapira_boot_shutdown_functions = NULL;
 
 void rapira_thread_start(int mode, const rapira_plugin *plugin,
-                         const char *name, size_t name_len, bool cpu_clock) {
-    (void)cpu_clock;
+                         const char *name, size_t name_len) {
     (void)ts_resource_ex(0, NULL);
     rapira_tsrmls_cache_update();
     rapira_init_call_stack();
@@ -910,6 +868,7 @@ void rapira_thread_start(int mode, const rapira_plugin *plugin,
     rapira_timer_armed = false;
     rapira_timer_armed_ms = 0;
     rapira_timeout_deadline_ms = 0;
+    rapira_last_timeout_seconds = 0;
     rapira_in_handler = false;
     rapira_boot_shutdown_functions = NULL;
     rapira_cwd_entered = false;
@@ -930,7 +889,6 @@ void rapira_thread_start(int mode, const rapira_plugin *plugin,
 
 void rapira_thread_end(void) {
     rapira_safe_unset_timeout();
-#if PHP_VERSION_ID < 80700
     // PHP 8.4 to 8.6 destroy only the lists still in TSRM at module shutdown.
     // https://github.com/php/php-src/commit/0a98b97933070124575e12c0bbdfd18371e5def9
     dtor_func_t destructor = EG(persistent_list).pDestructor;
@@ -943,7 +901,6 @@ void rapira_thread_end(void) {
         zend_end_try();
     } while (!completed);
     zend_hash_init(&EG(persistent_list), 8, NULL, destructor, true);
-#endif
     ts_free_thread();
 }
 
@@ -979,6 +936,7 @@ static void rapira_restore_boot_shutdown_functions(void) {
 
 int rapira_request_shutdown(void) {
     volatile int bailed = RAPIRA_OK;
+    zend_atomic_bool_store_ex(&EG(timed_out), false);
     if (rapira_unit_timeout >= 0) {
         rapira_safe_set_timeout(rapira_unit_timeout);
     }
@@ -986,6 +944,7 @@ int rapira_request_shutdown(void) {
     rapira_timer_armed = false;
     rapira_timer_armed_ms = 0;
     rapira_timeout_deadline_ms = 0;
+    rapira_last_timeout_seconds = 0;
 #ifdef HAVE_PHP_SESSION
     PS(in_save_handler) = false;
 #endif

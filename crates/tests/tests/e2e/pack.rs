@@ -285,6 +285,7 @@ workers = 1
     assert_eq!(v["ro_mkdir"], true);
     assert_eq!(v["ro_rename"], true);
     assert_eq!(v["ro_touch"], true, "{v}");
+    assert_eq!(v["ro_touch_atime_only"], true, "{v}");
     assert_eq!(v["ro_chmod"], true, "{v}");
     assert_eq!(v["ro_chown"], true, "{v}");
     assert_eq!(v["ro_lchown"], true, "{v}");
@@ -378,6 +379,9 @@ workers = 1
     assert_eq!(obd["allowed_glob_iter"], 1, "{obd}");
     assert_eq!(obd["blocked_readlink"], true, "{obd}");
     assert_eq!(obd["blocked_spl_realpath"], true, "{obd}");
+    assert_eq!(obd["blocked_host_file"], true, "{obd}");
+    assert_eq!(obd["blocked_host_drive_app"], true, "{obd}");
+    assert_eq!(obd["blocked_spl_is_readable"], true, "{obd}");
     assert_eq!(obd["shadow_line"], "embedded-static-asset", "{obd}");
     assert_eq!(obd["shadow_pathname"], "asset.txt", "{obd}");
     assert_eq!(obd["file_wrapper_called"], true, "{obd}");
@@ -784,5 +788,53 @@ fn pack_cli_rejects_invalid_inputs_and_repacking() {
         );
     }
 
+    let _ = fs::remove_dir_all(&work);
+}
+
+#[test]
+fn pack_supports_nested_config_under_subdirectory() {
+    let work = scratch_dir();
+    let app = work.join("app");
+    fs::create_dir_all(app.join("sub")).unwrap();
+
+    fs::write(
+        app.join("sub/rapira.toml"),
+        "[http]\nlisten = \"127.0.0.1:0\"\n[http.pool]\nentrypoint = \"../worker.php\"\nmode = \"dispatcher\"\nworkers = 1\n",
+    )
+    .unwrap();
+    fs::copy(
+        fixture("dispatcher/echo-loop-worker.php"),
+        app.join("worker.php"),
+    )
+    .unwrap();
+
+    let packed_bin = work.join("nested-cfg-app.exe");
+    let out = run_pack(&[
+        app.to_str().unwrap(),
+        "--output",
+        packed_bin.to_str().unwrap(),
+        "--config",
+        "sub/rapira.toml",
+    ]);
+    assert!(
+        out.status.success(),
+        "rapira pack --config sub/rapira.toml failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    fs::remove_dir_all(&app).unwrap();
+
+    let extract_dir = work.join("extracted");
+    let mut srv = if vfs_supported() {
+        Spawn::packed(&packed_bin, "http").spawn()
+    } else {
+        Spawn::packed(&packed_bin, "http")
+            .args(["--extract-dir", extract_dir.to_str().unwrap()])
+            .spawn()
+    };
+    let StatusBody { status, body } = http_get(srv.addr, "/hello", REQ).expect("GET /hello");
+    assert_eq!(status, 200, "{}", diagnostics(&srv));
+    assert_eq!(body, b"method=GET body=");
+    srv.stop();
+    drop(srv);
     let _ = fs::remove_dir_all(&work);
 }

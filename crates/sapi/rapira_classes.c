@@ -191,7 +191,7 @@ PHP_MINIT_FUNCTION(rapira) {
 PHP_RINIT_FUNCTION(rapira) {
     (void)type;
     (void)module_number;
-    rapira_timer_use_cpu_clock();
+    rapira_timer_record_deadline();
     return SUCCESS;
 }
 

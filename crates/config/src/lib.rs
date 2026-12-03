@@ -12,57 +12,17 @@ pub use log::{LogFormat, LogLevel, LogSettings, resolve_log};
 pub use pool::{ExecutionClock, Mode, PoolSection, PoolSettings, check_entrypoint, resolve_pool};
 pub use server::{ServerSection, ServerSettings, resolve_server};
 
-fn is_vfs_path(path: &str) -> bool {
-    path == "/app" || path.starts_with("/app/")
-}
-
-fn is_host_rooted(raw: &str, slashed: &str) -> bool {
-    slashed.starts_with('/')
-        || (raw.len() >= 2 && raw.as_bytes()[0].is_ascii_alphabetic() && raw.as_bytes()[1] == b':')
-}
-
-fn normalize_vfs(base: &str, rel: Option<&str>) -> PathBuf {
-    let mut stack: Vec<&str> = Vec::new();
-    for part in [base.strip_prefix("/app").unwrap_or("")]
-        .into_iter()
-        .chain(rel)
-    {
-        for seg in part.split('/') {
-            match seg {
-                "" | "." => {}
-                ".." => {
-                    stack.pop();
-                }
-                s => stack.push(s),
-            }
-        }
-    }
-    if stack.is_empty() {
-        PathBuf::from("/app")
-    } else {
-        PathBuf::from(format!("/app/{}", stack.join("/")))
-    }
-}
-
 /// Resolves `value` against `dir`. An empty string counts as absent.
-/// Paths under `/app` keep POSIX separators because `std::path::absolute` prepends a drive letter on Windows.
+/// Paths under `/app` preserve `..` segments for symlink resolution and avoid `std::path::absolute` drive prefixes on Windows.
 pub fn opt_path(dir: &Path, value: Option<&str>) -> std::io::Result<Option<PathBuf>> {
     let Some(v) = value.filter(|v| !v.is_empty()) else {
         return Ok(None);
     };
-    let v_slashed = v.replace('\\', "/");
-    if is_vfs_path(&v_slashed) {
-        return Ok(Some(normalize_vfs(&v_slashed, None)));
+    if rapira_bundle::is_vfs_path(Path::new(v)) || rapira_bundle::is_vfs_path(dir) {
+        return Ok(Some(rapira_bundle::resolve_under_vfs(dir, v)));
     }
-    if !is_host_rooted(v, &v_slashed)
-        && let Some(dir_str) = dir.to_str()
-    {
-        let dir_slashed = dir_str.replace('\\', "/");
-        if is_vfs_path(&dir_slashed) {
-            return Ok(Some(normalize_vfs(&dir_slashed, Some(&v_slashed))));
-        }
-    }
-    std::path::absolute(dir.join(v)).map(Some)
+    let clean_dir = rapira_bundle::strip_verbatim(dir);
+    std::path::absolute(clean_dir.join(v)).map(Some)
 }
 
 /// `{table}.listen`, or `default` when the key is absent.
@@ -183,6 +143,18 @@ mod tests {
                 want: Some("C:/w/public/index.php"),
             },
             Case {
+                name: "verbatim host dir strips prefix before joining relative path",
+                dir: r"\\?\C:\app",
+                value: Some("public/index.php"),
+                want: Some(r"C:\app\public\index.php"),
+            },
+            Case {
+                name: "verbatim UNC host dir strips prefix before joining relative path",
+                dir: r"\\?\UNC\server\share\app",
+                value: Some("public/index.php"),
+                want: Some(r"\\server\share\app\public\index.php"),
+            },
+            Case {
                 name: "direct vfs path under host dir",
                 dir: "C:/w",
                 value: Some("/app/public/index.php"),
@@ -201,16 +173,16 @@ mod tests {
                 want: Some("/app"),
             },
             Case {
-                name: "vfs dot and parent collapse",
+                name: "vfs preserves parent segments for symlink resolution",
                 dir: "C:/w",
                 value: Some("/app/./sub/../a.php"),
-                want: Some("/app/a.php"),
+                want: Some("/app/sub/../a.php"),
             },
             Case {
-                name: "vfs parent traversal stays inside mount",
+                name: "vfs escape under host dir resolves on host",
                 dir: "C:/w",
                 value: Some("/app/../../a.php"),
-                want: Some("/app/a.php"),
+                want: Some("C:/a.php"),
             },
             Case {
                 name: "relative path under vfs dir",
@@ -219,16 +191,16 @@ mod tests {
                 want: Some("/app/public/index.php"),
             },
             Case {
-                name: "relative parent traversal inside vfs subdir",
+                name: "relative parent traversal inside vfs subdir preserves dots",
                 dir: r"\app\config",
                 value: Some(r"..\public\index.php"),
-                want: Some("/app/public/index.php"),
+                want: Some("/app/config/../public/index.php"),
             },
             Case {
-                name: "relative parent traversal does not escape vfs root",
+                name: "relative parent traversal past vfs root is not clamped",
                 dir: "/app",
-                value: Some("../../escape.php"),
-                want: Some("/app/escape.php"),
+                value: Some("../../host.php"),
+                want: Some("/app/../../host.php"),
             },
             Case {
                 name: "explicit drive path under vfs dir stays on host",

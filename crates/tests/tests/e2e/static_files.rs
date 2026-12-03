@@ -497,6 +497,14 @@ fn static_files_route_each_request_over_the_wire() {
             name: "NUL byte",
             path: "/a%00.css".into(),
         },
+        ToPhp {
+            name: "reserved DOS device NUL",
+            path: "/NUL".into(),
+        },
+        ToPhp {
+            name: "reserved DOS device NUL with extension",
+            path: "/NUL.css".into(),
+        },
     ];
     for case in &to_php {
         let raw = http_get_raw(srv.addr, &case.path, &[], T).expect(case.name);

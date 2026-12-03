@@ -91,9 +91,6 @@ zend_result rapira_zend_hash_index_del(HashTable *ht, zend_ulong h);
 void rapira_zend_hash_extend(HashTable *ht, uint32_t size, bool packed);
 bool rapira_instanceof_function_slow(const zend_class_entry *instance_ce,
                                      const zend_class_entry *ce);
-void rapira_zval_ptr_dtor(zval *zv);
-void rapira_zval_add_ref(zval *zv);
-bool rapira_zend_is_auto_global_str(const char *name, size_t len);
 typedef zend_string *(*rapira_string_init_interned_fn)(const char *str,
                                                        size_t size,
                                                        bool permanent);
@@ -143,7 +140,7 @@ bool rapira_timer_pause(rapira_timer *saved);
 // Arms the timer again with the value that rapira_timer_pause saved.
 void rapira_timer_resume(const rapira_timer *saved);
 // Records the initial timeout deadline after PHP arms max_execution_time in RINIT.
-void rapira_timer_use_cpu_clock(void);
+void rapira_timer_record_deadline(void);
 
 // Watchdog slot registration and interrupt hooks (rapira_watchdog.c).
 void rapira_watchdog_register(size_t slot);
@@ -167,15 +164,14 @@ typedef struct {
     const char *busy;
 } rapira_plugin;
 
-bool rapira_has_execution_timers(void);
 void rapira_set_startup_ini_entry(const char *name, size_t name_len,
                                   const char *value, size_t value_len);
 void rapira_set_opcache_restart_hook(void (*hook)(int reason));
 bool rapira_process_init(int expected_threads);
-void rapira_process_shutdown(void);
+void rapira_process_shutdown(bool module_started);
 // Each PHP thread calls start before its first request and end after its last request.
 void rapira_thread_start(int mode, const rapira_plugin *plugin,
-                         const char *name, size_t name_len, bool cpu_clock);
+                         const char *name, size_t name_len);
 void rapira_thread_end(void);
 void rapira_set_dispatcher(int mode, const rapira_plugin *plugin,
                            const char *name, size_t name_len);
@@ -206,13 +202,8 @@ void rapira_dispatcher_forget(void);
 // Rust callbacks.
 extern void rapira_rs_finish_response(void);
 extern void rapira_rs_env_clear(void);
-#if PHP_VERSION_ID >= 80700
-zend_string *rapira_sapi_getenv(const char *name, size_t name_len);
-#else
 char *rapira_sapi_getenv(const char *name, size_t name_len);
-#endif
 void rapira_env_install(void);
-bool rapira_opcache_enabled(void);
 
 // Held unit handle stored at offset 0 before zend_object std (HeldPtr in work.rs).
 typedef struct {

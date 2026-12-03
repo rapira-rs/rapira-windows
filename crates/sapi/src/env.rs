@@ -23,12 +23,71 @@ enum Key {
 }
 
 /// Process environment combined with the configuration variables of one pool.
+struct MergedEnv {
+    /// Canonical deduplicated `(raw_name, value)` entries in insertion order.
+    entries: Vec<(Bytes, Bytes)>,
+    /// Exact-byte lookup index into `entries`.
+    exact: HashMap<Bytes, usize>,
+    /// Case-folded lookup index matching Windows `GetEnvironmentVariableW` semantics.
+    folded: HashMap<Bytes, usize>,
+}
+
+impl MergedEnv {
+    fn from_pairs(
+        host_vars: impl IntoIterator<Item = (Vec<u8>, Vec<u8>)>,
+        pool: &BTreeMap<String, String>,
+    ) -> Self {
+        let mut entries: Vec<(Bytes, Bytes)> = Vec::new();
+        let mut exact: HashMap<Bytes, usize> = HashMap::new();
+        let mut folded: HashMap<Bytes, usize> = HashMap::new();
+        for (raw_name, raw_value) in host_vars {
+            let name: Bytes = raw_name.into_boxed_slice();
+            let fold: Bytes = fold_env_key(&name).into_boxed_slice();
+            if let Entry::Vacant(slot) = folded.entry(fold) {
+                let idx = entries.len();
+                slot.insert(idx);
+                exact.insert(name.clone(), idx);
+                entries.push((name, raw_value.into_boxed_slice()));
+            }
+        }
+        for (name, value) in pool {
+            let name_bytes: Bytes = name.as_bytes().into();
+            let val_bytes: Bytes = value.as_bytes().into();
+            let fold: Bytes = fold_env_key(&name_bytes).into_boxed_slice();
+            if let Some(&idx) = folded.get(&fold) {
+                let old_name = std::mem::replace(&mut entries[idx].0, name_bytes.clone());
+                entries[idx].1 = val_bytes;
+                if old_name != name_bytes {
+                    exact.remove(&old_name);
+                    exact.insert(name_bytes, idx);
+                }
+            } else {
+                let idx = entries.len();
+                folded.insert(fold, idx);
+                exact.insert(name_bytes.clone(), idx);
+                entries.push((name_bytes, val_bytes));
+            }
+        }
+        Self {
+            entries,
+            exact,
+            folded,
+        }
+    }
+
+    fn index(&self, name: &[u8]) -> Option<usize> {
+        self.exact
+            .get(name)
+            .or_else(|| self.folded.get(fold_env_key(name).as_slice()))
+            .copied()
+    }
+}
+
 pub(crate) struct PoolEnv {
     pool: Vec<(Permanent, Permanent)>,
     imported: Vec<(Key, Permanent)>,
-    values: HashMap<Bytes, Permanent>,
-    /// Case-folded keys matching Windows `GetEnvironmentVariableW` lookup semantics in `getenv()`.
-    ci_values: HashMap<String, Permanent>,
+    merged: MergedEnv,
+    interned_values: Vec<Permanent>,
 }
 
 impl PoolEnv {
@@ -47,31 +106,19 @@ impl PoolEnv {
         host_vars: impl IntoIterator<Item = (Vec<u8>, Vec<u8>)>,
         pool: &BTreeMap<String, String>,
     ) -> Self {
-        let mut names: Vec<Bytes> = Vec::new();
-        let mut values: HashMap<Bytes, Permanent> = HashMap::new();
-        let mut ci_values: HashMap<String, Permanent> = HashMap::new();
-        for (raw_name, raw_value) in host_vars {
-            let name: Bytes = raw_name.into_boxed_slice();
-            if let Entry::Vacant(slot) = values.entry(name.clone()) {
-                let perm = Permanent::intern(&raw_value);
-                slot.insert(perm);
-                if let Ok(text) = std::str::from_utf8(&name) {
-                    ci_values.entry(text.to_lowercase()).or_insert(perm);
-                }
-                names.push(name);
-            }
-        }
-        let mut pairs = Vec::with_capacity(pool.len());
+        let merged = MergedEnv::from_pairs(host_vars, pool);
+        let mut pool_pairs = Vec::with_capacity(pool.len());
         for (name, value) in pool {
-            let value = Permanent::intern(value.as_bytes());
-            pairs.push((Permanent::intern(name.as_bytes()), value));
-            ci_values.insert(name.to_lowercase(), value);
-            if values.insert(name.as_bytes().into(), value).is_none() {
-                names.push(name.as_bytes().into());
-            }
+            pool_pairs.push((
+                Permanent::intern(name.as_bytes()),
+                Permanent::intern(value.as_bytes()),
+            ));
         }
+        let mut interned_values = Vec::with_capacity(merged.entries.len());
         let mut imported = Vec::new();
-        for name in &names {
+        for (name, value) in &merged.entries {
+            let perm_val = Permanent::intern(value);
+            interned_values.push(perm_val);
             if skipped(name) {
                 continue;
             }
@@ -79,22 +126,28 @@ impl PoolEnv {
                 Some(index) => Key::Index(index),
                 None => Key::Name(Permanent::intern(name)),
             };
-            imported.push((key, values[name]));
+            imported.push((key, perm_val));
         }
         PoolEnv {
-            pool: pairs,
+            pool: pool_pairs,
             imported,
-            values,
-            ci_values,
+            merged,
+            interned_values,
         }
     }
 
     fn get(&self, name: &[u8]) -> Option<Permanent> {
-        if let Some(&value) = self.values.get(name) {
-            return Some(value);
-        }
-        let text = std::str::from_utf8(name).ok()?;
-        self.ci_values.get(&text.to_lowercase()).copied()
+        self.merged.index(name).map(|idx| self.interned_values[idx])
+    }
+}
+
+fn fold_env_key(name: &[u8]) -> Vec<u8> {
+    if name.is_ascii() {
+        name.to_ascii_lowercase()
+    } else if let Ok(text) = std::str::from_utf8(name) {
+        text.to_lowercase().into_bytes()
+    } else {
+        name.to_vec()
     }
 }
 
@@ -156,55 +209,110 @@ pub(crate) fn with_pool_pairs(f: impl FnOnce(&[(Permanent, Permanent)])) {
     });
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ImportKey<'a> {
+    Str(&'a [u8]),
+    Index(zend_long),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ImportOp<'a> {
+    Set(ImportKey<'a>, &'a CStr),
+    Delete(ImportKey<'a>),
+}
+
+fn find_write<'a>(writes: &'a [(Bytes, Option<CString>)], name: &[u8]) -> Option<Option<&'a CStr>> {
+    writes
+        .iter()
+        .find(|(n, _)| same_env_name(n, name))
+        .map(|(_, value)| value.as_deref())
+}
+
+fn write_env(writes: &mut Vec<(Bytes, Option<CString>)>, name: &[u8], value: Option<CString>) {
+    match writes.iter_mut().find(|(n, _)| same_env_name(n, name)) {
+        Some((_, old)) => *old = value,
+        None => writes.push((name.into(), value)),
+    }
+}
+
+fn resolve_import_op<'a>(
+    merged: Option<&'a MergedEnv>,
+    name: &'a [u8],
+    value: Option<&'a CStr>,
+) -> Option<ImportOp<'a>> {
+    if skipped(name) {
+        return None;
+    }
+    let target = merged
+        .and_then(|m| m.index(name).map(|idx| m.entries[idx].0.as_ref()))
+        .unwrap_or(name);
+    if skipped(target) {
+        return None;
+    }
+    let key = match index_key(target) {
+        Some(index) => ImportKey::Index(index),
+        None => ImportKey::Str(target),
+    };
+    Some(match value {
+        Some(val) => ImportOp::Set(key, val),
+        None => ImportOp::Delete(key),
+    })
+}
+
 /// Populates `$_ENV`, boot `$_SERVER`, and `getenv()` arrays without copying pool strings.
 unsafe extern "C" fn import(array: *mut zval) {
     // SAFETY: PHP passes an initialized target array.
     let ht = unsafe { (*array).value.arr };
+    // SAFETY: Only this thread mutates `WRITES`, and holding no RefCell borrow prevents leaks on bailout.
+    let writes = unsafe { &*WRITES.with(RefCell::as_ptr) };
     POOL.with(|slot| {
-        let Some(env) = slot.get() else {
-            return;
-        };
-        if !env.imported.is_empty() {
-            // SAFETY: `ht` is a live array.
-            unsafe { crate::zend_hash_extend(ht, env.imported.len() as u32, false) };
+        let env = slot.get();
+        if let Some(env) = env {
+            if !env.imported.is_empty() {
+                // SAFETY: `ht` is a live array.
+                unsafe { crate::zend_hash_extend(ht, env.imported.len() as u32, false) };
+            }
+            for (key, value) in &env.imported {
+                let mut value = value.zval();
+                // SAFETY: `ht` is live and permanent strings outlive it.
+                unsafe {
+                    match key {
+                        Key::Name(name) => zend_hash_update(ht, name.as_ptr(), &mut value),
+                        Key::Index(index) => {
+                            zend_hash_index_update(ht, *index as zend_ulong, &mut value)
+                        }
+                    };
+                }
+            }
         }
-        for (key, value) in &env.imported {
-            let mut value = value.zval();
-            // SAFETY: `ht` is live and permanent strings outlive it.
+        let merged = env.map(|e| &e.merged);
+        for (name, value) in writes {
+            let Some(op) = resolve_import_op(merged, name, value.as_deref()) else {
+                continue;
+            };
+            // SAFETY: `ht` is a live array and `val` points to a NUL-terminated buffer of `count_bytes()` length.
             unsafe {
-                match key {
-                    Key::Name(name) => zend_hash_update(ht, name.as_ptr(), &mut value),
-                    Key::Index(index) => {
-                        zend_hash_index_update(ht, *index as zend_ulong, &mut value)
+                match op {
+                    ImportOp::Delete(ImportKey::Index(index)) => {
+                        zend_hash_index_del(ht, index as zend_ulong);
                     }
-                };
+                    ImportOp::Delete(ImportKey::Str(key)) => {
+                        zend_hash_str_del(ht, key.as_ptr().cast(), key.len());
+                    }
+                    ImportOp::Set(ImportKey::Index(index), val) => {
+                        let mut copy: zval = std::mem::zeroed();
+                        rapira_zval_stringl(&mut copy, val.as_ptr(), val.count_bytes());
+                        zend_hash_index_update(ht, index as zend_ulong, &mut copy);
+                    }
+                    ImportOp::Set(ImportKey::Str(key), val) => {
+                        let mut copy: zval = std::mem::zeroed();
+                        rapira_zval_stringl(&mut copy, val.as_ptr(), val.count_bytes());
+                        zend_hash_str_update(ht, key.as_ptr().cast(), key.len(), &mut copy);
+                    }
+                }
             }
         }
     });
-    // SAFETY: Only this thread mutates `WRITES`, and holding no RefCell borrow prevents leaks on bailout.
-    let writes = unsafe { &*WRITES.with(RefCell::as_ptr) };
-    for (name, value) in writes {
-        if skipped(name) {
-            continue;
-        }
-        let index = index_key(name);
-        // SAFETY: `ht` is a live array and `value` points to a NUL-terminated buffer of `count_bytes()` length.
-        unsafe {
-            let Some(value) = value else {
-                match index {
-                    Some(index) => zend_hash_index_del(ht, index as zend_ulong),
-                    None => zend_hash_str_del(ht, name.as_ptr().cast(), name.len()),
-                };
-                continue;
-            };
-            let mut copy: zval = std::mem::zeroed();
-            rapira_zval_stringl(&mut copy, value.as_ptr(), value.count_bytes());
-            match index {
-                Some(index) => zend_hash_index_update(ht, index as zend_ulong, &mut copy),
-                None => zend_hash_str_update(ht, name.as_ptr().cast(), name.len(), &mut copy),
-            };
-        }
-    }
 }
 
 /// # Safety
@@ -225,7 +333,7 @@ pub unsafe extern "C" fn rapira_rs_env_get(
 ) -> *mut zend_string {
     let name = unsafe { bytes(name, name_len) };
     let written = WRITES.with_borrow(|writes| {
-        let Some((_, write)) = writes.iter().find(|(n, _)| same_env_name(n, name)) else {
+        let Some(write) = find_write(writes, name) else {
             return false;
         };
         if let Some(write) = write {
@@ -257,12 +365,7 @@ pub unsafe extern "C" fn rapira_rs_env_put(
 ) {
     let name = unsafe { bytes(name, name_len) };
     let value = (!value.is_null()).then(|| unsafe { CStr::from_ptr(value) }.into());
-    WRITES.with_borrow_mut(|writes| {
-        match writes.iter_mut().find(|(n, _)| same_env_name(n, name)) {
-            Some((_, old)) => *old = value,
-            None => writes.push((name.into(), value)),
-        }
-    });
+    WRITES.with_borrow_mut(|writes| write_env(writes, name, value));
 }
 
 /// Clears per-thread `putenv()` writes at request end.
@@ -390,6 +493,124 @@ mod tests {
                 "{}",
                 case.name
             );
+        }
+    }
+
+    #[test]
+    fn merged_env_deduplicates_case_insensitively_and_resolves_putenv_writes() {
+        #[derive(Clone, Copy)]
+        enum WriteAction {
+            None,
+            Set(&'static [u8], &'static CStr),
+            Delete(&'static [u8]),
+        }
+        struct Case {
+            name: &'static str,
+            host: &'static [(&'static [u8], &'static [u8])],
+            pool: &'static [(&'static str, &'static str)],
+            write: WriteAction,
+            query: &'static [u8],
+            want_entries: &'static [(&'static [u8], &'static [u8])],
+            want_getenv: Option<&'static [u8]>,
+            want_import_op: Option<ImportOp<'static>>,
+        }
+        let cases = [
+            Case {
+                name: "pool PATH overrides host Path with single canonical entry and getenv sees both casings",
+                host: &[(b"Path", b"C:\\Windows")],
+                pool: &[("PATH", "D:\\bin")],
+                write: WriteAction::None,
+                query: b"Path",
+                want_entries: &[(b"PATH", b"D:\\bin")],
+                want_getenv: Some(b"D:\\bin"),
+                want_import_op: None,
+            },
+            Case {
+                name: "pool PATH overrides host Path and getenv PATH returns pool value",
+                host: &[(b"Path", b"C:\\Windows")],
+                pool: &[("PATH", "D:\\bin")],
+                write: WriteAction::None,
+                query: b"PATH",
+                want_entries: &[(b"PATH", b"D:\\bin")],
+                want_getenv: Some(b"D:\\bin"),
+                want_import_op: None,
+            },
+            Case {
+                name: "putenv PATH overrides host Path cleanly without duplicate $_ENV key",
+                host: &[(b"Path", b"C:\\Windows")],
+                pool: &[],
+                write: WriteAction::Set(b"PATH", c"E:\\tools"),
+                query: b"Path",
+                want_entries: &[(b"Path", b"C:\\Windows")],
+                want_getenv: Some(b"E:\\tools"),
+                want_import_op: Some(ImportOp::Set(ImportKey::Str(b"Path"), c"E:\\tools")),
+            },
+            Case {
+                name: "putenv PATH deletes host Path in getenv and $_ENV import",
+                host: &[(b"Path", b"C:\\Windows")],
+                pool: &[],
+                write: WriteAction::Delete(b"PATH"),
+                query: b"Path",
+                want_entries: &[(b"Path", b"C:\\Windows")],
+                want_getenv: None,
+                want_import_op: Some(ImportOp::Delete(ImportKey::Str(b"Path"))),
+            },
+            Case {
+                name: "putenv path updates pool-canonical PATH key in import",
+                host: &[(b"Path", b"C:\\Windows")],
+                pool: &[("PATH", "D:\\bin")],
+                write: WriteAction::Set(b"path", c"F:\\app"),
+                query: b"PATH",
+                want_entries: &[(b"PATH", b"D:\\bin")],
+                want_getenv: Some(b"F:\\app"),
+                want_import_op: Some(ImportOp::Set(ImportKey::Str(b"PATH"), c"F:\\app")),
+            },
+            Case {
+                name: "duplicate host case variants keep first host entry",
+                host: &[(b"FOO", b"first"), (b"foo", b"second")],
+                pool: &[],
+                write: WriteAction::None,
+                query: b"foo",
+                want_entries: &[(b"FOO", b"first")],
+                want_getenv: Some(b"first"),
+                want_import_op: None,
+            },
+        ];
+        for case in cases {
+            let host = case.host.iter().map(|&(k, v)| (k.to_vec(), v.to_vec()));
+            let pool: BTreeMap<String, String> = case
+                .pool
+                .iter()
+                .map(|&(k, v)| (k.to_owned(), v.to_owned()))
+                .collect();
+            let merged = MergedEnv::from_pairs(host, &pool);
+            let got_entries: Vec<(&[u8], &[u8])> = merged
+                .entries
+                .iter()
+                .map(|(k, v)| (k.as_ref(), v.as_ref()))
+                .collect();
+            assert_eq!(got_entries, case.want_entries, "{}", case.name);
+            assert_eq!(merged.exact.len(), merged.entries.len(), "{}", case.name);
+
+            let mut writes = Vec::new();
+            match case.write {
+                WriteAction::None => {}
+                WriteAction::Set(k, v) => write_env(&mut writes, k, Some(v.to_owned())),
+                WriteAction::Delete(k) => write_env(&mut writes, k, None),
+            }
+            let got_getenv = match find_write(&writes, case.query) {
+                Some(Some(val)) => Some(val.to_bytes()),
+                Some(None) => None,
+                None => merged
+                    .index(case.query)
+                    .map(|idx| merged.entries[idx].1.as_ref()),
+            };
+            assert_eq!(got_getenv, case.want_getenv, "{}", case.name);
+
+            if let Some((k, v)) = writes.first() {
+                let got_op = resolve_import_op(Some(&merged), k, v.as_deref());
+                assert_eq!(got_op, case.want_import_op, "{}", case.name);
+            }
         }
     }
 }

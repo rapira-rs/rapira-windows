@@ -72,6 +72,7 @@ unsafe fn flatten_throwable(dst: *mut zval, ex: *mut zend_object, depth: i32) {
                 &mut flat,
             );
         }
+        zval_ptr_dtor(&mut rv);
     }
 }
 

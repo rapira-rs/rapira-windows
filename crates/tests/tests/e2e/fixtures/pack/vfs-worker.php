@@ -144,6 +144,33 @@ while (true) {
         $allowedGlobIter = (new GlobIterator('/app/public/*.txt'))->count();
         $blockedReadlink = $publicObdSet && @readlink('/app/downloads/sub/link.bin') === false;
         $blockedSplRealpath = $publicObdSet && @(new SplFileInfo('/app/downloads/sub/link.bin'))->getRealPath() === false;
+        $drivePrefix = (is_string($tmpDir) && strlen($tmpDir) >= 2 && $tmpDir[1] === ':')
+            ? substr($tmpDir, 0, 2)
+            : 'C:';
+        $obdBlockedRead = static function (string $target): bool {
+            $warnings = [];
+            set_error_handler(static function (int $severity, string $msg) use (&$warnings): bool {
+                $warnings[] = $msg;
+                return true;
+            });
+            try {
+                $ok = file_get_contents($target);
+            } finally {
+                restore_error_handler();
+            }
+            $joined = implode("\n", $warnings);
+            return $ok === false
+                && str_contains($joined, 'open_basedir')
+                && str_contains($joined, 'Operation not permitted');
+        };
+        $blockedHostFile = $publicObdSet && $obdBlockedRead($tmpDir . '/outside-obd.txt');
+        $blockedHostDriveApp = $publicObdSet && $obdBlockedRead($drivePrefix . '\\app\\public\\asset.txt');
+        try {
+            @(new SplFileInfo('/app/config/settings.ini'))->isReadable();
+            $blockedSplIsReadable = false;
+        } catch (RuntimeException $e) {
+            $blockedSplIsReadable = str_contains($e->getMessage(), 'open_basedir');
+        }
 
         // Include-path shadow in a forbidden host dir must not bypass open_basedir.
         $prevIncShadow = get_include_path();
@@ -199,6 +226,9 @@ while (true) {
             'allowed_glob_iter' => $allowedGlobIter,
             'blocked_readlink' => $blockedReadlink,
             'blocked_spl_realpath' => $blockedSplRealpath,
+            'blocked_host_file' => $blockedHostFile,
+            'blocked_host_drive_app' => $blockedHostDriveApp,
+            'blocked_spl_is_readable' => $blockedSplIsReadable,
             'shadow_line' => $shadowLine,
             'shadow_pathname' => $shadowPathname,
             'file_wrapper_called' => $fileWrapperCalled,
@@ -355,6 +385,13 @@ while (true) {
         return $ok === false && str_contains($msg, 'Read-only file system');
     };
     $roTouch = $roBuiltin(static fn (): bool => @touch('/app/worker.php'));
+    $roTouchAtimeOnly = $roBuiltin(static function (): bool {
+        try {
+            return @touch('/app/worker.php', null, 123);
+        } catch (Throwable) {
+            return true;
+        }
+    });
     $roChmod = $roBuiltin(static fn (): bool => @chmod('/app/worker.php', 0644));
     $roChown = $roBuiltin(static fn (): bool => @chown('/app/worker.php', 0));
     $roLchown = !function_exists('lchown')
@@ -417,6 +454,7 @@ while (true) {
         'ro_mkdir' => @mkdir('/app/newdir') === false,
         'ro_rename' => @rename('/app/worker.php', '/app/other.php') === false,
         'ro_touch' => $roTouch,
+        'ro_touch_atime_only' => $roTouchAtimeOnly,
         'ro_chmod' => $roChmod,
         'ro_chown' => $roChown,
         'ro_lchown' => $roLchown,

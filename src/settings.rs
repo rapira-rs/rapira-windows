@@ -42,11 +42,11 @@ fn config_dir(path: &Path) -> anyhow::Result<PathBuf> {
     // The parent of a bare file name is empty. `absolute` avoids `canonicalize` so relative paths keep their link base.
     let abs = std::path::absolute(path)
         .with_context(|| format!("resolving config file {}", path.display()))?;
-    Ok(abs
+    let parent = abs
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."))
-        .to_path_buf())
+        .unwrap_or(Path::new("."));
+    Ok(rapira_bundle::strip_verbatim(parent))
 }
 
 pub fn resolve(path: &Path) -> anyhow::Result<Settings> {
@@ -258,6 +258,11 @@ mod tests {
                 name: "explicit host path keeps parent",
                 input: "C:/srv/app/rapira.toml",
                 want: "C:/srv/app",
+            },
+            Case {
+                name: "verbatim host config path strips verbatim prefix on parent",
+                input: r"\\?\C:\srv\app\rapira.toml",
+                want: r"C:\srv\app",
             },
         ];
         for case in cases {

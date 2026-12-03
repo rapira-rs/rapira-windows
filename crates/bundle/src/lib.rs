@@ -15,6 +15,7 @@ pub use archive::{
 };
 pub use embed::{
     binary_has_embedded_bundle, embed_into_binary, find_embedded, has_embedded_bundle,
+    strip_verbatim,
 };
 pub use vfs::{
     DirEntry, GLOB_BRACE, GLOB_MARK, GLOB_NOCHECK, GLOB_NOESCAPE, GLOB_NOSORT, GLOB_ONLYDIR,
@@ -68,6 +69,6 @@ pub fn vfs_stat(path: &Path) -> Option<io::Result<VfsMeta>> {
 }
 
 /// Opens a regular file from the active VFS when `path` targets `/app`.
-pub fn vfs_open_file(path: &Path) -> Option<io::Result<(Bytes, VfsMeta)>> {
+pub(crate) fn vfs_open_file(path: &Path) -> Option<io::Result<(Bytes, VfsMeta)>> {
     vfs()?.open_file_io(path)
 }

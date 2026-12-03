@@ -117,7 +117,8 @@ fn resolve_output_path(output: &Path) -> anyhow::Result<PathBuf> {
     Ok(canon_parent.join(file_name))
 }
 
-fn strip_verbatim(path: &Path) -> PathBuf {
+/// Removes Windows verbatim prefixes (`\\?\` and `\\?\UNC\`) so host paths resolve normally.
+pub fn strip_verbatim(path: &Path) -> PathBuf {
     let s = path.to_string_lossy();
     if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
         PathBuf::from(format!(r"\\{unc}"))
@@ -153,7 +154,7 @@ fn embed_bytes(base_binary: &[u8], bundle_bytes: &[u8]) -> anyhow::Result<Vec<u8
     );
     let pe = parse_supported_pe64(base_binary)?;
     ensure!(
-        extract_from_bytes_with_pe(&pe, base_binary).is_none(),
+        extract_from_bytes(base_binary).is_none(),
         "base binary already contains an embedded bundle"
     );
 
@@ -207,8 +208,8 @@ fn embed_bytes(base_binary: &[u8], bundle_bytes: &[u8]) -> anyhow::Result<Vec<u8
     out.extend_from_slice(&base_binary[..copy_len]);
     if let Some(dir_off) = clear_cert_dir_off {
         out[dir_off..dir_off + DATA_DIR_SIZE].fill(0);
-        out[checksum_off..checksum_off + 4].fill(0);
     }
+    out[checksum_off..checksum_off + 4].fill(0);
     out.extend_from_slice(bundle_bytes);
     out.extend_from_slice(&(bundle_bytes.len() as u64).to_le_bytes());
     out.extend_from_slice(TRAILER_MAGIC);
@@ -239,38 +240,11 @@ fn pe_min_overlay_offset(pe: &PeFile64<'_>, nt_off: usize) -> anyhow::Result<usi
 }
 
 fn extract_from_bytes(bytes: &[u8]) -> Option<&[u8]> {
-    let pe = parse_supported_pe64(bytes).ok()?;
-    extract_from_bytes_with_pe(&pe, bytes)
-}
-
-fn extract_from_bytes_with_pe<'a>(pe: &PeFile64<'_>, bytes: &'a [u8]) -> Option<&'a [u8]> {
-    if let Some(range) = trailer_range(bytes, bytes.len()) {
-        return Some(&bytes[range]);
-    }
-    let cert_off = pe_cert_offset_from_pe(pe, bytes.len() as u64)?;
-    let cert_off_usize = usize::try_from(cert_off).ok()?;
-    let max_pad = if cert_off_usize.is_multiple_of(8) {
-        7
-    } else {
-        0
-    };
-    for pad in 0..=max_pad {
-        let end = cert_off_usize.checked_sub(pad)?;
-        if !bytes[end..cert_off_usize].iter().all(|&b| b == 0) {
-            break;
-        }
-        if let Some(range) = trailer_range(bytes, end) {
-            return Some(&bytes[range]);
-        }
-    }
-    None
-}
-
-fn pe_cert_offset_from_pe(pe: &PeFile64<'_>, file_len: u64) -> Option<u64> {
-    let cert_dir = pe.data_directory(pe::IMAGE_DIRECTORY_ENTRY_SECURITY)?;
-    let cert_off = u64::from(cert_dir.virtual_address.get(LE));
-    let cert_size = u64::from(cert_dir.size.get(LE));
-    valid_cert_table_offset(cert_off, cert_size, file_len)
+    let mut cursor = std::io::Cursor::new(bytes);
+    let range = locate_bundle(&mut cursor, bytes.len() as u64).ok()??;
+    let start = usize::try_from(range.start).ok()?;
+    let end = usize::try_from(range.end).ok()?;
+    bytes.get(start..end)
 }
 
 fn valid_cert_table_offset(cert_off: u64, cert_size: u64, file_len: u64) -> Option<u64> {
@@ -282,32 +256,6 @@ fn valid_cert_table_offset(cert_off: u64, cert_size: u64, file_len: u64) -> Opti
         return None;
     }
     Some(cert_off)
-}
-
-fn parse_trailer_bundle_len(trailer: &[u8], end: usize) -> Option<usize> {
-    if trailer.len() != TRAILER_LEN || &trailer[8..] != TRAILER_MAGIC {
-        return None;
-    }
-    let len_u64 = u64::from_le_bytes(trailer[..8].try_into().ok()?);
-    if len_u64 < MAGIC.len() as u64 || len_u64 > MAX_EMBEDDED_BYTES {
-        return None;
-    }
-    let len = usize::try_from(len_u64).ok()?;
-    end.checked_sub(TRAILER_LEN)?.checked_sub(len)?;
-    Some(len)
-}
-
-fn trailer_range(bytes: &[u8], end: usize) -> Option<Range<usize>> {
-    if end < TRAILER_LEN || end > bytes.len() {
-        return None;
-    }
-    let trailer = &bytes[end - TRAILER_LEN..end];
-    let len = parse_trailer_bundle_len(trailer, end)?;
-    let start = end - TRAILER_LEN - len;
-    if &bytes[start..start + MAGIC.len()] != MAGIC {
-        return None;
-    }
-    Some(start..start + len)
 }
 
 fn open_current_exe() -> anyhow::Result<File> {
@@ -483,18 +431,25 @@ fn locate_before_cert_in_reader<R: Read + Seek>(
     Ok(None)
 }
 
+fn locate_bundle<R: Read + Seek>(
+    reader: &mut R,
+    file_len: u64,
+) -> anyhow::Result<Option<Range<u64>>> {
+    if let Some(range) = locate_in_reader(reader, file_len, file_len)? {
+        return Ok(Some(range));
+    }
+    let Some(cert_off) = pe_cert_offset_from_reader(reader, file_len)? else {
+        return Ok(None);
+    };
+    locate_before_cert_in_reader(reader, cert_off, file_len)
+}
+
 fn locate_in_file(file: &mut File) -> anyhow::Result<Option<Range<u64>>> {
     let file_len = file
         .metadata()
         .context("reading current executable metadata")?
         .len();
-    if let Some(range) = locate_in_reader(file, file_len, file_len)? {
-        return Ok(Some(range));
-    }
-    let Some(cert_off) = pe_cert_offset_from_reader(file, file_len)? else {
-        return Ok(None);
-    };
-    locate_before_cert_in_reader(file, cert_off, file_len)
+    locate_bundle(file, file_len)
 }
 
 fn read_u16_le(buf: &[u8], off: usize) -> anyhow::Result<u16> {
@@ -673,7 +628,52 @@ mod tests {
     }
 
     #[test]
+    fn strip_verbatim_removes_windows_device_prefixes() {
+        struct Case {
+            name: &'static str,
+            input: &'static str,
+            want: &'static str,
+        }
+        let cases = [
+            Case {
+                name: "strips drive verbatim prefix",
+                input: r"\\?\C:\app\index.php",
+                want: r"C:\app\index.php",
+            },
+            Case {
+                name: "rewrites unc verbatim prefix",
+                input: r"\\?\UNC\fileserver\share\index.php",
+                want: r"\\fileserver\share\index.php",
+            },
+            Case {
+                name: "leaves standard drive path unchanged",
+                input: r"C:\app\index.php",
+                want: r"C:\app\index.php",
+            },
+            Case {
+                name: "leaves vfs path unchanged",
+                input: "/app/index.php",
+                want: "/app/index.php",
+            },
+        ];
+        for case in cases {
+            assert_eq!(
+                strip_verbatim(Path::new(case.input)),
+                PathBuf::from(case.want),
+                "{}",
+                case.name
+            );
+        }
+    }
+
+    #[test]
     fn embed_and_extract_pe64_round_trip_cases() {
+        let mut unsigned_with_checksum = minimal_pe64(pe::IMAGE_FILE_MACHINE_AMD64, false);
+        let checksum_off = 0x80usize
+            + offset_of!(pe::ImageNtHeaders64, optional_header)
+            + offset_of!(pe::ImageOptionalHeader64, check_sum);
+        write_u32_le(&mut unsigned_with_checksum, checksum_off, 0x1234_5678);
+
         struct Case {
             name: &'static str,
             base: Vec<u8>,
@@ -685,6 +685,12 @@ mod tests {
                 name: "unsigned amd64 pe64 embeds and extracts trailer cleanly",
                 base: minimal_pe64(pe::IMAGE_FILE_MACHINE_AMD64, false),
                 payload_len: 37,
+                expected_base_len: 0x400,
+            },
+            Case {
+                name: "unsigned amd64 pe64 with checksum clears checksum before embedding",
+                base: unsigned_with_checksum,
+                payload_len: 24,
                 expected_base_len: 0x400,
             },
             Case {

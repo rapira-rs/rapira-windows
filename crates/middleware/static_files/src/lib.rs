@@ -93,6 +93,27 @@ impl BodyStream for ServeDirStream {
     }
 }
 
+/// Returns true if `segment` names a Windows DOS device (`CON`, `PRN`, `AUX`, `NUL`, `COM1` to `COM9`, `LPT1` to `LPT9`).
+fn is_reserved_dos_name(segment: &str) -> bool {
+    let trimmed = segment.trim_end_matches(['.', ' ']);
+    let stem = trimmed
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ');
+    if stem.eq_ignore_ascii_case("CON")
+        || stem.eq_ignore_ascii_case("PRN")
+        || stem.eq_ignore_ascii_case("AUX")
+        || stem.eq_ignore_ascii_case("NUL")
+    {
+        return true;
+    }
+    let bytes = stem.as_bytes();
+    bytes.len() == 4
+        && (bytes[..3].eq_ignore_ascii_case(b"COM") || bytes[..3].eq_ignore_ascii_case(b"LPT"))
+        && matches!(bytes[3], b'1'..=b'9')
+}
+
 impl StaticFiles {
     /// A relative `root` resolves against the process working directory.
     /// `forbid` holds ASCII case-insensitive file-name suffixes with a leading dot.
@@ -128,7 +149,7 @@ impl StaticFiles {
         let Ok(decoded) = percent_encoding::percent_decode_str(path).decode_utf8() else {
             return false;
         };
-        // Reject Windows aliases before suffix filtering: ADS, alternate separators, and 8.3 names.
+        // Reject Windows aliases before suffix filtering: ADS, alternate separators, 8.3 names, and DOS device names.
         if decoded.contains(['\\', ':']) {
             return false;
         }
@@ -138,6 +159,7 @@ impl StaticFiles {
                     .as_bytes()
                     .windows(2)
                     .any(|p| p[0] == b'~' && p[1].is_ascii_digit())
+                || is_reserved_dos_name(segment)
         }) {
             return false;
         }
@@ -469,6 +491,86 @@ mod tests {
             Case {
                 name: "allowed suffix with an encoded final space",
                 path: "/app.css%20",
+                allowed: true,
+            },
+            Case {
+                name: "reserved DOS device NUL",
+                path: "/NUL",
+                allowed: false,
+            },
+            Case {
+                name: "reserved DOS device NUL with extension",
+                path: "/NUL.css",
+                allowed: false,
+            },
+            Case {
+                name: "reserved DOS device CON",
+                path: "/CON",
+                allowed: false,
+            },
+            Case {
+                name: "reserved DOS device PRN with extension",
+                path: "/PRN.txt",
+                allowed: false,
+            },
+            Case {
+                name: "reserved DOS device AUX",
+                path: "/AUX",
+                allowed: false,
+            },
+            Case {
+                name: "reserved DOS device COM1",
+                path: "/COM1",
+                allowed: false,
+            },
+            Case {
+                name: "reserved DOS device COM1 with extension",
+                path: "/COM1.js",
+                allowed: false,
+            },
+            Case {
+                name: "reserved DOS device LPT9",
+                path: "/LPT9",
+                allowed: false,
+            },
+            Case {
+                name: "reserved DOS device inside subdirectory",
+                path: "/sub/nul.js",
+                allowed: false,
+            },
+            Case {
+                name: "reserved DOS device as directory segment",
+                path: "/CON/app.css",
+                allowed: false,
+            },
+            Case {
+                name: "reserved DOS device with trailing dot and encoded space",
+                path: "/NUL.%20.css",
+                allowed: false,
+            },
+            Case {
+                name: "reserved DOS device with trailing space before extension",
+                path: "/NUL%20.css",
+                allowed: false,
+            },
+            Case {
+                name: "non-reserved console file",
+                path: "/console.js",
+                allowed: true,
+            },
+            Case {
+                name: "non-reserved null file",
+                path: "/null.txt",
+                allowed: true,
+            },
+            Case {
+                name: "non-reserved com10 file",
+                path: "/com10.js",
+                allowed: true,
+            },
+            Case {
+                name: "non-reserved lpt0 file",
+                path: "/lpt0.js",
                 allowed: true,
             },
         ];

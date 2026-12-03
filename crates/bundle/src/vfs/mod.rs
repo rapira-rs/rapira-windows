@@ -640,13 +640,17 @@ pub(super) fn normalize_slashes(raw: &str) -> Cow<'_, str> {
     }
 }
 
-/// Returns `true` for Windows drive prefixes (`C:...`) and UNC or device prefixes (`\\...`, `//?/`, `//./`).
+/// Returns `true` for Windows drive prefixes (`C:...`, `/C:...`, `\C:...`) and UNC or device prefixes (`\\...`, `//...`).
 pub(super) fn has_windows_host_prefix(raw: &str) -> bool {
     let bytes = raw.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        return true;
-    }
-    raw.starts_with(r"\\") || raw.starts_with("//?/") || raw.starts_with("//./")
+    let has_drive = (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+        || (bytes.len() >= 3
+            && matches!(bytes[0], b'/' | b'\\')
+            && bytes[1].is_ascii_alphabetic()
+            && bytes[2] == b':');
+    let is_unc =
+        bytes.len() >= 2 && matches!(bytes[0], b'/' | b'\\') && matches!(bytes[1], b'/' | b'\\');
+    has_drive || is_unc
 }
 
 fn is_unc_or_device_raw(raw: &str) -> bool {
@@ -679,9 +683,6 @@ fn base_allows_target(base: &str, target: &str, allow_subpath: bool) -> bool {
             && target.len() > base.len()
             && target.as_bytes()[base.len()] == b'/'
             && target[..base.len()].eq_ignore_ascii_case(base);
-    }
-    if base == "/" && target.starts_with('/') {
-        return true;
     }
     target == base
         || (allow_subpath
@@ -942,6 +943,13 @@ pub(super) mod tests {
                 want: Err("outside"),
             },
             Case {
+                name: "forward-slash UNC path with parent traversal stays outside even with virtual cwd",
+                raw: "//server/share/../../app/worker.php",
+                cwd: Some("/app"),
+                follow: true,
+                want: Err("outside"),
+            },
+            Case {
                 name: "file scheme strips prefix and resolves inside mount",
                 raw: "file:///app/worker.php",
                 cwd: None,
@@ -951,6 +959,13 @@ pub(super) mod tests {
             Case {
                 name: "file scheme with Windows drive stays outside",
                 raw: r"file:///C:\app\worker.php",
+                cwd: Some("/app"),
+                follow: true,
+                want: Err("outside"),
+            },
+            Case {
+                name: "file scheme with slash-prefixed Windows drive and parent traversal stays outside",
+                raw: "file:///C:/../app/worker.php",
                 cwd: Some("/app"),
                 follow: true,
                 want: Err("outside"),
@@ -1311,6 +1326,16 @@ pub(super) mod tests {
             IsVfsCase {
                 name: "Windows drive path is not VFS path",
                 path: r"C:\app\rapira.toml",
+                want: false,
+            },
+            IsVfsCase {
+                name: "forward-slash UNC path is not VFS path",
+                path: "//server/share/../../app/rapira.toml",
+                want: false,
+            },
+            IsVfsCase {
+                name: "slash-prefixed drive path is not VFS path",
+                path: "/C:/../app/rapira.toml",
                 want: false,
             },
             IsVfsCase {

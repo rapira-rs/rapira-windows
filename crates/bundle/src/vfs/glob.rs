@@ -81,7 +81,6 @@ impl Vfs {
 
         let mut walker = GlobWalker {
             vfs: self,
-            noescape: flags & GLOB_NOESCAPE != 0,
             require_dir: false,
             append_slash: false,
             stayed_in_mount: false,
@@ -172,7 +171,6 @@ impl Vfs {
 
 struct GlobWalker<'a> {
     vfs: &'a Vfs,
-    noescape: bool,
     require_dir: bool,
     append_slash: bool,
     stayed_in_mount: bool,
@@ -239,7 +237,7 @@ impl<'a> GlobWalker<'a> {
                     self.stayed_in_mount = true;
                     return;
                 };
-                if is_literal_segment(seg, self.noescape) {
+                if is_literal_segment(seg) {
                     if let Ok(idx) = children.binary_search_by(|c| c.name.as_str().cmp(seg)) {
                         self.visit_child(&children[idx], rest, hops);
                     } else {
@@ -249,7 +247,7 @@ impl<'a> GlobWalker<'a> {
                 }
                 let mut matched_any = false;
                 for child in children {
-                    if !match_segment(seg, &child.name, self.noescape) {
+                    if !match_segment(seg, &child.name) {
                         continue;
                     }
                     matched_any = true;
@@ -357,9 +355,8 @@ fn push_display(buf: &mut String, part: &str) {
     buf.push_str(part);
 }
 
-fn is_literal_segment(seg: &str, noescape: bool) -> bool {
-    !seg.bytes()
-        .any(|b| matches!(b, b'*' | b'?' | b'[') || (!noescape && b == b'\\'))
+fn is_literal_segment(seg: &str) -> bool {
+    !seg.bytes().any(|b| matches!(b, b'*' | b'?' | b'['))
 }
 
 /// Writes the mount display prefix from `raw_segs` into `out` while skipping `.` components.
@@ -460,7 +457,6 @@ trait GlobAtom: Copy + Ord {
     const BANG: Self;
     const CARET: Self;
     const DASH: Self;
-    const BACKSLASH: Self;
 }
 
 impl GlobAtom for u8 {
@@ -471,7 +467,6 @@ impl GlobAtom for u8 {
     const BANG: Self = b'!';
     const CARET: Self = b'^';
     const DASH: Self = b'-';
-    const BACKSLASH: Self = b'\\';
 }
 
 impl GlobAtom for char {
@@ -482,7 +477,6 @@ impl GlobAtom for char {
     const BANG: Self = '!';
     const CARET: Self = '^';
     const DASH: Self = '-';
-    const BACKSLASH: Self = '\\';
 }
 
 trait GlobInput {
@@ -520,19 +514,19 @@ impl GlobInput for str {
     }
 }
 
-fn match_segment(pattern: &str, text: &str, noescape: bool) -> bool {
+fn match_segment(pattern: &str, text: &str) -> bool {
     // POSIX glob requires a leading '.' in text to match an explicit leading '.' in pattern.
     if text.starts_with('.') && !pattern.starts_with('.') {
         return false;
     }
     if pattern.is_ascii() && text.is_ascii() {
-        match_segment_with(pattern.as_bytes(), text.as_bytes(), noescape)
+        match_segment_with(pattern.as_bytes(), text.as_bytes())
     } else {
-        match_segment_with(pattern, text, noescape)
+        match_segment_with(pattern, text)
     }
 }
 
-fn match_segment_with<I: GlobInput + ?Sized>(p: &I, t: &I, noescape: bool) -> bool {
+fn match_segment_with<I: GlobInput + ?Sized>(p: &I, t: &I) -> bool {
     let mut pi = 0usize;
     let mut ti = 0usize;
     let mut star_pi: Option<usize> = None;
@@ -551,7 +545,7 @@ fn match_segment_with<I: GlobInput + ?Sized>(p: &I, t: &I, noescape: bool) -> bo
             star_ti = ti;
             continue;
         }
-        if let Some(next_pi) = match_single_with(p, pi, tch, noescape) {
+        if let Some(next_pi) = match_single_with(p, pi, tch) {
             pi = next_pi;
             ti = next_ti;
             continue;
@@ -573,12 +567,7 @@ fn match_segment_with<I: GlobInput + ?Sized>(p: &I, t: &I, noescape: bool) -> bo
     pi == p.byte_len()
 }
 
-fn match_single_with<I: GlobInput + ?Sized>(
-    p: &I,
-    pi: usize,
-    ch: I::Atom,
-    noescape: bool,
-) -> Option<usize> {
+fn match_single_with<I: GlobInput + ?Sized>(p: &I, pi: usize, ch: I::Atom) -> Option<usize> {
     let (first, after_first) = p.next_at(pi)?;
     if first == I::Atom::QMARK {
         return Some(after_first);
@@ -594,33 +583,15 @@ fn match_single_with<I: GlobInput + ?Sized>(
         };
         let mut matched = false;
         let start = j;
-        while let Some((c, after_c)) = p.next_at(j) {
-            if c == I::Atom::RBRACKET && j != start {
+        while let Some((lo, next_j)) = p.next_at(j) {
+            if lo == I::Atom::RBRACKET && j != start {
                 break;
             }
-            let (lo, next_j) = if !noescape && c == I::Atom::BACKSLASH {
-                let Some((ec, after_ec)) = p.next_at(after_c) else {
-                    j = p.byte_len();
-                    break;
-                };
-                (ec, after_ec)
-            } else {
-                (c, after_c)
-            };
             if let Some((dash, after_dash)) = p.next_at(next_j)
                 && dash == I::Atom::DASH
-                && let Some((raw_hi, after_raw_hi)) = p.next_at(after_dash)
-                && raw_hi != I::Atom::RBRACKET
+                && let Some((hi, after_hi)) = p.next_at(after_dash)
+                && hi != I::Atom::RBRACKET
             {
-                let (hi, after_hi) = if !noescape && raw_hi == I::Atom::BACKSLASH {
-                    let Some((ec, after_ec)) = p.next_at(after_raw_hi) else {
-                        j = p.byte_len();
-                        break;
-                    };
-                    (ec, after_ec)
-                } else {
-                    (raw_hi, after_raw_hi)
-                };
                 matched |= ch >= lo && ch <= hi;
                 j = after_hi;
             } else {
@@ -633,12 +604,6 @@ fn match_single_with<I: GlobInput + ?Sized>(
                 (matched != negate).then_some(after_close)
             }
             _ => (ch == I::Atom::LBRACKET).then_some(after_first),
-        };
-    }
-    if !noescape && first == I::Atom::BACKSLASH {
-        return match p.next_at(after_first) {
-            Some((ec, after_ec)) => (ch == ec).then_some(after_ec),
-            None => (ch == I::Atom::BACKSLASH).then_some(after_first),
         };
     }
     (ch == first).then_some(after_first)

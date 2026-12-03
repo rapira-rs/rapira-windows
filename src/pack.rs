@@ -43,13 +43,13 @@ pub(crate) fn run(args: PackArgs) -> anyhow::Result<()> {
 
     let config_rel = validate_relative_path(&args.config)
         .with_context(|| format!("invalid --config path {:?}", args.config))?;
-    validate_config(&app_dir.join(&config_rel))?;
+    validate_config(&join_rel(&app_dir, &config_rel))?;
 
     let php_ini_rel = match &args.php_ini {
         Some(rel) => {
             let valid = validate_relative_path(rel)
                 .with_context(|| format!("invalid --php-ini path {rel:?}"))?;
-            let full = app_dir.join(&valid);
+            let full = join_rel(&app_dir, &valid);
             ensure!(
                 full.is_file(),
                 "php.ini file {} does not exist or is not a regular file",
@@ -98,6 +98,14 @@ pub(crate) fn run(args: PackArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn join_rel(base: &Path, rel: &str) -> PathBuf {
+    let mut out = base.to_path_buf();
+    for seg in rel.split('/').filter(|s| !s.is_empty()) {
+        out.push(seg);
+    }
+    out
+}
+
 fn validate_config(config_path: &Path) -> anyhow::Result<()> {
     let text = fs::read_to_string(config_path)
         .with_context(|| format!("reading config file {}", config_path.display()))?;
@@ -109,4 +117,44 @@ fn validate_config(config_path: &Path) -> anyhow::Result<()> {
         config_path.display()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn join_rel_preserves_windows_separators_under_verbatim_root() {
+        struct Case {
+            name: &'static str,
+            base: &'static str,
+            rel: &'static str,
+            want: &'static str,
+        }
+        let cases = [
+            Case {
+                name: "nested relative path under verbatim drive root",
+                base: r"\\?\C:\app",
+                rel: "sub/rapira.toml",
+                want: r"\\?\C:\app\sub\rapira.toml",
+            },
+            Case {
+                name: "single segment under verbatim drive root",
+                base: r"\\?\C:\app",
+                rel: "rapira.toml",
+                want: r"\\?\C:\app\rapira.toml",
+            },
+            Case {
+                name: "nested relative path under verbatim UNC root",
+                base: r"\\?\UNC\server\share\app",
+                rel: "config/php.ini",
+                want: r"\\?\UNC\server\share\app\config\php.ini",
+            },
+        ];
+        for case in cases {
+            let got = join_rel(Path::new(case.base), case.rel);
+            assert_eq!(got.to_string_lossy(), case.want, "{}", case.name);
+            assert!(!got.to_string_lossy().contains('/'), "{}", case.name);
+        }
+    }
 }
