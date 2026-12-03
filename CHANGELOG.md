@@ -2,42 +2,56 @@
 
 ## [0.10.0](https://github.com/rapira-rs/rapira-windows/compare/v0.9.2...v0.10.0) (2026-12-03)
 
+### ⚠️ Breaking Changes
 
-### ⚠ BREAKING CHANGES
+- 🧹 **Server and Pool Configuration**: Renamed `[supervisor]` to `[server]`, `process_control_timeout_secs` to `stop_timeout_secs`, and `[<plugin>.pool].processes` to `workers`. Update `rapira.toml` because unknown keys fail startup, [#36](https://github.com/rapira-rs/rapira-windows/pull/36).
+- 🧹 **Bundled Extensions**: Removed the `redis` extension from Windows release bundles because it is unsafe under ZTS PHP, [#36](https://github.com/rapira-rs/rapira-windows/pull/36).
+- 🧹 **gRPC Response Metadata Ownership**: `$call->getResponseMetadata()` now returns the call object itself (`UnaryCall` or `ServerStreamingCall`). Do not keep a reference to the returned object after finalizing the call, [#36](https://github.com/rapira-rs/rapira-windows/pull/36).
+- 🧹 **HTTP Content-Length Validation**: `Exchange::writeHead()` now throws `\ValueError` when `content-length` repeats or is not a non-negative integer, [#36](https://github.com/rapira-rs/rapira-windows/pull/36).
 
-* sync Windows server with Rapira 0.10.0
-* sync Windows server with Rapira 0.10.0 ([#36](https://github.com/rapira-rs/rapira-windows/issues/36))
-* **server,obs,cli:** sync server supervisor, observability, pack CLI, and docs
-* **grpc,auth:** add server streaming, remote schemas, and constant-time auth
-* **http,middleware:** sync sharded HTTP I/O, compress, and static_files with 0.10.0
-* **sapi,php_build:** sync ZTS SAPI engine, pool, env, objects, watchdog, and VFS
-* **bundle,config,net:** add PE64 bundle and sync config and TCP listener with 0.10.0
+### 🎯 Core
 
-### Features
+- ✨ **Pool Environment Variables**: Added `[http.pool.env]` and `[grpc.pool.env]` tables with thread-local `putenv()` isolation and case-insensitive Windows `PATH` handling. Pool variables populate `$_SERVER`, `$_ENV`, `getenv()`, and `${NAME}` in `php.ini`, [#36](https://github.com/rapira-rs/rapira-windows/pull/36).
+- ✨ **Boot Failure Backoff**: Added `[<plugin>.pool].max_boot_failures` (default `5`, `0` disables the limit). Failed worker boots back off from 500 ms to 5 s and stop the server with exit code `70` if reached before the pool serves a request, [#36](https://github.com/rapira-rs/rapira-windows/pull/36).
+- ✨ **Request Watchdog and Execution Clock**: Added `[<plugin>.pool].request_terminate_timeout_secs` to interrupt hung PHP workers and exit with code `124` when every worker in a pool stays blocked past the five-second grace period. Accepted `[<plugin>.pool].execution_clock` (`"wall"` or `"cpu"`) for configuration parity while using Windows wall-clock timers, [#36](https://github.com/rapira-rs/rapira-windows/pull/36).
+- ✨ **Object Inspection API**: Added `\Rapira\count_objects()` and `\Rapira\get_objects(array $classes = [])` to inspect live PHP objects without creating strong references, [#36](https://github.com/rapira-rs/rapira-windows/pull/36).
+- 🐛 **Session, Shutdown, and PHP 8.6 Support**: Added support for ZTS PHP 8.6 with zero-copy POST bodies via `pre_request_init`, saved active PHP sessions before sending responses, reported uncaught exceptions from `register_shutdown_function()` in worker mode, entered the entrypoint directory per worker thread, and reported the loaded PHP version in `X-Powered-By`, [#36](https://github.com/rapira-rs/rapira-windows/pull/36).
+- ⚡ **Worker Scheduling and Boot**: Woke the most recently parked worker first for queued work and cached constant `$_SERVER` entries once per worker, [#36](https://github.com/rapira-rs/rapira-windows/pull/36).
 
-* add Windows PowerShell installer ([08163df](https://github.com/rapira-rs/rapira-windows/commit/08163df7aee65fb34ed81f8f571f4679c577118f))
-* add Windows PowerShell installer ([c4ff41c](https://github.com/rapira-rs/rapira-windows/commit/c4ff41c6bbbf2108e7c69d34d05d679210a7e094))
-* **bundle,config,net:** add PE64 bundle and sync config and TCP listener with 0.10.0 ([1020461](https://github.com/rapira-rs/rapira-windows/commit/10204616702b7fb0783dd0b988ddada388502a48))
-* **ci,tests:** add PHP 8.6 support, remove redis, and sync 0.10.0 test suite ([d25ca1f](https://github.com/rapira-rs/rapira-windows/commit/d25ca1f2710e1bcf6f068687c3dbd3095539d738))
-* **grpc,auth:** add server streaming, remote schemas, and constant-time auth ([34c0ad5](https://github.com/rapira-rs/rapira-windows/commit/34c0ad59462d0ebb5284f9d1b3d7a68001d0f561))
-* **http,middleware:** sync sharded HTTP I/O, compress, and static_files with 0.10.0 ([8b4b450](https://github.com/rapira-rs/rapira-windows/commit/8b4b4502c9ee5973c2b5248f40932793ea202b71))
-* **sapi,php_build:** sync ZTS SAPI engine, pool, env, objects, watchdog, and VFS ([66bf493](https://github.com/rapira-rs/rapira-windows/commit/66bf4930ff6cba01077dd331027356d209850a6d))
-* **server,obs,cli:** sync server supervisor, observability, pack CLI, and docs ([cb6b959](https://github.com/rapira-rs/rapira-windows/commit/cb6b959d6421da66710f699ebe78cf59a6422b08))
-* sync Windows server with Rapira 0.10.0 ([1575180](https://github.com/rapira-rs/rapira-windows/commit/15751806243e3c522254edac6d5cc8eb6b4dfa29))
-* sync Windows server with Rapira 0.10.0 ([#36](https://github.com/rapira-rs/rapira-windows/issues/36)) ([1575180](https://github.com/rapira-rs/rapira-windows/commit/15751806243e3c522254edac6d5cc8eb6b4dfa29))
+### 📦 `rapira pack` and VFS
 
+- ✨ **PE64 Application Packing**: Added `rapira pack <APP_DIR> -o <PATH>` to embed a PHP application, `rapira.toml`, and optional `--php-ini` into a 64-bit PE `rapira.exe` executable with zstd compression and SHA-256 verification, [#36](https://github.com/rapira-rs/rapira-windows/pull/36).
+- ✨ **In-Memory `/app` VFS**: Packed executables on PHP 8.5 and 8.6 mount the application read-only at `/app` in memory, supporting PHP stream wrappers, `stat`, `glob`, `SplFileInfo`/`SplFileObject`, `opcache.preload`, `open_basedir`, `StaticFiles`, `Exchange::sendFile()`, and gRPC schema and token files, [#36](https://github.com/rapira-rs/rapira-windows/pull/36).
+- ✨ **Extract Directory Mode**: Added `--extract-dir <DIR>` and `RAPIRA_EXTRACT_DIR` to extract a packed bundle atomically to disk for PHP 8.4 or disk-backed deployments, [#36](https://github.com/rapira-rs/rapira-windows/pull/36).
+- ⚡ **VFS Performance**: Dropped the compressed bundle before serving, eliminated per-lookup allocations in `Vfs::lookup` and `Vfs::glob`, and mixed the bundle digest into `zend_system_id` for `opcache.file_cache`, [#36](https://github.com/rapira-rs/rapira-windows/pull/36).
 
-### Bug Fixes
+### 📦 `http` plugin
 
-* bound idle RPC body reads ([997dbeb](https://github.com/rapira-rs/rapira-windows/commit/997dbeb953130723a85b91d150b37df23877734c))
-* **ci:** pass explicit cargo profile when resolving e2e binary ([04de67a](https://github.com/rapira-rs/rapira-windows/commit/04de67a00407fb8f5c3240091a86b33ed34bc1a5))
-* **ci:** resolve e2e test binary via cargo json output ([d3126de](https://github.com/rapira-rs/rapira-windows/commit/d3126de88f5081822793e0fd455b14eaac03496a))
-* enforce request limits and simplify host paths ([8fbd09f](https://github.com/rapira-rs/rapira-windows/commit/8fbd09f6e0f93713291d3fd8b845e82a67debf6d))
-* enforce request limits and simplify host paths ([#31](https://github.com/rapira-rs/rapira-windows/issues/31)) ([fd6daec](https://github.com/rapira-rs/rapira-windows/commit/fd6daec09b1898d08e051cbd7b014f87015503df))
-* preserve the core interceptor design ([da40e85](https://github.com/rapira-rs/rapira-windows/commit/da40e8514ffd793984e20efb015504ffcea72753))
-* preserve Windows installer PATH values ([c9324fe](https://github.com/rapira-rs/rapira-windows/commit/c9324fe59309a4d1ecec7f6dcc8eb45065ac1a32))
-* resolve Windows VFS, env, pack, static_files, and CI review defects ([f5d4ced](https://github.com/rapira-rs/rapira-windows/commit/f5d4cede19edd13fd124a536e4382a7ccc2b88e8))
-* update Zstandard security dependencies ([70ce50b](https://github.com/rapira-rs/rapira-windows/commit/70ce50bd69f90ffd4f12b070bcb6da0f7860d2ef))
+- ✨ **HTTP Middleware and Compression**: Added a shared HTTP middleware interface and built-in `compress` middleware (`middleware = ["compress"]` and `[http.compress]`) supporting `zstd` and `gzip` content negotiation, [#36](https://github.com/rapira-rs/rapira-windows/pull/36).
+- ⚡ **Sharded I/O and Streaming Bodies**: Replaced the single-listener accept loop with dedicated single-threaded `LocalSet` IOCP shards, streamed multipart parsing and raw `php://input` bodies directly from transport chunks, and wrote large `writeBody()` chunks in place, [#36](https://github.com/rapira-rs/rapira-windows/pull/36).
+- 🐛 **Request Limits and Connection Hardening**: Accounted for received HTTP bodies before storing them, cleaned stale upload spool directories on startup, isolated `/app` VFS and host `sendFile()` roots, skipped queued classic units when clients disconnect, enforced Host and body limits, and hardened connection draining, [#31](https://github.com/rapira-rs/rapira-windows/pull/31), [#36](https://github.com/rapira-rs/rapira-windows/pull/36).
+
+### 📦 `grpc` plugin
+
+- ✨ **Server-Streaming RPCs**: Added server-streaming support via `ServerStreamingCall::respond(\Generator)` across gRPC, binary gRPC-Web, and Connect streaming, with `MethodKind`, `HeadersAlreadyCommittedError`, cancellation via `WorkDiscardedException`, and nested `respond()` protection, [#36](https://github.com/rapira-rs/rapira-windows/pull/36).
+- ✨ **Remote Descriptor Sets**: Loaded `[grpc].descriptor_set` from `http://` and `https://` URLs at startup with Windows certificate store verification, Basic auth redaction, proxy variables, and a 64 MiB limit, [#36](https://github.com/rapira-rs/rapira-windows/pull/36).
+- ✨ **Reserved REST Protocol Case**: Declared `Rapira\Grpc\Call\Protocol::Rest` as a reserved extension point on the protocol enum, [#36](https://github.com/rapira-rs/rapira-windows/pull/36).
+- 🐛 **Security, Limits, and Deadlines**: Compared SHA-256 bearer token digests in constant time in `grpc.auth`, applied the 4 MiB message limit and idle read timeouts across protocols, bounded JSON decoder allocations, and enforced call deadlines before accepting responses and across complete streams, [#31](https://github.com/rapira-rs/rapira-windows/pull/31), [#36](https://github.com/rapira-rs/rapira-windows/pull/36).
+
+### 📦 `static_files` middleware
+
+- 🐛 **Symlink Confinement, Reserved Names, and Rename Detection**: Confined static file symlinks to the configured root without traversing dot-prefixed or forbidden targets on disk and `/app` VFS, rejected Windows reserved DOS device names, ignored `Range` on `HEAD` requests, and tracked Windows volume serial numbers and file indexes to detect atomic renames with identical mtime and length, [#31](https://github.com/rapira-rs/rapira-windows/pull/31), [#36](https://github.com/rapira-rs/rapira-windows/pull/36).
+- ⚡ **Shared Cache**: Replaced the `Mutex` cache lock with `RwLock`, dispatched the VFS backend once at construction, and matched forbidden suffixes without allocating, [#36](https://github.com/rapira-rs/rapira-windows/pull/36).
+
+### 📊 Observability
+
+- 🐛 **Request Counters**: Counted host-refused units in `rapira_requests_total` and `rapira_requests_failed_total`, and read metrics directly from the pool state, [#36](https://github.com/rapira-rs/rapira-windows/pull/36).
+
+### 📦 Windows Packages and Installer
+
+- ✨ **PowerShell Installer**: Added `install.ps1` to select the native x64 or ARM64 Windows release, verify its SHA-256 checksum, and install the bundled PHP runtime (defaulting to PHP 8.6) for the current user, [#29](https://github.com/rapira-rs/rapira-windows/pull/29), [#36](https://github.com/rapira-rs/rapira-windows/pull/36).
+- ✨ **Native PHP 8.6 Builds**: Added native x64 and ARM64 ZTS PHP 8.6 release bundles built from official source alongside PHP 8.4 and PHP 8.5 (`igbinary` remains bundled on PHP 8.4 and 8.5), [#36](https://github.com/rapira-rs/rapira-windows/pull/36).
+- 🐛 **Dependencies**: Updated Zstandard dependencies to address security advisories, [#31](https://github.com/rapira-rs/rapira-windows/pull/31).
 
 ## [0.9.2](https://github.com/rapira-rs/rapira-windows/compare/v0.9.0...v0.9.2) (2026-11-01)
 
