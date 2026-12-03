@@ -46,7 +46,6 @@ fn test_worker(max_requests: u64) -> (Worker, Arc<Pool>) {
         Arc::clone(&pool),
         0,
         Arc::<Workers>::default(),
-        Arc::<OpcacheCoordinator>::default(),
         max_requests,
     );
     (worker, pool)
@@ -330,46 +329,21 @@ fn dispatcher_unit_accounting_counts_once_and_reclaims_unsettled() {
 }
 
 #[test]
-fn stale_forget_held_and_host_reset_hook_flags_keep_isolation() {
-    struct Case {
-        name: &'static str,
-        host_reset: bool,
-        want_scheduled: Option<c_int>,
-    }
-    let cases = [
-        Case {
-            name: "host opcache_reset suppresses restart hook",
-            host_reset: true,
-            want_scheduled: None,
-        },
-        Case {
-            name: "script restart hook records reason",
-            host_reset: false,
-            want_scheduled: Some(0),
-        },
-    ];
-    for case in cases {
-        let (worker, _pool) = test_worker(2);
-        let (p1, _s1) = attach_held(&worker, true, false);
-        let (p2, _s2) = attach_held(&worker, false, false);
-        // Stale forget_held(p1) must not disturb p2 or tick quota.
-        worker.forget_held(p1.cast::<()>());
-        assert!(worker.has_active_unit(), "{}", case.name);
-        assert_eq!(worker.served.get(), 0, "{}", case.name);
+fn stale_forget_held_does_not_disturb_active_unit() {
+    let (worker, _pool) = test_worker(2);
+    let (p1, _s1) = attach_held(&worker, true, false);
+    let (p2, _s2) = attach_held(&worker, false, false);
+    // Stale forget_held(p1) must not disturb p2 or tick quota.
+    worker.forget_held(p1.cast::<()>());
+    assert!(worker.has_active_unit());
+    assert_eq!(worker.served.get(), 0);
 
-        worker.host_reset.set(case.host_reset);
-        worker.on_opcache_restart_scheduled(0);
-        assert_eq!(
-            worker.opcache_scheduled.get(),
-            case.want_scheduled,
-            "{}",
-            case.name
-        );
+    worker.on_opcache_restart_scheduled(0);
+    assert_eq!(worker.opcache_scheduled.get(), Some(0));
 
-        worker.current_unit.set(None);
-        drop(unsafe { Box::from_raw(p1) });
-        drop(unsafe { Box::from_raw(p2) });
-    }
+    worker.current_unit.set(None);
+    drop(unsafe { Box::from_raw(p1) });
+    drop(unsafe { Box::from_raw(p2) });
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -427,7 +401,6 @@ async fn timed_pull_stops_when_cancelled_unit_consumes_deadline() {
             Arc::clone(&pool),
             0,
             Arc::<Workers>::default(),
-            Arc::<OpcacheCoordinator>::default(),
             0,
         );
         if case.queue_cancelled_first {

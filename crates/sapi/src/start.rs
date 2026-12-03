@@ -1,5 +1,5 @@
 use anyhow::Context as _;
-use rapira_config::{ExecutionClock, Mode, PoolSettings};
+use rapira_config::{Mode, PoolSettings};
 use std::ffi::{CStr, c_int};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
@@ -33,7 +33,6 @@ struct ThreadPlugin {
     mode: c_int,
     record: *const rapira_plugin,
     name: &'static str,
-    cpu_clock: bool,
 }
 
 // SAFETY: the record is immutable from MINIT until all worker threads end.
@@ -47,7 +46,6 @@ impl ThreadPlugin {
                 self.record,
                 self.name.as_ptr().cast(),
                 self.name.len(),
-                self.cpu_clock,
             )
         };
     }
@@ -75,7 +73,6 @@ impl crate::Engine {
                 Mode::Dispatcher => RAPIRA_MODE_DISPATCHER,
             } as c_int,
             record: plugin.dispatcher(),
-            cpu_clock: settings.execution_clock == ExecutionClock::Cpu,
         };
         let (queue, intake) = PoolQueue::new();
         let pool = Arc::new(Pool::new(name, settings.workers, Arc::clone(&queue)));
@@ -88,7 +85,6 @@ impl crate::Engine {
             let init = Arc::clone(&worker_init);
             let pool = Arc::clone(&pool);
             let workers = Arc::clone(&self.workers);
-            let opcache = Arc::clone(&self.opcache);
             let env = Arc::clone(&env);
             let entrypoint = settings.entrypoint.clone();
             let max_requests = if mode == Mode::Classic {
@@ -121,7 +117,6 @@ impl crate::Engine {
                             Arc::clone(&pool),
                             index,
                             workers,
-                            opcache,
                             max_requests,
                         );
                         match mode {

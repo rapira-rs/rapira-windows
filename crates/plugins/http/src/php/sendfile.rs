@@ -136,13 +136,6 @@ fn slice_length(size: u64, offset: u64, length: Option<u64>) -> Result<u64, &'st
     }
 }
 
-fn has_windows_prefix(raw: &str) -> bool {
-    let bytes = raw.as_bytes();
-    (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
-        || raw.starts_with(r"\\")
-        || raw.starts_with("//")
-}
-
 /// `cwd` is the cwd of PHP for a relative `path`. None resolves `path` against the process cwd.
 fn open_send_file(
     path: &[u8],
@@ -156,22 +149,8 @@ fn open_send_file(
         let cwd_str = cwd.and_then(|c| c.to_str().ok());
         let lookup = if path_str.starts_with('/') || path_str.starts_with('\\') {
             vfs.lookup(path_str, None, true)
-        } else if let Some(c) = cwd_str {
-            match vfs.lookup(path_str, Some(c), true) {
-                rapira_bundle::VfsLookup::Outside
-                    if !has_windows_prefix(path_str) && path_str.contains("..") =>
-                {
-                    let joined = Path::new(c).join(path_str);
-                    joined
-                        .to_str()
-                        .map_or(rapira_bundle::VfsLookup::Outside, |s| {
-                            vfs.lookup(s, None, true)
-                        })
-                }
-                other => other,
-            }
         } else {
-            vfs.lookup(path_str, None, true)
+            vfs.lookup(path_str, cwd_str, true)
         };
         match lookup {
             rapira_bundle::VfsLookup::Outside => {}

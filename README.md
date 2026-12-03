@@ -21,7 +21,7 @@ The installer detects x64 or ARM64, downloads the latest stable PHP 8.6 bundle, 
 & ([scriptblock]::Create((Get-Content -LiteralPath .\install.ps1 -Raw))) -PhpVersion 8.5 -InstallDirectory C:\tools\rapira
 ```
 
-You can also download release archives (`rapira-v<VERSION>-php<8.4|8.5|8.6>-windows-<x86_64|arm64>.zip`) from [GitHub Releases](https://github.com/rapira-rs/rapira-windows/releases). Each archive ships `rapira.exe`, its project-built ZTS PHP runtime, extension DLLs, `php.ini`, examples, and licenses.
+You can also download release archives (`rapira-v<VERSION>-php<8.4|8.5|8.6>-windows-<x86_64|arm64>.zip`) from [GitHub Releases](https://github.com/rapira-rs/rapira-windows/releases). Each archive ships `rapira.exe`, its project-built ZTS PHP runtime, extension DLLs, `php.ini`, examples, and licenses. When you extract an archive manually, run `rapira.exe` from the extracted directory or set `extension_dir` in `php.ini` to an absolute path.
 
 ## Quickstart
 

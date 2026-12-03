@@ -557,16 +557,22 @@ mod tests {
         }
     }
 
+    enum WantUploads {
+        None,
+        Exact(Limits),
+        DefaultLimits,
+    }
+
     struct UploadsCase {
         name: &'static str,
         toml: &'static str,
-        want: Option<Limits>,
+        want: WantUploads,
     }
 
-    /// The documented `[http.uploads]` defaults.
-    fn default_limits() -> Limits {
+    /// The documented `[http.uploads]` defaults (using a placeholder path).
+    fn default_limits(dir: PathBuf) -> Limits {
         Limits {
-            dir: std::path::absolute(std::env::temp_dir()).expect("absolute temp dir"),
+            dir,
             max_file_size: 2 * 1024 * 1024,
             max_field_size: 256 * 1024,
             max_files: 20,
@@ -584,7 +590,7 @@ mod tests {
                 toml: "[pool]\nentrypoint = \"a.php\"\n[uploads]\ndir = \"spool\"\n\
                        max_file_size_mb = 3\nmax_field_size_kb = 7\nmax_files = 4\n\
                        max_parts = 9\nmax_part_headers = 5\n",
-                want: Some(Limits {
+                want: WantUploads::Exact(Limits {
                     dir: PathBuf::from("C:/w/spool"),
                     max_file_size: 3 * 1024 * 1024,
                     max_field_size: 7 * 1024,
@@ -594,24 +600,47 @@ mod tests {
                 }),
             },
             UploadsCase {
+                name: "explicit absolute dir keeps default limits",
+                toml: "[pool]\nentrypoint = \"a.php\"\n[uploads]\ndir = \"C:/spool\"\n",
+                want: WantUploads::Exact(default_limits(PathBuf::from("C:/spool"))),
+            },
+            UploadsCase {
                 name: "an empty table keeps the defaults",
                 toml: "[pool]\nentrypoint = \"a.php\"\n[uploads]\n",
-                want: Some(default_limits()),
+                want: WantUploads::DefaultLimits,
             },
             UploadsCase {
                 name: "no table in dispatcher mode",
                 toml: "[pool]\nentrypoint = \"a.php\"\n",
-                want: Some(default_limits()),
+                want: WantUploads::DefaultLimits,
             },
             UploadsCase {
                 name: "no table in classic mode",
                 toml: "[pool]\nentrypoint = \"a.php\"\nmode = \"classic\"\n",
-                want: None,
+                want: WantUploads::None,
             },
         ];
         for case in cases {
             let got = settings_of(case.toml).unwrap_or_else(|e| panic!("{}: {e}", case.name));
-            assert_eq!(got.uploads, case.want, "{}", case.name);
+            match case.want {
+                WantUploads::None => assert_eq!(got.uploads, None, "{}", case.name),
+                WantUploads::Exact(want) => {
+                    assert_eq!(got.uploads, Some(want), "{}", case.name);
+                }
+                WantUploads::DefaultLimits => {
+                    let mut limits = got
+                        .uploads
+                        .unwrap_or_else(|| panic!("{}: expected Some(Limits)", case.name));
+                    assert!(
+                        limits.dir.is_absolute(),
+                        "{}: expected absolute default dir, got {:?}",
+                        case.name,
+                        limits.dir
+                    );
+                    limits.dir = PathBuf::new();
+                    assert_eq!(limits, default_limits(PathBuf::new()), "{}", case.name);
+                }
+            }
         }
     }
 

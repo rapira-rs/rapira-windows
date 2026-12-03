@@ -44,19 +44,21 @@ int rapira_chdir(const char *directory) {
 }
 
 sapi_globals_struct *rapira_sg(void) {
-    return TSRMG_FAST_BULK(sapi_globals_offset, sapi_globals_struct *);
+    return TSRMG_FAST_BULK_STATIC(sapi_globals_offset, sapi_globals_struct *);
 }
 
 zend_executor_globals *rapira_eg(void) {
-    return TSRMG_FAST_BULK(executor_globals_offset, zend_executor_globals *);
+    return TSRMG_FAST_BULK_STATIC(executor_globals_offset,
+                                  zend_executor_globals *);
 }
 
 zend_compiler_globals *rapira_cg(void) {
-    return TSRMG_FAST_BULK(compiler_globals_offset, zend_compiler_globals *);
+    return TSRMG_FAST_BULK_STATIC(compiler_globals_offset,
+                                  zend_compiler_globals *);
 }
 
 php_core_globals *rapira_pg(void) {
-    return TSRMG_FAST_BULK(core_globals_offset, php_core_globals *);
+    return TSRMG_FAST_BULK_STATIC(core_globals_offset, php_core_globals *);
 }
 
 void rapira_array_init(zval *zv, uint32_t size) { array_init_size(zv, size); }
@@ -191,14 +193,6 @@ void rapira_zend_hash_extend(HashTable *ht, uint32_t size, bool packed) {
 bool rapira_instanceof_function_slow(const zend_class_entry *instance_ce,
                                      const zend_class_entry *ce) {
     return instanceof_function_slow(instance_ce, ce);
-}
-
-void rapira_zval_ptr_dtor(zval *zv) { zval_ptr_dtor(zv); }
-
-void rapira_zval_add_ref(zval *zv) { zval_add_ref(zv); }
-
-bool rapira_zend_is_auto_global_str(const char *name, size_t len) {
-    return zend_is_auto_global_str(name, len);
 }
 
 static zend_string *rapira_string_init_interned(const char *str, size_t size,

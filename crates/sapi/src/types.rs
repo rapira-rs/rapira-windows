@@ -582,19 +582,57 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn status_field_code_takes_the_leading_integer() {
-        assert_eq!(status_field_code(b"404"), Some(404));
-        assert_eq!(status_field_code(b"404 Not Found"), Some(404));
-        assert_eq!(status_field_code(b"  503   "), Some(503));
-    }
-
-    #[test]
-    fn status_field_code_rejects_implausible_values() {
-        assert_eq!(status_field_code(b""), None);
-        assert_eq!(status_field_code(b"Not Found"), None);
-        assert_eq!(status_field_code(b"99"), None);
-        assert_eq!(status_field_code(b"600"), None);
-        assert_eq!(status_field_code(b"70000"), None);
+    fn status_field_code_parses_valid_codes_and_rejects_invalid_ones() {
+        struct Case {
+            name: &'static str,
+            input: &'static [u8],
+            want: Option<u16>,
+        }
+        let cases = [
+            Case {
+                name: "bare 3-digit status code",
+                input: b"404",
+                want: Some(404),
+            },
+            Case {
+                name: "status code with reason phrase",
+                input: b"404 Not Found",
+                want: Some(404),
+            },
+            Case {
+                name: "leading and trailing whitespace trimmed",
+                input: b"  503   ",
+                want: Some(503),
+            },
+            Case {
+                name: "empty value rejected",
+                input: b"",
+                want: None,
+            },
+            Case {
+                name: "non-numeric text rejected",
+                input: b"Not Found",
+                want: None,
+            },
+            Case {
+                name: "below 100 rejected",
+                input: b"99",
+                want: None,
+            },
+            Case {
+                name: "above 599 rejected",
+                input: b"600",
+                want: None,
+            },
+            Case {
+                name: "overflowing u16 rejected",
+                input: b"70000",
+                want: None,
+            },
+        ];
+        for case in cases {
+            assert_eq!(status_field_code(case.input), case.want, "{}", case.name);
+        }
     }
 
     pub(crate) fn empty_request() -> Request {
@@ -628,23 +666,47 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn commit_head_consumes_the_status_field() {
-        let head = head_of(200, &[("status", "404 Not Found"), ("X-Keep", "kept")]);
-        assert_eq!(head.status, 404);
-        assert_eq!(head.headers.len(), 1);
-        assert!(head.headers.contains_key(HeaderName::from_static("x-keep")));
-    }
-
-    #[test]
-    fn commit_head_drops_an_unparseable_status_without_changing_the_code() {
-        let head = head_of(201, &[("Status", "NotFound")]);
-        assert_eq!(head.status, 201);
-        assert!(head.headers.is_empty());
-    }
-
-    #[test]
-    fn commit_head_lets_the_status_field_override_the_recorded_code() {
-        assert_eq!(head_of(500, &[("Status", "404")]).status, 404);
+    fn commit_head_applies_and_strips_status_field() {
+        struct Case {
+            name: &'static str,
+            status: u16,
+            headers: &'static [(&'static str, &'static str)],
+            want_status: u16,
+            want_headers: &'static [(&'static str, &'static str)],
+        }
+        let cases = [
+            Case {
+                name: "valid Status header sets code and is stripped while keeping other headers",
+                status: 200,
+                headers: &[("status", "404 Not Found"), ("X-Keep", "kept")],
+                want_status: 404,
+                want_headers: &[("x-keep", "kept")],
+            },
+            Case {
+                name: "unparseable Status header is dropped without changing code",
+                status: 201,
+                headers: &[("Status", "NotFound")],
+                want_status: 201,
+                want_headers: &[],
+            },
+            Case {
+                name: "valid Status header overrides recorded 500 code",
+                status: 500,
+                headers: &[("Status", "404")],
+                want_status: 404,
+                want_headers: &[],
+            },
+        ];
+        for case in cases {
+            let head = head_of(case.status, case.headers);
+            assert_eq!(head.status, case.want_status, "{}", case.name);
+            let got_headers: Vec<(&str, &str)> = head
+                .headers
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.to_str().unwrap()))
+                .collect();
+            assert_eq!(got_headers, case.want_headers, "{}", case.name);
+        }
     }
 
     #[test]

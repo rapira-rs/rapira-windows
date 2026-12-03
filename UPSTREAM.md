@@ -28,10 +28,10 @@ The source follows the core plugin architecture and binary-driven test design.
 
 - One process initializes ZTS PHP once. Each plugin has a fixed interpreter thread pool and one work queue. The intake has 1024 slots and a 64 MiB body budget per pool. The `workers` key sets its thread count.
 - The interpreter keeps its mode, entrypoint, dispatcher, virtual working directory, timer, per-thread `putenv()` overrides, and request state in thread-local storage. Interpreter recycling retains the pool size.
-- Each new interpreter installs the POST reader in its own SAPI table. Process-wide SAPI callbacks are set once after MINIT.
+- Each new interpreter installs the POST reader in its thread-local `SG(known_post_content_types)` content-type table. Process-wide `sapi_module` callbacks are set once after MINIT.
 - The default OPcache cache ID (`rapira-<pid>`) is unique to the server process. All its interpreters share the cache. `crates/sapi/src/reload.rs` implements `OpcacheCoordinator` without the POSIX `missing_opcache_fix` startup check.
 - `crates/sapi/rapira_watchdog.c` stores worker `zend_executor_globals` pointers in a slot table guarded by a Win32 `SRWLOCK` and sets `timed_out` and `vm_interrupt` without POSIX signals. PHP `max_execution_time` timers use Win32 timer queues on a wall clock. `execution_clock` accepts `"cpu"` for configuration parity.
-- The boot thread runs module teardown after all interpreters stop. `[server].stop_timeout_secs` covers plugin drain, interpreter teardown, and module teardown with one deadline.
+- The boot thread runs `rapira_process_shutdown` after all interpreters stop. `[server].stop_timeout_secs` covers plugin drain, observability stop, and worker thread teardown before `rapira_process_shutdown` runs on the main thread.
 - `CTRL_C_EVENT` or `CTRL_BREAK_EVENT` starts shutdown (`SetConsoleCtrlHandler`). A second control event forces exit 130. `TerminateProcess` handles forced exit (including exits 70, 101, 124, 130, and stop-deadline expiry) while PHP threads can still be active.
 - A locked pidfile (`FILE_SHARE_READ`, `create_new(true)`) identifies the process. Clean shutdown removes it. `rapira_sapi::exit` cleanups attempt removal before `TerminateProcess`. External termination can leave it on disk.
 - `rapira_net` binds TCP sockets without `SO_REUSEADDR` and uses `WSAEventSelect` and `WSAWaitForMultipleEvents` with a Win32 stop event (`CreateEventW`) to accept raw nonblocking sockets.

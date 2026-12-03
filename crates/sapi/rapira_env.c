@@ -83,17 +83,6 @@ static void rapira_env_swap(const char *name, size_t len, zif_handler handler) {
 
 // PHP reads the SAPI getenv callback for ${NAME} references in INI files.
 // https://github.com/php/php-src/blob/php-8.6.0/Zend/zend_ini_parser.y#L172-L193
-#if PHP_VERSION_ID >= 80700
-zend_string *rapira_sapi_getenv(const char *name, size_t name_len) {
-    const char *value = NULL;
-    size_t value_len = 0;
-    zend_string *fixed = rapira_rs_env_get(name, name_len, &value, &value_len);
-    if (fixed != NULL) {
-        return fixed;
-    }
-    return value != NULL ? zend_string_init(value, value_len, false) : NULL;
-}
-#else
 char *rapira_sapi_getenv(const char *name, size_t name_len) {
     const char *value = NULL;
     size_t value_len = 0;
@@ -103,7 +92,6 @@ char *rapira_sapi_getenv(const char *name, size_t name_len) {
     }
     return (char *)value;
 }
-#endif
 
 // ZTS threads copy CG(function_table) and share internal zend_function structs.
 // https://github.com/php/php-src/blob/php-8.5.11/Zend/zend.c#L718-L721

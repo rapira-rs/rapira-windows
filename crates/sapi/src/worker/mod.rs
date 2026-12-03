@@ -18,7 +18,6 @@ use crate::diagnostics::{Severity, error_type_to_level};
 use crate::engine::Workers;
 use crate::pool::{Event, Pool};
 use crate::queue::{Pull, Wait, WorkerSlot};
-use crate::reload::OpcacheCoordinator;
 use crate::start::run_script;
 use crate::types::CgiExchange;
 use crate::work::{Held, HeldPtr};
@@ -26,8 +25,8 @@ use crate::{
     E_CORE, FAILURE, RAPIRA_BAILOUT, RAPIRA_HANDLE_CONTINUE, RAPIRA_HANDLE_RECYCLE,
     RAPIRA_HANDLE_STOP, RAPIRA_OK, RAPIRA_THROW, SUCCESS, php_request_startup,
     rapira_ce_closed_exception, rapira_ce_timeout_exception, rapira_clear_last_error,
-    rapira_current_plugin, rapira_eg, rapira_opcache_reset, rapira_opcache_state, rapira_pg,
-    rapira_receive_timed, rapira_receive_untimed, rapira_request_activate, rapira_request_shutdown,
+    rapira_current_plugin, rapira_eg, rapira_opcache_state, rapira_pg, rapira_receive_timed,
+    rapira_receive_untimed, rapira_request_activate, rapira_request_shutdown,
     rapira_request_teardown, rapira_run_handler, rapira_sg, rapira_stash_boot_shutdown_functions,
     rapira_unit_object, zend, zend_fcall_info, zend_fcall_info_cache, zend_is_auto_global_str,
     zend_long, zval,
@@ -122,7 +121,6 @@ pub(crate) struct Worker {
     pool: Arc<Pool>,
     index: usize,
     workers: Arc<Workers>,
-    opcache: Arc<OpcacheCoordinator>,
     max_requests: u64,
     /// Cycle counter on this worker thread (1 in the first cycle).
     cycle: Cell<u64>,
@@ -140,8 +138,6 @@ pub(crate) struct Worker {
     previous_end: Cell<Option<zend_long>>,
     /// Restart reason saved by `opcache_restart_scheduled` while PHP holds the OPcache lock.
     opcache_scheduled: Cell<Option<c_int>>,
-    /// True while this thread runs a host-initiated `opcache_reset()`.
-    host_reset: Cell<bool>,
     /// Last Dispatcher unit handed to PHP, kept so bailouts can reclaim it.
     current_unit: Cell<Option<*mut dyn Held>>,
     /// True once `current_unit` has been counted against `served` and `max_requests`.
@@ -154,7 +150,6 @@ impl Worker {
         pool: Arc<Pool>,
         index: usize,
         workers: Arc<Workers>,
-        opcache: Arc<OpcacheCoordinator>,
         max_requests: u64,
     ) -> Self {
         Self {
@@ -162,7 +157,6 @@ impl Worker {
             pool,
             index,
             workers,
-            opcache,
             max_requests: if max_requests == 0 {
                 u64::MAX
             } else {
@@ -176,7 +170,6 @@ impl Worker {
             opcache_wait: Cell::new(None),
             previous_end: Cell::new(None),
             opcache_scheduled: Cell::new(None),
-            host_reset: Cell::new(false),
             current_unit: Cell::new(None),
             current_unit_counted: Cell::new(true),
         }
@@ -276,9 +269,7 @@ impl Worker {
     }
 
     fn on_opcache_restart_scheduled(&self, reason: c_int) {
-        if !self.host_reset.get() {
-            self.opcache_scheduled.set(Some(reason));
-        }
+        self.opcache_scheduled.set(Some(reason));
     }
 
     /// Wakes all workers after PHP releases the OPcache lock so a scheduled OPcache restart can run.
@@ -294,24 +285,6 @@ impl Worker {
             _ => "opcache_reset()",
         };
         warn!(target: "rapira", "OPcache scheduled a restart ({why}); every app restarts so that the restart can run");
-    }
-
-    /// Runs a standalone request calling `opcache_reset()` when a host reload requested one.
-    #[must_use = "start the app or run the unit only after the reset request succeeds"]
-    fn reset_opcache_before_request(&self) -> bool {
-        let Some(sent) = self.opcache.claim_reset() else {
-            return true;
-        };
-        let started = unsafe { php_request_startup() } == SUCCESS;
-        if started {
-            self.host_reset.set(true);
-            unsafe { rapira_opcache_reset() };
-            self.host_reset.set(false);
-        }
-        let shutdown = unsafe { rapira_request_shutdown() };
-        self.opcache.finish_reset(sent, started);
-        self.reload_for_opcache_restart();
-        started && shutdown != RAPIRA_BAILOUT as c_int
     }
 
     /// Reads OPcache state once at app boot (requires an active PHP request).
@@ -429,14 +402,7 @@ impl Worker {
             loop {
                 match self.pull_with(|w| w.next_pull(Wait::Forever)) {
                     Pull::Unit(unit) => {
-                        let mut ctx = unit.into_cgi();
-                        let errored = if !self.reset_opcache_before_request() {
-                            error!(target: "rapira", "OPcache reset request failed; refusing the request");
-                            ctx.refuse(500);
-                            true
-                        } else {
-                            run_classic_unit(ctx)
-                        };
+                        let errored = run_classic_unit(unit.into_cgi());
                         self.pool
                             .record_worker(self.index, Event::Handled { errored });
                     }
@@ -457,11 +423,6 @@ impl Worker {
         self.renew_quota();
         resolve_script(entrypoint);
         clean_realpath_cache();
-        if !self.reset_opcache_before_request() {
-            error!(target: "rapira", "OPcache reset request failed; restarting the app");
-            self.reclaim_current();
-            return self.outcome();
-        }
         self.cycle.set(self.cycle.get() + 1);
         if boot_request_startup() {
             self.note_opcache_at_boot();

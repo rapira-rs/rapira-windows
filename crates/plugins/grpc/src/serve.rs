@@ -49,7 +49,7 @@ impl<B> IdleBody<B> {
         Self {
             body,
             idle_timeout,
-            idle: Some(Box::pin(tokio::time::sleep(idle_timeout))),
+            idle: None,
             state,
         }
     }
@@ -97,15 +97,21 @@ where
                 Poll::Ready(None)
             }
             Poll::Pending => {
-                if let Some(idle) = this.idle.as_mut()
-                    && idle.as_mut().poll(cx).is_ready()
-                {
-                    this.idle = None;
-                    let _ =
-                        this.state
-                            .compare_exchange(IDLE_ARMED, IDLE_TIMED_OUT, Relaxed, Relaxed);
-                    if this.state.load(Relaxed) == IDLE_TIMED_OUT {
-                        return Poll::Ready(Some(Err(io::ErrorKind::TimedOut.into())));
+                if this.state.load(Relaxed) == IDLE_ARMED {
+                    let idle = this
+                        .idle
+                        .get_or_insert_with(|| Box::pin(tokio::time::sleep(this.idle_timeout)));
+                    if idle.as_mut().poll(cx).is_ready() {
+                        this.idle = None;
+                        let _ = this.state.compare_exchange(
+                            IDLE_ARMED,
+                            IDLE_TIMED_OUT,
+                            Relaxed,
+                            Relaxed,
+                        );
+                        if this.state.load(Relaxed) == IDLE_TIMED_OUT {
+                            return Poll::Ready(Some(Err(io::ErrorKind::TimedOut.into())));
+                        }
                     }
                 }
                 Poll::Pending
@@ -469,6 +475,7 @@ mod tests {
             EndDisarmsTimer,
             ErrorDisarmsTimer,
             ExternalDisarmStopsTimeout,
+            SyncFramesSkipTimerAllocation,
         }
         struct Case {
             name: &'static str,
@@ -498,6 +505,10 @@ mod tests {
             Case {
                 name: "external disarm allows long idle pause on bidi streams",
                 scenario: Scenario::ExternalDisarmStopsTimeout,
+            },
+            Case {
+                name: "synchronous frames never allocate an idle sleep timer",
+                scenario: Scenario::SyncFramesSkipTimerAllocation,
             },
         ];
 
@@ -600,6 +611,26 @@ mod tests {
                     assert_eq!(f2.into_data().unwrap().as_ref(), b"later", "{}", case.name);
                     assert!(body.idle.is_none(), "{}", case.name);
                     assert!(next_frame(&mut body).await.is_none(), "{}", case.name);
+                }
+                Scenario::SyncFramesSkipTimerAllocation => {
+                    let mut body = IdleBody::new(
+                        ScriptedBody::new([
+                            BodyEvent::Data(b"a"),
+                            BodyEvent::Data(b"b"),
+                            BodyEvent::End,
+                        ]),
+                        timeout,
+                        Arc::clone(&state),
+                    );
+                    assert!(body.idle.is_none(), "{}", case.name);
+                    let f1 = next_frame(&mut body).await.unwrap().unwrap();
+                    assert_eq!(f1.into_data().unwrap().as_ref(), b"a", "{}", case.name);
+                    assert!(body.idle.is_none(), "{}", case.name);
+                    let f2 = next_frame(&mut body).await.unwrap().unwrap();
+                    assert_eq!(f2.into_data().unwrap().as_ref(), b"b", "{}", case.name);
+                    assert!(body.idle.is_none(), "{}", case.name);
+                    assert!(next_frame(&mut body).await.is_none(), "{}", case.name);
+                    assert_eq!(state.load(Relaxed), IDLE_DISARMED, "{}", case.name);
                 }
             }
         }

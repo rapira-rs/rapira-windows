@@ -94,6 +94,7 @@ impl Php {
             ("_MBCS", "1"),
             ("_USE_MATH_DEFINES", "1"),
             ("ZEND_DEBUG", if self.debug { "1" } else { "0" }),
+            ("ZEND_ENABLE_STATIC_TSRMLS_CACHE", "1"),
         ]
     }
 }

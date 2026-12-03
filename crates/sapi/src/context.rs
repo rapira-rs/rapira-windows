@@ -5,7 +5,7 @@ use std::{
     ffi::{CStr, c_char},
     fmt::NumBuffer,
     os::raw::c_void,
-    path::{Path, PathBuf},
+    path::Path,
     ptr::{null, null_mut},
     sync::{Mutex, OnceLock},
 };
@@ -264,11 +264,6 @@ impl HttpIdentity {
             .get()
             .expect("the HTTP worker has its pool identity")
     }
-
-    pub fn name(self) -> &'static str {
-        // SAFETY: `new()` copies a UTF-8 name into an immutable process-lifetime Zend string.
-        unsafe { std::str::from_utf8_unchecked(zend::zstr_bytes(self.server_name.as_ptr())) }
-    }
 }
 
 #[unsafe(no_mangle)]
@@ -279,18 +274,6 @@ pub extern "C" fn rapira_rs_http_server_name() -> *mut zend_string {
 #[unsafe(no_mangle)]
 pub extern "C" fn rapira_rs_http_server_port() -> zend_long {
     HttpIdentity::current().port.into()
-}
-
-/// Removes Windows verbatim prefixes so PHP's virtual CWD resolves normal drive and UNC paths.
-pub(crate) fn strip_verbatim(path: &Path) -> PathBuf {
-    let s = path.to_string_lossy();
-    if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
-        PathBuf::from(format!(r"\\{unc}"))
-    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
-        PathBuf::from(rest)
-    } else {
-        path.to_path_buf()
-    }
 }
 
 /// Returns the host directory of the active entrypoint script, or null for VFS paths or before resolution.
@@ -307,10 +290,10 @@ pub extern "C" fn rapira_rs_entrypoint_dir() -> *const c_char {
 /// Resolves the configured entrypoint path and publishes permanent strings for PHP.
 pub(crate) fn resolve_script(configured: &Path) {
     let real = rapira_bundle::canonicalize(configured)
-        .map(|p| strip_verbatim(&p))
+        .map(|p| rapira_bundle::strip_verbatim(&p))
         .unwrap_or_else(|e| {
             tracing::error!(target: "rapira", "resolving the entrypoint {}: {e}", configured.display());
-            strip_verbatim(configured)
+            rapira_bundle::strip_verbatim(configured)
         });
     let real_str = real.to_string_lossy();
     if SCRIPT
@@ -428,48 +411,4 @@ pub(crate) unsafe fn populate_request_context(ctx: &mut CgiExchange) {
     ri.path_translated = script().filename().as_ptr() as *mut c_char;
     ri.content_type = reqc.ctype.as_ref().map_or(null(), |s| s.as_ptr());
     ri.content_length = reqc.body.len() as i64;
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn strip_verbatim_removes_windows_device_prefixes() {
-        struct Case {
-            name: &'static str,
-            input: &'static str,
-            want: &'static str,
-        }
-        let cases = [
-            Case {
-                name: "strips drive verbatim prefix",
-                input: r"\\?\C:\app\index.php",
-                want: r"C:\app\index.php",
-            },
-            Case {
-                name: "rewrites unc verbatim prefix",
-                input: r"\\?\UNC\fileserver\share\index.php",
-                want: r"\\fileserver\share\index.php",
-            },
-            Case {
-                name: "leaves standard drive path unchanged",
-                input: r"C:\app\index.php",
-                want: r"C:\app\index.php",
-            },
-            Case {
-                name: "leaves vfs path unchanged",
-                input: "/app/index.php",
-                want: "/app/index.php",
-            },
-        ];
-        for case in cases {
-            assert_eq!(
-                strip_verbatim(Path::new(case.input)),
-                PathBuf::from(case.want),
-                "{}",
-                case.name
-            );
-        }
-    }
 }

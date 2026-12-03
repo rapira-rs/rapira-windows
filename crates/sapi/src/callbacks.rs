@@ -209,13 +209,6 @@ impl CgiHeaders {
         }
     }
 
-    /// Registers one variable at the first occurrence of each field name.
-    pub fn register(&mut self, mut put: impl FnMut(&CStr, &[u8])) {
-        self.visit_unique(|field, value| {
-            with_cgi_header_name(field, &mut |name| put(name, value));
-        });
-    }
-
     /// Registers `HTTP_*` entries using pre-interned keys for common headers.
     pub(crate) fn register_server(
         &mut self,
@@ -575,33 +568,68 @@ mod tests {
     use super::*;
 
     #[test]
-    fn header_line_needs_a_colon_and_a_name() {
-        assert!(split_header_line(b"no colon here").is_none());
-        assert!(split_header_line(b": value").is_none());
-        assert!(split_header_line(b"   : value").is_none());
-    }
-
-    #[test]
-    fn header_line_trims_both_halves() {
-        let (name, value) = split_header_line(b"X-Trace :  hello  ").unwrap();
-        assert_eq!(name, "x-trace");
-        assert_eq!(value, "hello");
-    }
-
-    #[test]
-    fn unrepresentable_fields_are_rejected() {
-        assert!(split_header_line(b"Content Type: text/html").is_none());
-        assert!(split_header_line(b"X-Trace: \x01").is_none());
-        assert!(split_header_line(b"X-Trace: a\x7fb").is_none());
-    }
-
-    #[test]
-    fn obs_text_and_underscores_stay_legal() {
-        assert_eq!(
-            split_header_line(b"X-Bin: \xff\xfe").unwrap().1.as_bytes(),
-            b"\xff\xfe"
-        );
-        assert_eq!(split_header_line(b"X_Custom: 1").unwrap().0, "x_custom");
+    fn split_header_line_parses_rfc_9110_headers() {
+        struct Case {
+            name: &'static str,
+            line: &'static [u8],
+            want: Option<(&'static str, &'static [u8])>,
+        }
+        let cases = [
+            Case {
+                name: "missing colon is rejected",
+                line: b"no colon here",
+                want: None,
+            },
+            Case {
+                name: "empty name is rejected",
+                line: b": value",
+                want: None,
+            },
+            Case {
+                name: "whitespace-only name is rejected",
+                line: b"   : value",
+                want: None,
+            },
+            Case {
+                name: "name and value whitespace are trimmed",
+                line: b"X-Trace :  hello  ",
+                want: Some(("x-trace", b"hello")),
+            },
+            Case {
+                name: "space in header name is rejected",
+                line: b"Content Type: text/html",
+                want: None,
+            },
+            Case {
+                name: "control byte in value is rejected",
+                line: b"X-Trace: \x01",
+                want: None,
+            },
+            Case {
+                name: "del byte in value is rejected",
+                line: b"X-Trace: a\x7fb",
+                want: None,
+            },
+            Case {
+                name: "obs-text bytes stay legal in values",
+                line: b"X-Bin: \xff\xfe",
+                want: Some(("x-bin", b"\xff\xfe")),
+            },
+            Case {
+                name: "underscores stay legal in names",
+                line: b"X_Custom: 1",
+                want: Some(("x_custom", b"1")),
+            },
+        ];
+        for case in cases {
+            let got = split_header_line(case.line);
+            assert_eq!(
+                got.as_ref().map(|(n, v)| (n.as_str(), v.as_bytes())),
+                case.want,
+                "{}",
+                case.name
+            );
+        }
     }
 
     fn hdrs(lines: &[(&str, &str)]) -> RequestHeaders {
@@ -693,11 +721,13 @@ mod tests {
             ("cookie", "b=2"),
         ]);
         let mut got = Vec::new();
-        CgiHeaders::new(headers).register(|name, value| {
-            got.push((
-                name.to_str().unwrap().to_owned(),
-                String::from_utf8(value.to_vec()).unwrap(),
-            ));
+        CgiHeaders::new(headers).visit_unique(|field, value| {
+            with_cgi_header_name(field, &mut |name| {
+                got.push((
+                    name.to_str().unwrap().to_owned(),
+                    String::from_utf8(value.to_vec()).unwrap(),
+                ));
+            });
         });
         let want = [
             ("HTTP_X_FORWARDED_FOR", "1.2.3.4, 5.6.7.8"),

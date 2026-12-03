@@ -10,7 +10,7 @@
     "RAPIRA_HANDLE_STOP", "RAPIRA_HANDLE_CONTINUE", "RAPIRA_HANDLE_RECYCLE",
     // The linked PHP minor version check and the runtime version string.
     "PHP_VERSION_ID", "php_version_id", "php_version",
-    "rapira_has_execution_timers", "rapira_thread_start", "rapira_thread_end",
+    "rapira_thread_start", "rapira_thread_end",
     "rapira_sapi_getenv",
     "rapira_vfs_set_cwd_from_script", "rapira_vfs_get_stat",
     "rapira_zend_string_init_interned",

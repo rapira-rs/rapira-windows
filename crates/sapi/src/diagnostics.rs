@@ -72,46 +72,84 @@ mod tests {
         error_type_to_level(err_type as c_int, mask as c_int)
     }
 
-    /// The fatal arm matches before the warning arm, and the mask clause skips fatals.
+    /// Maps PHP error types and reporting masks to tracing levels and labels.
     #[test]
-    fn fatals_outrank_a_warning_bit_and_ignore_the_mask() {
-        let Severity { level, label } = level_of(E_ERROR | E_WARNING, E_WARNING);
-        assert_eq!((level, label), (Level::ERROR, "Fatal error"));
-        let Severity { level, label } = level_of(E_ERROR, 0);
-        assert_eq!((level, label), (Level::ERROR, "Fatal error"));
-    }
-
-    /// A masked non-fatal drops to `Trace` with its label intact.
-    #[test]
-    fn a_masked_warning_drops_to_trace_with_its_label() {
-        let Severity { level, label } = level_of(E_USER_WARNING, 0);
-        assert_eq!((level, label), (Level::TRACE, "Warning"));
-        let Severity { level, label } = level_of(E_USER_WARNING, E_USER_WARNING);
-        assert_eq!((level, label), (Level::WARN, "Warning"));
-    }
-
-    /// `mask | E_CORE` exempts core diagnostics, which the sampled `EG(error_reporting)` does not describe.
-    #[test]
-    fn core_warnings_survive_an_empty_mask() {
-        let Severity { level, label } = level_of(E_CORE_WARNING, 0);
-        assert_eq!((level, label), (Level::WARN, "Warning"));
-    }
-
-    /// A type no arm recognizes reports at `Warn` and is still subject to the mask.
-    #[test]
-    fn an_unknown_error_type_still_obeys_the_mask() {
+    fn error_type_to_level_maps_type_and_mask() {
         let unknown = 1 << 20;
-        let Severity { level, label } = level_of(unknown, unknown);
-        assert_eq!((level, label), (Level::WARN, "Unknown error"));
-        let Severity { level, label } = level_of(unknown, 0);
-        assert_eq!((level, label), (Level::TRACE, "Unknown error"));
-    }
-
-    /// Without the `err_type != 0` guard, a zero type would test as masked and report at `Trace`.
-    #[test]
-    fn a_zero_error_type_reports_unknown_at_warn() {
-        let Severity { level, label } = level_of(0, 0);
-        assert_eq!((level, label), (Level::WARN, "Unknown error"));
+        struct Case {
+            name: &'static str,
+            err_type: u32,
+            mask: u32,
+            want_level: Level,
+            want_label: &'static str,
+        }
+        let cases = [
+            Case {
+                name: "fatal outranks warning bit",
+                err_type: E_ERROR | E_WARNING,
+                mask: E_WARNING,
+                want_level: Level::ERROR,
+                want_label: "Fatal error",
+            },
+            Case {
+                name: "fatal ignores empty mask",
+                err_type: E_ERROR,
+                mask: 0,
+                want_level: Level::ERROR,
+                want_label: "Fatal error",
+            },
+            Case {
+                name: "masked warning drops to trace with label intact",
+                err_type: E_USER_WARNING,
+                mask: 0,
+                want_level: Level::TRACE,
+                want_label: "Warning",
+            },
+            Case {
+                name: "unmasked user warning reports warn",
+                err_type: E_USER_WARNING,
+                mask: E_USER_WARNING,
+                want_level: Level::WARN,
+                want_label: "Warning",
+            },
+            Case {
+                name: "core warning survives empty mask",
+                err_type: E_CORE_WARNING,
+                mask: 0,
+                want_level: Level::WARN,
+                want_label: "Warning",
+            },
+            Case {
+                name: "unmasked unknown error type reports warn",
+                err_type: unknown,
+                mask: unknown,
+                want_level: Level::WARN,
+                want_label: "Unknown error",
+            },
+            Case {
+                name: "masked unknown error type drops to trace",
+                err_type: unknown,
+                mask: 0,
+                want_level: Level::TRACE,
+                want_label: "Unknown error",
+            },
+            Case {
+                name: "zero error type reports unknown at warn",
+                err_type: 0,
+                mask: 0,
+                want_level: Level::WARN,
+                want_label: "Unknown error",
+            },
+        ];
+        for case in cases {
+            let Severity { level, label } = level_of(case.err_type, case.mask);
+            assert_eq!(
+                (level, label),
+                (case.want_level, case.want_label),
+                "{}",
+                case.name
+            );
+        }
     }
 
     /// The boundaries are a contract with `[log] level`; LOG_INFO maps below `Info` because php-src reports deprecations there.

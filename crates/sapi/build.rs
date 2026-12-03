@@ -11,7 +11,6 @@ const C_FILES: &[&str] = &[
     "rapira_classes.c",
     "rapira_dispatcher.c",
     "rapira_env.c",
-    "rapira_opcache.c",
     "rapira_watchdog.c",
 ];
 
@@ -36,10 +35,7 @@ impl bindgen::callbacks::ParseCallbacks for WindowsLinks {
             | "zend_hash_str_del"
             | "zend_hash_index_del"
             | "zend_hash_extend"
-            | "instanceof_function_slow"
-            | "zval_ptr_dtor"
-            | "zval_add_ref"
-            | "zend_is_auto_global_str" => Some(format!("rapira_{}", item.name)),
+            | "instanceof_function_slow" => Some(format!("rapira_{}", item.name)),
             _ => None,
         }
     }
@@ -49,15 +45,11 @@ impl bindgen::callbacks::ParseCallbacks for WindowsLinks {
 // https://clang.llvm.org/docs/AttributeReference.html#preserve-none
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rustc-check-cfg=cfg(php84)");
-    println!("cargo:rustc-check-cfg=cfg(php87)");
 
     let php = rapira_php_build::discover()?;
     let php84 = php.version < (PhpVersion { major: 8, minor: 5 });
     if php84 {
         println!("cargo:rustc-cfg=php84");
-    }
-    if php.version >= (PhpVersion { major: 8, minor: 7 }) {
-        println!("cargo:rustc-cfg=php87");
     }
 
     let mut c_files = C_FILES.to_vec();

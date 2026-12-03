@@ -105,7 +105,7 @@ pub(crate) fn write_uri_abs(
 }
 
 /// The `$uri` of the `Request` object.
-pub fn uri_abs(req: &Request) -> String {
+pub(crate) fn uri_abs(req: &Request) -> String {
     let authority = req.authority_bytes();
     let host_len = authority.map_or(21, <[u8]>::len);
     let mut out = String::with_capacity(8 + host_len + req.uri.as_str().len().max(1));

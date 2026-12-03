@@ -352,22 +352,10 @@ impl Middleware for ShortCircuitMw {
     }
 }
 
-struct TempDir(PathBuf);
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn prepare_body_limits_coalescing_and_multipart() {
-    let dir = std::env::temp_dir().join(format!("rapira-intake-test-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("create temp upload dir");
-    let _spool = TempDir(dir.clone());
     let upload_limits = multipart::Limits {
-        dir,
+        dir: PathBuf::new(),
         max_file_size: 4096,
         max_field_size: 4096,
         max_files: 4,
@@ -378,15 +366,10 @@ async fn prepare_body_limits_coalescing_and_multipart() {
     const MP_BODY: &[u8] = concat!(
         "--b1\r\n",
         "Content-Disposition: form-data; name=\"field\"\r\n\r\n",
-        "val\r\n",
-        "--b1\r\n",
-        "Content-Disposition: form-data; name=\"up\"; filename=\"a.txt\"\r\n",
-        "Content-Type: text/plain\r\n\r\n",
         "0123456789abcdef\r\n",
         "--b1--\r\n",
     )
     .as_bytes();
-    const SPOOLED_FILE_LEN: usize = 16;
 
     enum BodySpec {
         EmptyEndStream,
@@ -396,7 +379,7 @@ async fn prepare_body_limits_coalescing_and_multipart() {
         StallTimeout,
         ReadError,
         TrailerIgnored,
-        MultipartUpload,
+        MultipartField,
     }
     struct Case {
         name: &'static str,
@@ -411,7 +394,7 @@ async fn prepare_body_limits_coalescing_and_multipart() {
         want_raw_len: usize,
         want_parts: Option<Vec<Vec<u8>>>,
         want_budget: usize,
-        want_multipart_files: usize,
+        want_multipart_fields: usize,
     }
 
     let cases = [
@@ -428,7 +411,7 @@ async fn prepare_body_limits_coalescing_and_multipart() {
             want_raw_len: 0,
             want_parts: Some(vec![]),
             want_budget: 0,
-            want_multipart_files: 0,
+            want_multipart_fields: 0,
         },
         Case {
             name: "empty body with repeated multipart Content-Type rejects with 400",
@@ -447,7 +430,7 @@ async fn prepare_body_limits_coalescing_and_multipart() {
             want_raw_len: 0,
             want_parts: None,
             want_budget: 0,
-            want_multipart_files: 0,
+            want_multipart_fields: 0,
         },
         Case {
             name: "empty multipart POST without boundary passes through raw",
@@ -465,7 +448,7 @@ async fn prepare_body_limits_coalescing_and_multipart() {
             want_raw_len: 0,
             want_parts: Some(vec![]),
             want_budget: 0,
-            want_multipart_files: 0,
+            want_multipart_fields: 0,
         },
         Case {
             name: "single frame stays inline with matching budget",
@@ -480,7 +463,7 @@ async fn prepare_body_limits_coalescing_and_multipart() {
             want_raw_len: 5,
             want_parts: Some(vec![b"hello".to_vec()]),
             want_budget: 5,
-            want_multipart_files: 0,
+            want_multipart_fields: 0,
         },
         Case {
             name: "small frames coalesce and large frame stays separate",
@@ -495,7 +478,7 @@ async fn prepare_body_limits_coalescing_and_multipart() {
             want_raw_len: 10 + COALESCE_MAX,
             want_parts: Some(vec![b"1234567890".to_vec(), vec![b'x'; COALESCE_MAX]]),
             want_budget: 10 + COALESCE_MAX,
-            want_multipart_files: 0,
+            want_multipart_fields: 0,
         },
         Case {
             name: "streamed body without Content-Length exceeding max_body_size returns 413",
@@ -510,7 +493,7 @@ async fn prepare_body_limits_coalescing_and_multipart() {
             want_raw_len: 0,
             want_parts: None,
             want_budget: 0,
-            want_multipart_files: 0,
+            want_multipart_fields: 0,
         },
         Case {
             name: "stalled body frame times out with 408",
@@ -525,7 +508,7 @@ async fn prepare_body_limits_coalescing_and_multipart() {
             want_raw_len: 0,
             want_parts: None,
             want_budget: 0,
-            want_multipart_files: 0,
+            want_multipart_fields: 0,
         },
         Case {
             name: "body stream read error returns 400",
@@ -540,7 +523,7 @@ async fn prepare_body_limits_coalescing_and_multipart() {
             want_raw_len: 0,
             want_parts: None,
             want_budget: 0,
-            want_multipart_files: 0,
+            want_multipart_fields: 0,
         },
         Case {
             name: "trailer frames are ignored while data frames are preserved",
@@ -555,10 +538,10 @@ async fn prepare_body_limits_coalescing_and_multipart() {
             want_raw_len: 3,
             want_parts: Some(vec![b"abc".to_vec()]),
             want_budget: 3,
-            want_multipart_files: 0,
+            want_multipart_fields: 0,
         },
         Case {
-            name: "multipart upload subtracts spooled file bytes from pool budget",
+            name: "multipart field keeps full body budget in memory",
             headers: &[
                 ("host", "example.test"),
                 ("content-type", "multipart/form-data; boundary=b1"),
@@ -566,14 +549,14 @@ async fn prepare_body_limits_coalescing_and_multipart() {
             use_uploads: true,
             use_short_mw: false,
             max_body_size: 4096,
-            body: BodySpec::MultipartUpload,
+            body: BodySpec::MultipartField,
             want_err: None,
             want_short: false,
             want_body_polled: true,
             want_raw_len: 0,
             want_parts: Some(vec![]),
-            want_budget: MP_BODY.len() - SPOOLED_FILE_LEN,
-            want_multipart_files: 1,
+            want_budget: MP_BODY.len(),
+            want_multipart_fields: 1,
         },
         Case {
             name: "Phase-1 middleware short-circuit returns Short without polling body",
@@ -588,7 +571,7 @@ async fn prepare_body_limits_coalescing_and_multipart() {
             want_raw_len: 0,
             want_parts: None,
             want_budget: 0,
-            want_multipart_files: 0,
+            want_multipart_fields: 0,
         },
     ];
 
@@ -619,7 +602,7 @@ async fn prepare_body_limits_coalescing_and_multipart() {
                 vec![Step::Data(Bytes::from_static(b"abc")), Step::Trailer],
                 false,
             ),
-            BodySpec::MultipartUpload => {
+            BodySpec::MultipartField => {
                 TestBody::from_steps(vec![Step::Data(Bytes::from_static(MP_BODY))], false)
             }
         };
@@ -690,15 +673,21 @@ async fn prepare_body_limits_coalescing_and_multipart() {
                     assert_eq!(got_parts, want_slices, "{}", case.name);
                 }
                 assert_eq!(budget_bytes, case.want_budget, "{}", case.name);
-                let got_files = multipart.as_ref().map_or(0, |m| m.files.len());
-                assert_eq!(got_files, case.want_multipart_files, "{}", case.name);
+                let got_fields = multipart.as_ref().map_or(0, |m| m.fields.len());
+                assert_eq!(got_fields, case.want_multipart_fields, "{}", case.name);
+                assert_eq!(
+                    multipart.as_ref().map_or(0, |m| m.files.len()),
+                    0,
+                    "{}",
+                    case.name
+                );
             }
         }
     }
 }
 
 #[test]
-fn multipart_upload_offloads_spool_io_from_shard_thread() {
+fn multipart_offloads_parsing_from_shard_thread() {
     use std::sync::mpsc as std_mpsc;
 
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -707,12 +696,8 @@ fn multipart_upload_offloads_spool_io_from_shard_thread() {
         .build()
         .expect("build single-blocking-thread runtime");
 
-    let dir = std::env::temp_dir().join(format!("rapira-intake-offload-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("create temp upload dir");
-    let _spool = TempDir(dir.clone());
     let upload_limits = multipart::Limits {
-        dir: dir.clone(),
+        dir: PathBuf::new(),
         max_file_size: 1024 * 1024,
         max_field_size: 4096,
         max_files: 4,
@@ -723,10 +708,6 @@ fn multipart_upload_offloads_spool_io_from_shard_thread() {
     const MP_BODY: &[u8] = concat!(
         "--b1\r\n",
         "Content-Disposition: form-data; name=\"field\"\r\n\r\n",
-        "val\r\n",
-        "--b1\r\n",
-        "Content-Disposition: form-data; name=\"up\"; filename=\"a.txt\"\r\n",
-        "Content-Type: text/plain\r\n\r\n",
         "0123456789abcdef\r\n",
         "--b1--\r\n",
     )
@@ -738,57 +719,57 @@ fn multipart_upload_offloads_spool_io_from_shard_thread() {
         MultiFrameEndStream,
         MultiFramePausedReleasesPool,
         MultiFrameOversizePart,
-        MultiFrameTimeoutAfterFileOpen,
+        MultiFrameTimeoutMidStream,
     }
     struct Case {
         name: &'static str,
         delivery: Delivery,
-        max_file_size: u64,
+        max_field_size: usize,
         want_status: Option<StatusCode>,
-        want_files: usize,
+        want_field: Option<&'static [u8]>,
     }
     let cases = [
         Case {
-            name: "single-frame file upload blocks on full blocking pool and finishes once released",
+            name: "single-frame multipart blocks on full blocking pool and finishes once released",
             delivery: Delivery::SingleFrameGatedOffload,
-            max_file_size: 4096,
+            max_field_size: 4096,
             want_status: None,
-            want_files: 1,
+            want_field: Some(b"0123456789abcdef"),
         },
         Case {
-            name: "multi-frame file upload streams across finite blocking jobs and preserves file",
+            name: "multi-frame multipart streams across finite blocking jobs and preserves field",
             delivery: Delivery::MultiFrame,
-            max_file_size: 4096,
+            max_field_size: 4096,
             want_status: None,
-            want_files: 1,
+            want_field: Some(b"0123456789abcdef"),
         },
         Case {
-            name: "multi-frame upload ending with is_end_stream finishes on last frame",
+            name: "multi-frame multipart ending with is_end_stream finishes on last frame",
             delivery: Delivery::MultiFrameEndStream,
-            max_file_size: 4096,
+            max_field_size: 4096,
             want_status: None,
-            want_files: 1,
+            want_field: Some(b"0123456789abcdef"),
         },
         Case {
-            name: "paused multi-frame upload releases blocking thread between network frames",
+            name: "paused multi-frame multipart releases blocking thread between network frames",
             delivery: Delivery::MultiFramePausedReleasesPool,
-            max_file_size: 4096,
+            max_field_size: 4096,
             want_status: None,
-            want_files: 1,
+            want_field: Some(b"0123456789abcdef"),
         },
         Case {
-            name: "multi-frame oversize file rejects with 413 and unlinks spool file",
+            name: "multi-frame oversize field rejects with 413",
             delivery: Delivery::MultiFrameOversizePart,
-            max_file_size: 4,
+            max_field_size: 4,
             want_status: Some(StatusCode::PAYLOAD_TOO_LARGE),
-            want_files: 0,
+            want_field: None,
         },
         Case {
-            name: "timeout mid-upload returns 408 and unlinks partial spool file",
-            delivery: Delivery::MultiFrameTimeoutAfterFileOpen,
-            max_file_size: 4096,
+            name: "timeout mid-stream returns 408",
+            delivery: Delivery::MultiFrameTimeoutMidStream,
+            max_field_size: 4096,
             want_status: Some(StatusCode::REQUEST_TIMEOUT),
-            want_files: 0,
+            want_field: None,
         },
     ];
 
@@ -799,7 +780,7 @@ fn multipart_upload_offloads_spool_io_from_shard_thread() {
     rt.block_on(local.run_until(async {
         for case in cases {
             let mut limits_cfg = upload_limits.clone();
-            limits_cfg.max_file_size = case.max_file_size;
+            limits_cfg.max_field_size = case.max_field_size;
             let mut gate_pair = None;
             let (body, _) = match case.delivery {
                 Delivery::SingleFrameGatedOffload => {
@@ -842,7 +823,7 @@ fn multipart_upload_offloads_spool_io_from_shard_thread() {
                         false,
                     )
                 }
-                Delivery::MultiFrameTimeoutAfterFileOpen => {
+                Delivery::MultiFrameTimeoutMidStream => {
                     let mid = MP_BODY.len() - 12;
                     TestBody::from_steps(
                         vec![
@@ -862,7 +843,7 @@ fn multipart_upload_offloads_spool_io_from_shard_thread() {
                 .body(body)
                 .unwrap();
             let body_timeout = match case.delivery {
-                Delivery::MultiFrameTimeoutAfterFileOpen => Duration::from_millis(20),
+                Delivery::MultiFrameTimeoutMidStream => Duration::from_millis(20),
                 _ => Duration::from_secs(5),
             };
             let limits = IntakeLimits {
@@ -930,32 +911,15 @@ fn multipart_upload_offloads_spool_io_from_shard_thread() {
             match case.want_status {
                 Some(want) => {
                     assert_eq!(out.err(), Some(want), "{}", case.name);
-                    // Wait for any queued blocking drop cleanup on the single blocking thread.
-                    tokio::task::spawn_blocking(|| {}).await.unwrap();
-                    let remaining_files: usize = std::fs::read_dir(&dir)
-                        .unwrap()
-                        .map(|entry| {
-                            let path = entry.unwrap().path();
-                            if path.is_dir() {
-                                std::fs::read_dir(path).unwrap().count()
-                            } else {
-                                1
-                            }
-                        })
-                        .sum();
-                    assert_eq!(
-                        remaining_files, 0,
-                        "{}: partial spool file must be unlinked",
-                        case.name
-                    );
                 }
                 None => match out.expect(case.name) {
                     Prepared::Dispatch { multipart, .. } => {
                         let mp = multipart.expect(case.name);
-                        assert_eq!(mp.files.len(), case.want_files, "{}", case.name);
+                        assert!(mp.files.is_empty(), "{}", case.name);
+                        assert_eq!(mp.fields.len(), 1, "{}", case.name);
                         assert_eq!(
-                            std::fs::read(&mp.files[0].file.path).unwrap(),
-                            b"0123456789abcdef",
+                            mp.field_value(&mp.fields[0]),
+                            case.want_field.unwrap(),
                             "{}",
                             case.name
                         );

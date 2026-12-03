@@ -12,7 +12,6 @@ mod module;
 pub mod plugin;
 pub mod pool;
 pub mod queue;
-mod reload;
 mod start;
 pub mod stream;
 pub mod types;
@@ -65,8 +64,6 @@ unsafe extern "C" {
     ) -> c_int;
     // Return -1 without OPcache or flags (1 enabled, 2 restart pending, 4 restarting) and last_restart.
     pub(crate) fn rapira_opcache_state(last_restart: *mut zend_long) -> c_int;
-    // Invoke opcache_reset() from C under a bailout guard (module.c).
-    pub(crate) fn rapira_opcache_reset();
     // Create a permanent interned string (wrapper.c).
     pub(crate) fn rapira_permanent_string(
         s: *const std::os::raw::c_char,

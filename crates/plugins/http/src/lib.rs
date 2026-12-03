@@ -13,10 +13,10 @@ use rapira_sapi::work::Intake;
 use tokio::sync::watch;
 
 pub mod config;
-pub mod intake;
+pub(crate) mod intake;
 mod io;
-pub mod multipart;
-pub mod php;
+pub(crate) mod multipart;
+pub(crate) mod php;
 mod responder;
 mod serve;
 
