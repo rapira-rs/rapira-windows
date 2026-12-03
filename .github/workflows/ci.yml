@@ -124,10 +124,14 @@ jobs:
           ./dev.ps1 -Task build -Release -Devel $env:PHP_DEVEL_DIR -Runtime $env:PHP_RUNTIME
           $target = if ('${{ matrix.arch }}' -eq 'arm64') { 'aarch64-pc-windows-msvc' } else { 'x86_64-pc-windows-msvc' }
           ./ci/package.ps1 -Binary "target\$target\release\rapira.exe" -PhpInstall $env:PHP_INSTALL_DIR -Destination "$env:RUNNER_TEMP\bundle"
-          $profile = if ('${{ matrix.arch }}' -eq 'arm64') { 'debug' } else { 'release' }
-          $e2e = @(Get-ChildItem "target\$target\$profile\deps\e2e-*.exe")
+          $profileArgs = if ('${{ matrix.arch }}' -eq 'arm64') { @() } else { @('--release') }
+          $e2e = @(cargo test --locked -p tests --test e2e --features e2e --target $target @profileArgs --no-run --message-format=json |
+            ForEach-Object { $_ | ConvertFrom-Json } |
+            Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'e2e' -and $_.executable } |
+            ForEach-Object { $_.executable })
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ($e2e.Count -ne 1) { throw 'Expected one end-to-end test executable.' }
-          "INSTALL_E2E=$($e2e[0].FullName)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "INSTALL_E2E=$($e2e[0])" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
       - name: Installer with Windows PowerShell
         shell: powershell
         run: ./ci/test-install.ps1 -Bundle "$env:RUNNER_TEMP\bundle" -E2e $env:INSTALL_E2E
