@@ -1,24 +1,25 @@
 use std::convert::Infallible;
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result};
 use hyper::body::Incoming;
 use hyper::header::{CONTENT_TYPE, HeaderValue};
 use hyper::server::conn::http1;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::server::graceful::GracefulShutdown;
-use rapira_net::{Acceptor, PreparedListener, Serve};
-use rapira_scoreboard::Pool;
+use rapira_net::{PreparedListener, Serve};
+use rapira_sapi::pool::Pool;
 use tokio::sync::watch;
 
 use crate::config::Settings;
+use crate::stats;
 use crate::text::{self, Build};
-use crate::{probes, stats};
 
+/// The bound listener and its endpoint settings.
 pub struct Server {
-    build: Build,
     prepared: PreparedListener,
     keepalive_timeout: Duration,
     metrics: bool,
@@ -26,11 +27,10 @@ pub struct Server {
 }
 
 impl Server {
-    pub fn new(settings: Settings, build: Build) -> Result<Self> {
+    /// Binds the listener before the PHP engine starts.
+    pub fn from_settings(settings: Settings) -> Result<Self> {
         let prepared = rapira_net::bind(&settings.listen)?;
-        tracing::info!(target: "observability", "prepared listener on {}", prepared.addr());
         Ok(Self {
-            build,
             prepared,
             keepalive_timeout: settings.keepalive_timeout,
             metrics: settings.metrics,
@@ -38,47 +38,50 @@ impl Server {
         })
     }
 
+    /// Runs on the observability thread. When `stop` is true, waits up to `drain_grace` for open connections to close.
     pub fn serve(
         self,
-        pools: Vec<Arc<Pool>>,
+        pools: Arc<[Arc<Pool>]>,
+        build: Build,
         stop: watch::Receiver<bool>,
         drain_grace: Duration,
     ) -> Result<()> {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
+        let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
-            .thread_name("rapira-obs-io")
             .build()
-            .map_err(|e| anyhow!("building the observability runtime: {e}"))?;
-        tracing::info!(target: "observability", "serving on {}", self.prepared.addr());
-        let acceptor = Acceptor::adopt(self.prepared, stop, rt.handle())?;
-        let mut builder = http1::Builder::new();
-        builder
-            .timer(TokioTimer::new())
-            .header_read_timeout(self.keepalive_timeout);
-        let serving = Serving {
-            routes: Arc::new(Routes {
-                pools,
-                build: self.build,
-                metrics: self.metrics,
-                probes: self.probes,
-            }),
-            graceful: GracefulShutdown::new(),
-            builder,
-        };
-        let fatal = acceptor.run(rt.handle(), &serving);
-        let Serving { graceful, .. } = serving;
-        let drained =
-            rt.block_on(async { tokio::time::timeout(drain_grace, graceful.shutdown()).await });
-        if drained.is_err() {
-            tracing::warn!(target: "observability", "requests still in flight after {drain_grace:?}");
-        }
-        fatal.map_or(Ok(()), Err)
+            .context("building the observability runtime")?;
+        rt.block_on(async {
+            let mut builder = http1::Builder::new();
+            builder
+                .timer(TokioTimer::new())
+                .header_read_timeout(self.keepalive_timeout);
+            let serving = Arc::new(Serving {
+                routes: Arc::new(Routes {
+                    pools,
+                    build,
+                    metrics: self.metrics,
+                    probes: self.probes,
+                }),
+                graceful: GracefulShutdown::new(),
+                builder,
+            });
+            tracing::info!(target: "observability", "listening on {}", self.prepared.addr());
+            let result = self.prepared.run(stop, Arc::clone(&serving)).await;
+            if result.is_ok()
+                && let Some(serving) = Arc::into_inner(serving)
+                && tokio::time::timeout(drain_grace, serving.graceful.shutdown())
+                    .await
+                    .is_err()
+            {
+                tracing::warn!(target: "observability", "requests still in flight after {drain_grace:?}");
+            }
+            result
+        })
     }
 }
 
 struct Routes {
-    pools: Vec<Arc<Pool>>,
+    pools: Arc<[Arc<Pool>]>,
     build: Build,
     metrics: bool,
     probes: bool,
@@ -91,8 +94,15 @@ struct Serving {
 }
 
 impl Serve for Serving {
-    fn spawn_tcp(&self, stream: tokio::net::TcpStream, _peer: std::net::SocketAddr) {
-        let routes = self.routes.clone();
+    fn spawn_tcp(&self, stream: std::net::TcpStream, _peer: std::net::SocketAddr) {
+        let stream = match tokio::net::TcpStream::from_std(stream) {
+            Ok(stream) => stream,
+            Err(e) => {
+                tracing::debug!(target: "observability", "registering tcp connection: {e}");
+                return;
+            }
+        };
+        let routes = Arc::clone(&self.routes);
         let service = hyper::service::service_fn(move |req| {
             std::future::ready(Ok::<_, Infallible>(respond(&routes, &req)))
         });
@@ -107,35 +117,54 @@ impl Serve for Serving {
     }
 }
 
+/// The content type of the probe answers.
 const PROBE_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
 
+/// `GET /metrics` answers the text format when `[observability.metrics]` is configured, and `GET /livez` and `GET /readyz` answer when `[observability.probes]` is configured. Every other request gets 404.
 fn respond(routes: &Routes, req: &Request<Incoming>) -> Response<String> {
     match (req.method(), req.uri().path()) {
-        (&Method::GET, "/metrics") if routes.metrics => reply(
-            StatusCode::OK,
-            text::CONTENT_TYPE,
-            text::render(&stats::board_stats(&routes.pools), &routes.build),
-        ),
+        (&Method::GET, "/metrics") if routes.metrics => {
+            let pools: Vec<_> = routes
+                .pools
+                .iter()
+                .map(|pool| stats::pool_stats(&pool.snapshot()))
+                .collect();
+            reply(
+                StatusCode::OK,
+                text::CONTENT_TYPE,
+                text::render(&pools, &routes.build),
+            )
+        }
         (&Method::GET, "/livez") if routes.probes => {
             reply(StatusCode::OK, PROBE_CONTENT_TYPE, "ok\n")
         }
         (&Method::GET, "/readyz") if routes.probes => {
-            let unready = probes::unready(&routes.pools);
-            if unready.is_empty() {
-                reply(StatusCode::OK, PROBE_CONTENT_TYPE, "ok\n")
-            } else {
-                let body: String = unready
+            let (status, body) = readyz(
+                routes
+                    .pools
                     .iter()
-                    .map(|name| format!("pool {name}: no ready worker\n"))
-                    .collect();
-                reply(StatusCode::SERVICE_UNAVAILABLE, PROBE_CONTENT_TYPE, body)
-            }
+                    .filter(|pool| !pool.ready())
+                    .map(|pool| pool.name),
+            );
+            reply(status, PROBE_CONTENT_TYPE, body)
         }
         _ => {
-            let mut response = Response::new(String::new());
-            *response.status_mut() = StatusCode::NOT_FOUND;
-            response
+            let mut not_found = Response::new(String::new());
+            *not_found.status_mut() = StatusCode::NOT_FOUND;
+            not_found
         }
+    }
+}
+
+fn readyz<'a>(unready: impl IntoIterator<Item = &'a str>) -> (StatusCode, String) {
+    let mut body = String::new();
+    for pool in unready {
+        let _ = writeln!(body, "pool {pool}: no ready worker");
+    }
+    if body.is_empty() {
+        (StatusCode::OK, "ok\n".to_owned())
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, body)
     }
 }
 
@@ -144,10 +173,50 @@ fn reply(
     content_type: &'static str,
     body: impl Into<String>,
 ) -> Response<String> {
-    let mut response = Response::new(body.into());
-    *response.status_mut() = status;
-    response
-        .headers_mut()
+    let mut res = Response::new(body.into());
+    *res.status_mut() = status;
+    res.headers_mut()
         .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
-    response
+    res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readyz_names_each_pool_without_a_ready_worker() {
+        struct Case {
+            name: &'static str,
+            unready: &'static [&'static str],
+            want: (StatusCode, &'static str),
+        }
+        let cases = [
+            Case {
+                name: "each pool has a ready worker",
+                unready: &[],
+                want: (StatusCode::OK, "ok\n"),
+            },
+            Case {
+                name: "one pool has no ready worker",
+                unready: &["grpc"],
+                want: (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "pool grpc: no ready worker\n",
+                ),
+            },
+            Case {
+                name: "neither pool has a ready worker",
+                unready: &["http", "grpc"],
+                want: (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "pool http: no ready worker\npool grpc: no ready worker\n",
+                ),
+            },
+        ];
+        for case in cases {
+            let (status, body) = readyz(case.unready.iter().copied());
+            assert_eq!((status, body.as_str()), case.want, "{}", case.name);
+        }
+    }
 }
