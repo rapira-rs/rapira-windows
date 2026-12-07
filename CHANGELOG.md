@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.11.0](https://github.com/rapira-rs/rapira-windows/compare/v0.10.0...v0.11.0) (2026-12-07)
+
+
+### Features
+
+* sync OpenTelemetry, SAPI, runtime, and plugins with core v0.11.0 ([b09fa9c](https://github.com/rapira-rs/rapira-windows/commit/b09fa9c8edfb7e9750d4d6a533941fb7aa625578))
+* sync Windows server with Rapira 0.11.0 ([bfa4aa1](https://github.com/rapira-rs/rapira-windows/commit/bfa4aa143aa761b8d3eeb654b19f82b202e6faf3))
+
+
+### Bug Fixes
+
+* **otel,http:** combine tracestate headers, keep write abort reason, and tighten tests ([c22c006](https://github.com/rapira-rs/rapira-windows/commit/c22c00689819d12214b869b4dd5e860ca981c472))
+* **sapi:** fix busy pull shutdown, expiry, and nonblocking watchdog state ([23b6c0c](https://github.com/rapira-rs/rapira-windows/commit/23b6c0cad5c418221beeffc5b18184f28cbf60dc))
+
 ## [0.10.0](https://github.com/rapira-rs/rapira-windows/compare/v0.9.2...v0.10.0) (2026-12-03)
 
 ### ⚠️ Breaking Changes
