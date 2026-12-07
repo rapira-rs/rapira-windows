@@ -16,6 +16,7 @@ http = { workspace = true }
 libmimalloc-sys = { version = "0.1", features = ["extended"] }
 rapira_bundle = { workspace = true }
 rapira_config = { workspace = true }
+rapira_otel = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tracing = { workspace = true }
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Threading"] }

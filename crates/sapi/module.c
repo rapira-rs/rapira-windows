@@ -114,97 +114,179 @@ static void rapira_safe_set_timeout(zend_long seconds) {
     zend_end_try();
 }
 
-// zend_unset_timeout does not stop the timer when EG(timeout_seconds) is 0, so
-// clear it cleanly before parking.
-void rapira_receive_untimed(void) {
+bool rapira_timed_out(void) { return zend_atomic_bool_load_ex(&EG(timed_out)); }
+
+static void rapira_mark_timed_out(void) {
+    zend_atomic_bool_store_ex(&EG(timed_out), true);
+    zend_atomic_bool_store_ex(&EG(vm_interrupt), true);
+}
+
+static void rapira_clear_timer_tls(void) {
+    rapira_timer_armed = false;
+    rapira_timer_armed_ms = 0;
+    rapira_timeout_deadline_ms = 0;
+    rapira_last_timeout_seconds = 0;
+}
+
+static void rapira_capture_unit_timeout(void) {
     if (rapira_unit_timeout < 0) {
-        rapira_unit_timeout = EG(timeout_seconds);
-    }
-    if (rapira_timer_armed || EG(timeout_seconds) != 0) {
-        rapira_safe_unset_timeout();
-        EG(timeout_seconds) = 0;
-        rapira_timer_armed = false;
-        rapira_timeout_deadline_ms = 0;
-        rapira_last_timeout_seconds = 0;
+        zend_long limit = EG(timeout_seconds);
+        rapira_unit_timeout = limit > 0 ? limit : 0;
     }
 }
 
-// Re-arms the execution timer when entering a queued unit.
-void rapira_receive_timed(void) {
-    if (rapira_unit_timeout < 0) {
-        rapira_unit_timeout = EG(timeout_seconds);
+// zend_unset_timeout does not stop the timer when EG(timeout_seconds) is 0, so
+// clear it cleanly before parking. Leave EG(timed_out) untouched when a timeout
+// is already pending.
+void rapira_receive_untimed(void) {
+    if (rapira_timed_out()) {
+        return;
     }
-    if (rapira_unit_timeout <= 0) {
-        if (rapira_timer_armed || EG(timeout_seconds) != 0) {
-            rapira_safe_unset_timeout();
-            EG(timeout_seconds) = 0;
-            rapira_timer_armed = false;
-            rapira_timeout_deadline_ms = 0;
-            rapira_last_timeout_seconds = 0;
-        }
+    rapira_capture_unit_timeout();
+    if (rapira_timer_armed || EG(timeout_seconds) != 0) {
+        rapira_safe_unset_timeout();
+        EG(timeout_seconds) = 0;
+        rapira_clear_timer_tls();
+    }
+}
+
+static void rapira_arm_timeout(zend_long limit) {
+    if (limit <= 0) {
         return;
     }
     // Skip redundant DeleteTimerQueueTimer/CreateTimerQueueTimer churn on fast requests
     // until at least 1% of the budget (capped at 100 ms) has elapsed.
     uint64_t now_ms = GetTickCount64();
-    uint64_t rearm_ms = (uint64_t)rapira_unit_timeout * 10ULL;
-    if (rearm_ms > 100ULL) {
-        rearm_ms = 100ULL;
-    }
-    if (rapira_timer_armed && EG(timeout_seconds) == rapira_unit_timeout &&
+    uint64_t rearm_ms = limit > 10 ? 100ULL : (uint64_t)limit * 10ULL;
+    if (rapira_timer_armed && EG(timeout_seconds) == limit &&
+        rapira_last_timeout_seconds == limit &&
         (now_ms - rapira_timer_armed_ms) < rearm_ms) {
         return;
     }
-    rapira_safe_set_timeout(rapira_unit_timeout);
+    // zend_set_timeout() clears EG(timed_out) after deleting the old timer, so unset first
+    // and bail out if the timer queue callback already fired.
+    rapira_safe_unset_timeout();
+    if (rapira_timed_out()) {
+        rapira_clear_timer_tls();
+        return;
+    }
+    rapira_safe_set_timeout(limit);
     rapira_timer_armed = true;
     rapira_timer_armed_ms = now_ms;
-    rapira_timeout_deadline_ms = now_ms + (uint64_t)rapira_unit_timeout * 1000ULL;
-    rapira_last_timeout_seconds = rapira_unit_timeout;
+    rapira_timeout_deadline_ms = now_ms + (uint64_t)limit * 1000ULL;
+    rapira_last_timeout_seconds = limit;
 }
 
-bool rapira_timer_pause(rapira_timer *saved) {
-    if (EG(timeout_seconds) <= 0) {
-        return false;
+// Re-arms the execution timer when entering a queued unit.
+void rapira_receive_timed(void) {
+    if (rapira_timed_out()) {
+        return;
     }
-    zend_long remaining;
+    rapira_capture_unit_timeout();
+    if (rapira_unit_timeout == 0) {
+        rapira_receive_untimed();
+        return;
+    }
+    rapira_arm_timeout(rapira_unit_timeout);
+}
+
+// Refreshes the Windows timer on multi-unit progress without overwriting a live
+// set_time_limit() change or clearing a pending EG(timed_out).
+void rapira_extend_timeout(void) {
+    if (rapira_timed_out()) {
+        return;
+    }
+    zend_long limit = EG(timeout_seconds);
+    if (limit <= 0) {
+        return;
+    }
+    rapira_arm_timeout(limit);
+}
+
+int rapira_timer_pause(rapira_timer *saved) {
+    if (EG(timeout_seconds) <= 0) {
+        return RAPIRA_TIMER_UNARMED;
+    }
+    if (rapira_timed_out()) {
+        rapira_clear_timer_tls();
+        return RAPIRA_TIMER_EXPIRED;
+    }
+    uint64_t remaining_ms;
     if (EG(timeout_seconds) != rapira_last_timeout_seconds ||
         rapira_timeout_deadline_ms == 0) {
-        remaining = EG(timeout_seconds);
+        remaining_ms = (uint64_t)EG(timeout_seconds) * 1000ULL;
     } else {
         uint64_t now_ms = GetTickCount64();
         if (now_ms >= rapira_timeout_deadline_ms) {
-            rapira_timer_armed = false;
-            rapira_timeout_deadline_ms = 0;
-            rapira_last_timeout_seconds = 0;
-            return false;
+            rapira_safe_unset_timeout();
+            rapira_mark_timed_out();
+            rapira_clear_timer_tls();
+            return RAPIRA_TIMER_EXPIRED;
         }
-        uint64_t diff_ms = rapira_timeout_deadline_ms - now_ms;
-        remaining = (zend_long)((diff_ms + 999ULL) / 1000ULL);
-        if (remaining < 1) {
-            remaining = 1;
-        }
+        remaining_ms = rapira_timeout_deadline_ms - now_ms;
     }
     rapira_safe_unset_timeout();
-    saved->remaining = remaining;
+    if (rapira_timed_out()) {
+        rapira_clear_timer_tls();
+        return RAPIRA_TIMER_EXPIRED;
+    }
+    saved->remaining_ms = remaining_ms;
     saved->active = true;
-    rapira_timer_armed = false;
-    rapira_timeout_deadline_ms = 0;
-    rapira_last_timeout_seconds = 0;
-    return true;
+    rapira_clear_timer_tls();
+    return RAPIRA_TIMER_PAUSED;
+}
+
+uint64_t rapira_timer_remaining_ns(const rapira_timer *saved) {
+    if (!saved->active || saved->remaining_ms == 0) {
+        return 0;
+    }
+    if (saved->remaining_ms > UINT64_MAX / 1000000ULL) {
+        return UINT64_MAX;
+    }
+    return saved->remaining_ms * 1000000ULL;
+}
+
+void rapira_timer_resume_ns(uint64_t remaining_ns) {
+    // Force the next unit to re-arm its full budget after a paused wait.
+    rapira_clear_timer_tls();
+    if (remaining_ns == 0 || rapira_timed_out()) {
+        return;
+    }
+    uint64_t remaining_ms = remaining_ns / 1000000ULL;
+    if (remaining_ms == 0) {
+        // Sub-millisecond handover (such as 1 ns) exhausts the Windows wall budget immediately.
+        rapira_mark_timed_out();
+        return;
+    }
+    uint64_t ceil_u64 = (remaining_ms + 999ULL) / 1000ULL;
+    if (ceil_u64 > (uint64_t)ZEND_LONG_MAX) {
+        ceil_u64 = (uint64_t)ZEND_LONG_MAX;
+    }
+    zend_long ceil_secs = (zend_long)ceil_u64;
+    if (ceil_secs < 1) {
+        ceil_secs = 1;
+    }
+    uint64_t now_ms = GetTickCount64();
+    rapira_safe_unset_timeout();
+    if (rapira_timed_out()) {
+        rapira_clear_timer_tls();
+        return;
+    }
+    zend_long saved_limit = EG(timeout_seconds);
+    rapira_safe_set_timeout(ceil_secs);
+    if (saved_limit > 0) {
+        EG(timeout_seconds) = saved_limit;
+    }
+    rapira_timeout_deadline_ms = now_ms + remaining_ms;
+    rapira_last_timeout_seconds = EG(timeout_seconds);
 }
 
 void rapira_timer_resume(const rapira_timer *saved) {
-    // Force the next unit to re-arm its full budget after a paused write.
-    rapira_timer_armed = false;
-    if (!saved->active || saved->remaining <= 0) {
-        rapira_timeout_deadline_ms = 0;
-        rapira_last_timeout_seconds = 0;
+    rapira_clear_timer_tls();
+    if (!saved->active || saved->remaining_ms == 0) {
         return;
     }
-    uint64_t now_ms = GetTickCount64();
-    rapira_timeout_deadline_ms = now_ms + (uint64_t)saved->remaining * 1000ULL;
-    rapira_last_timeout_seconds = saved->remaining;
-    rapira_safe_set_timeout(saved->remaining);
+    rapira_timer_resume_ns(rapira_timer_remaining_ns(saved));
 }
 
 // Windows Zend execution timers always run on a Win32 timer queue wall clock.
@@ -293,7 +375,7 @@ static void rapira_activate_auto_globals(void) {
 // A bailout of a save handler must reach the catch of the caller, so this function has no zend_try.
 static void rapira_reset_session(void) {
     if (PS(session_status) == php_session_active) {
-        php_session_flush(1); // Write and close the active session.
+        php_session_flush(true); // Write and close the active session.
     }
     if (!Z_ISUNDEF(PS(http_session_vars))) {
         zval_ptr_dtor(&PS(http_session_vars));
@@ -564,7 +646,7 @@ void rapira_process_shutdown(bool module_started) {
 
 static zend_function *rapira_opcache_function(const char *name) {
     const char *restrict_api =
-        zend_ini_string(ZEND_STRL("opcache.restrict_api"), 0);
+        zend_ini_string(ZEND_STRL("opcache.restrict_api"), false);
     if (restrict_api != NULL && *restrict_api != '\0') {
         return NULL;
     }
@@ -800,7 +882,7 @@ static void rapira_install_body(void) {
         php_stream_alloc(&rapira_body_stream_ops, cursor, 0, "rb");
     stream->flags |= PHP_STREAM_FLAG_NO_BUFFER;
     SG(request_info).request_body = stream;
-    SG(post_read) = 1;
+    SG(post_read) = true;
 }
 
 static void rapira_post_reader(void) {
@@ -865,10 +947,7 @@ void rapira_thread_start(int mode, const rapira_plugin *plugin,
     rapira_tsrmls_cache_update();
     rapira_init_call_stack();
     rapira_unit_timeout = -1;
-    rapira_timer_armed = false;
-    rapira_timer_armed_ms = 0;
-    rapira_timeout_deadline_ms = 0;
-    rapira_last_timeout_seconds = 0;
+    rapira_clear_timer_tls();
     rapira_in_handler = false;
     rapira_boot_shutdown_functions = NULL;
     rapira_cwd_entered = false;
@@ -937,14 +1016,14 @@ static void rapira_restore_boot_shutdown_functions(void) {
 int rapira_request_shutdown(void) {
     volatile int bailed = RAPIRA_OK;
     zend_atomic_bool_store_ex(&EG(timed_out), false);
-    if (rapira_unit_timeout >= 0) {
+    if (rapira_unit_timeout == 0) {
+        rapira_safe_unset_timeout();
+        EG(timeout_seconds) = 0;
+    } else if (rapira_unit_timeout > 0) {
         rapira_safe_set_timeout(rapira_unit_timeout);
     }
     rapira_unit_timeout = -1;
-    rapira_timer_armed = false;
-    rapira_timer_armed_ms = 0;
-    rapira_timeout_deadline_ms = 0;
-    rapira_last_timeout_seconds = 0;
+    rapira_clear_timer_tls();
 #ifdef HAVE_PHP_SESSION
     PS(in_save_handler) = false;
 #endif
@@ -958,6 +1037,8 @@ int rapira_request_shutdown(void) {
         zend_end_try();
     }
     zend_end_try();
+    rapira_unit_timeout = -1;
+    rapira_clear_timer_tls();
     rapira_cwd_entered = false;
     rapira_rs_env_clear();
     rapira_dispatcher_forget();

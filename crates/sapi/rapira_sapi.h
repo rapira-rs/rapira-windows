@@ -23,6 +23,7 @@
 #include <Zend/zend_globals.h>
 #include <Zend/zend_exceptions.h>
 #include <Zend/zend_enum.h>
+#include <Zend/zend_fibers.h>
 #include <Zend/zend_interfaces.h>
 #include <main/php.h>
 #include <ext/standard/basic_functions.h>
@@ -130,15 +131,32 @@ zend_executor_globals *rapira_eg(void);
 php_core_globals *rapira_pg(void);
 zend_compiler_globals *rapira_cg(void);
 
-// Saved execution timer budget for this thread while paused during a parked write.
+// Refreshes the execution timer budget on multi-unit progress without overwriting set_time_limit().
+void rapira_extend_timeout(void);
+
+// Saved execution timer budget (ms) for this thread while paused during a parked write or busy receive().
 typedef struct {
-    zend_long remaining;
+    uint64_t remaining_ms;
     bool active;
 } rapira_timer;
-// Stops the timer and writes its old value to saved. Returns true only for a timer with time left.
-bool rapira_timer_pause(rapira_timer *saved);
+// Return values of rapira_timer_pause().
+enum {
+    RAPIRA_TIMER_UNARMED = 0,
+    RAPIRA_TIMER_PAUSED = 1,
+    RAPIRA_TIMER_EXPIRED = 2,
+};
+// Stops the timer and writes its remaining budget to saved. Returns
+// RAPIRA_TIMER_PAUSED when time remains, RAPIRA_TIMER_EXPIRED when a positive
+// timeout already hit zero, or RAPIRA_TIMER_UNARMED when no timeout is active.
+int rapira_timer_pause(rapira_timer *saved);
 // Arms the timer again with the value that rapira_timer_pause saved.
 void rapira_timer_resume(const rapira_timer *saved);
+// Returns the remaining time in saved, in nanoseconds.
+uint64_t rapira_timer_remaining_ns(const rapira_timer *saved);
+// Arms the timer again with remaining_ns nanoseconds (at least 1 s when > 0 ms, or timed_out when < 1 ms).
+void rapira_timer_resume_ns(uint64_t remaining_ns);
+// Returns true when EG(timed_out) is set on this PHP thread.
+bool rapira_timed_out(void);
 // Records the initial timeout deadline after PHP arms max_execution_time in RINIT.
 void rapira_timer_record_deadline(void);
 
@@ -160,8 +178,6 @@ enum {
 typedef struct {
     zend_class_entry *dispatcher;
     zend_class_entry *info;
-    // Error message thrown when receive() or tryReceive() runs while a unit is unfinalized.
-    const char *busy;
 } rapira_plugin;
 
 void rapira_set_startup_ini_entry(const char *name, size_t name_len,
@@ -176,8 +192,6 @@ void rapira_thread_end(void);
 void rapira_set_dispatcher(int mode, const rapira_plugin *plugin,
                            const char *name, size_t name_len);
 int rapira_current_mode(void);
-// Returns NULL outside dispatcher mode.
-const rapira_plugin *rapira_current_plugin(void);
 // Gives shared handlers to a plugin's Dispatcher and DispatcherInfo classes.
 void rapira_plugin_wire(const rapira_plugin *plugin);
 // The engine sets these functions before MINIT registers the plugin classes.
@@ -252,9 +266,18 @@ extern zend_class_entry *rapira_ce_already_finalized_error;
 extern zend_class_entry *rapira_ce_tls;
 extern zend_class_entry *rapira_ce_inet_address;
 extern zend_class_entry *rapira_ce_unix_address;
+extern zend_class_entry *rapira_ce_otel_scope;
+extern zend_class_entry *rapira_ce_otel_span_kind;
+extern zend_class_entry *rapira_ce_otel_status_code;
+extern zend_class_entry *rapira_ce_otel_status;
+extern zend_class_entry *rapira_ce_otel_event;
+extern zend_class_entry *rapira_ce_otel_link;
+extern zend_class_entry *rapira_ce_otel_span;
 
 zend_object *rapira_object_create(zend_class_entry *ce);
 void rapira_register_classes(void);
+void rapira_register_otel_classes(void);
+extern void rapira_rs_otel_export_span(zend_object *span);
 bool rapira_address_arg(zval *zv, uint32_t num);
 static zend_always_inline void
 rapira_prop_str_or_null(zend_class_entry *ce, zend_object *obj,

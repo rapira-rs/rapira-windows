@@ -362,6 +362,11 @@ impl Engine {
         }
     }
 
+    /// Connects PHP `Rapira\OpenTelemetry\export_span()` to the host span sink before workers start.
+    pub fn set_otel_sink(&self, sink: Arc<rapira_otel::SpanSink>) {
+        crate::otel::set_sink(sink);
+    }
+
     pub fn pools(&self) -> &[Arc<pool::Pool>] {
         &self.pools
     }

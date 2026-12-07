@@ -18,10 +18,7 @@ zend_class_entry *rapira_ce_grpc_unary_call;
 zend_class_entry *rapira_ce_grpc_server_streaming_call;
 
 // the plugin record; Plugin::dispatcher() returns its address (src/lib.rs)
-rapira_plugin rapira_grpc_plugin = {
-    .busy = "this worker holds one unit at a time, and its call is "
-            "unfinalized; finalize it first",
-};
+rapira_plugin rapira_grpc_plugin;
 
 void rapira_grpc_register_classes(void) {
     rapira_ce_grpc_status_code = register_class_Rapira_Grpc_StatusCode();
@@ -33,6 +30,7 @@ void rapira_grpc_register_classes(void) {
         zend_ce_countable, zend_ce_aggregate);
     // The host reads the properties that the constructor sets. Reflection does
     // not skip the constructor of a final class with create_object.
+    rapira_ce_grpc_error_detail->create_object = rapira_object_create;
     rapira_ce_grpc_status->create_object = rapira_object_create;
     rapira_ce_grpc_metadata->create_object = rapira_object_create;
     rapira_ce_grpc_method_info = register_class_Rapira_Grpc_MethodInfo();

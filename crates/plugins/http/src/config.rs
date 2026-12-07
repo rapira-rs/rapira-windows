@@ -89,7 +89,7 @@ pub fn resolve(section: Section, dir: &Path) -> Result<Settings> {
 }
 
 /// Returns the settings of `section`. It reads no file.
-pub fn settings(section: Section, dir: &Path) -> Result<Settings> {
+fn settings(section: Section, dir: &Path) -> Result<Settings> {
     let listen = parse_listen(
         "http",
         section.listen.as_deref(),
@@ -181,7 +181,7 @@ pub fn settings(section: Section, dir: &Path) -> Result<Settings> {
 }
 
 fn resolve_uploads(section: UploadsSection, config_dir: &Path) -> Result<Limits> {
-    // TEMP can be relative, and the cwd of the process changes when PHP enters the entrypoint directory.
+    // TEMP can be relative; resolve it once at startup so the upload directory is always absolute.
     let dir = match opt_path(config_dir, section.dir.as_deref())? {
         Some(dir) => dir,
         None => std::path::absolute(std::env::temp_dir())?,
@@ -586,7 +586,7 @@ mod tests {
     fn uploads_resolve_in_dispatcher_mode_only() {
         let cases = [
             UploadsCase {
-                name: "every knob",
+                name: "all settings",
                 toml: "[pool]\nentrypoint = \"a.php\"\n[uploads]\ndir = \"spool\"\n\
                        max_file_size_mb = 3\nmax_field_size_kb = 7\nmax_files = 4\n\
                        max_parts = 9\nmax_part_headers = 5\n",

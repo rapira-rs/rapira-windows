@@ -20,8 +20,11 @@
     "rapira_ce_timeout_exception", "rapira_ce_closed_exception",
     "zend_argument_type_error",
     "rapira_ce_work_discarded_exception",
+    "rapira_ce_otel_scope", "rapira_ce_otel_span_kind", "rapira_ce_otel_status_code",
+    "rapira_ce_otel_status", "rapira_ce_otel_event", "rapira_ce_otel_link",
+    "rapira_ce_otel_span",
     // Each worker reads its dispatcher record. The engine writes the register functions before MINIT.
-    "rapira_plugin", "rapira_current_plugin",
+    "rapira_plugin",
     "rapira_plugin_registers", "rapira_plugin_register_count",
     // The array walk uses the exported position API.
     "zend_hash_internal_pointer_reset_ex", "zend_hash_get_current_key_ex",
@@ -38,6 +41,9 @@
     "rapira_sg", "rapira_eg", "rapira_pg", "rapira_cg",
     // Parks pause the execution timer through these functions (module.c).
     "rapira_timer", "rapira_timer_pause", "rapira_timer_resume",
+    "rapira_timer_remaining_ns", "rapira_timer_resume_ns",
+    "RAPIRA_TIMER_UNARMED", "RAPIRA_TIMER_PAUSED", "RAPIRA_TIMER_EXPIRED",
+    "rapira_timed_out",
     "rapira_array_init",
     "rapira_array_is_list",
     "rapira_zval_enum_case",
@@ -45,7 +51,7 @@
     "rapira_register_known_stringl", "rapira_hash_update_stringl", "zend_hash_extend", "php_import_environment_variables",
     "zend_is_auto_global_str", "zend_hash_update",
     "zend_hash_str_del", "zend_hash_index_del",
-    "zend_property_info", "rapira_zval_stringl", "rapira_zval_string_alloc", "IS_LONG", "IS_DOUBLE", "IS_PROP_UNINIT", "IS_PROP_REINITABLE",
+    "zend_property_info", "rapira_zval_stringl", "rapira_zval_string_alloc", "IS_FALSE", "IS_TRUE", "IS_LONG", "IS_DOUBLE", "IS_PROP_UNINIT", "IS_PROP_REINITABLE",
     "add_assoc_zval_ex", "add_next_index_stringl", "add_next_index_object",
     "zval_add_ref",
     "zend_object", "zend_class_entry", "zval_ptr_dtor",

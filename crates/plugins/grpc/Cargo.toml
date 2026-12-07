@@ -14,9 +14,11 @@ rapira_bundle = { workspace = true }
 rapira_sapi = { workspace = true }
 rapira_net = { workspace = true }
 rapira_config = { workspace = true }
+rapira_otel = { workspace = true }
 rapira_grpc_auth = { workspace = true }
 anyhow = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 tracing = { workspace = true }
 buffa = { workspace = true }
 buffa-descriptor = { workspace = true }
