@@ -1242,7 +1242,18 @@ fn large_static_file_modified_mid_stream_aborts_cleanly() {
             .expect("resize file");
 
         let mut rest = Vec::new();
-        let _ = client.read_to_end(&mut rest);
+        match client.read_to_end(&mut rest) {
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::BrokenPipe
+                ) => {}
+            Err(e) => panic!("{target}: expected clean abort, got {e:?}"),
+        }
         let total = (prefix.len() - head_end - 4) + rest.len();
         assert!(
             total < SIZE as usize,

@@ -44,6 +44,12 @@ pub(crate) struct CapturedExport {
     pub(crate) path: String,
     pub(crate) headers: HeaderMap,
     pub(crate) request: ExportTraceServiceRequest,
+    pub(crate) grpc_compressed: Option<u8>,
+}
+
+struct DecodedExport {
+    request: ExportTraceServiceRequest,
+    grpc_compressed: Option<u8>,
 }
 
 enum MockBody {
@@ -304,7 +310,7 @@ async fn handle_export(
         CollectorProto::Grpc => decode_grpc_request(&parts.headers, &collected),
     };
 
-    let request = match decoded {
+    let decoded = match decoded {
         Ok(r) => r,
         Err(err) => {
             return Ok(Response::builder()
@@ -325,7 +331,8 @@ async fn handle_export(
     captured.lock().unwrap().push(CapturedExport {
         path: parts.uri.path().to_owned(),
         headers: parts.headers.clone(),
-        request,
+        request: decoded.request,
+        grpc_compressed: decoded.grpc_compressed,
     });
 
     let resp = match proto {
@@ -355,25 +362,23 @@ async fn handle_export(
     Ok(resp)
 }
 
-fn decode_http_request(
-    headers: &HeaderMap,
-    body: &[u8],
-) -> anyhow::Result<ExportTraceServiceRequest> {
+fn decode_http_request(headers: &HeaderMap, body: &[u8]) -> anyhow::Result<DecodedExport> {
     let enc = headers
         .get("content-encoding")
         .and_then(|v| v.to_str().ok());
     let raw = decompress(body, enc)?;
-    if is_json_content_type(headers) {
-        Ok(serde_json::from_slice(&raw)?)
+    let request = if is_json_content_type(headers) {
+        serde_json::from_slice(&raw)?
     } else {
-        Ok(ExportTraceServiceRequest::decode(raw.as_slice())?)
-    }
+        ExportTraceServiceRequest::decode(raw.as_slice())?
+    };
+    Ok(DecodedExport {
+        request,
+        grpc_compressed: None,
+    })
 }
 
-fn decode_grpc_request(
-    headers: &HeaderMap,
-    body: &[u8],
-) -> anyhow::Result<ExportTraceServiceRequest> {
+fn decode_grpc_request(headers: &HeaderMap, body: &[u8]) -> anyhow::Result<DecodedExport> {
     anyhow::ensure!(body.len() >= 5, "truncated gRPC frame header");
     let compressed = body[0];
     let len = u32::from_be_bytes([body[1], body[2], body[3], body[4]]) as usize;
@@ -385,7 +390,10 @@ fn decode_grpc_request(
     } else {
         payload.to_vec()
     };
-    Ok(ExportTraceServiceRequest::decode(raw.as_slice())?)
+    Ok(DecodedExport {
+        request: ExportTraceServiceRequest::decode(raw.as_slice())?,
+        grpc_compressed: Some(compressed),
+    })
 }
 
 pub(crate) fn wait_spans(

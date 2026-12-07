@@ -632,6 +632,7 @@ async fn http_span_lifecycle_records_flush_abort_and_write_failures() {
     enum Scenario {
         CompleteFlushOk,
         BufferedWriteTimeout,
+        BufferedWriteTimeoutBeforeDrop,
         StreamWriteTimeout,
         StreamWriteError,
         StreamWriteTimeoutThenError,
@@ -658,6 +659,13 @@ async fn http_span_lifecycle_records_flush_abort_and_write_failures() {
         Case {
             name: "buffered response write timeout aborts armed span with write_timeout",
             scenario: Scenario::BufferedWriteTimeout,
+            want_status_code: Some(200),
+            want_error_type: Some("write_timeout"),
+            want_status_msg: Some("write timeout"),
+        },
+        Case {
+            name: "buffered response write timeout before body drop keeps write_timeout",
+            scenario: Scenario::BufferedWriteTimeoutBeforeDrop,
             want_status_code: Some(200),
             want_error_type: Some("write_timeout"),
             want_status_msg: Some("write timeout"),
@@ -735,7 +743,9 @@ async fn http_span_lifecycle_records_flush_abort_and_write_failures() {
         scope.attach_span(test_http_span(&tracer));
 
         match case.scenario {
-            Scenario::CompleteFlushOk | Scenario::BufferedWriteTimeout => {
+            Scenario::CompleteFlushOk
+            | Scenario::BufferedWriteTimeout
+            | Scenario::BufferedWriteTimeoutBeforeDrop => {
                 let _peer = peer;
                 let mut head = ResponseHead::new(200);
                 head.known_len = Some(5);
@@ -754,15 +764,20 @@ async fn http_span_lifecycle_records_flush_abort_and_write_failures() {
                 .await
                 .unwrap();
                 let tracked = scope.track(resp);
-                assert!(!drain_track(tracked.into_body()), "{}", case.name);
-                if matches!(case.scenario, Scenario::CompleteFlushOk) {
-                    assert!(
-                        matches!(Pin::new(&mut io).poll_flush(&mut cx), Poll::Ready(Ok(()))),
-                        "{}",
-                        case.name
-                    );
-                } else {
+                if matches!(case.scenario, Scenario::BufferedWriteTimeoutBeforeDrop) {
                     trigger_write_timeout(&mut io, &mut cx, case.name).await;
+                    drop(tracked);
+                } else {
+                    assert!(!drain_track(tracked.into_body()), "{}", case.name);
+                    if matches!(case.scenario, Scenario::CompleteFlushOk) {
+                        assert!(
+                            matches!(Pin::new(&mut io).poll_flush(&mut cx), Poll::Ready(Ok(()))),
+                            "{}",
+                            case.name
+                        );
+                    } else {
+                        trigger_write_timeout(&mut io, &mut cx, case.name).await;
+                    }
                 }
             }
             Scenario::StreamWriteTimeout
@@ -847,11 +862,13 @@ async fn http_span_lifecycle_records_flush_abort_and_write_failures() {
                 let _peer = peer;
                 let tracked = scope.refuse(StatusCode::INTERNAL_SERVER_ERROR);
                 assert!(!drain_track(tracked.into_body()), "{}", case.name);
+                assert!(exported.lock().unwrap().is_empty(), "{}", case.name);
                 assert!(
                     matches!(Pin::new(&mut io).poll_flush(&mut cx), Poll::Ready(Ok(()))),
                     "{}",
                     case.name
                 );
+                assert_eq!(exported.lock().unwrap().len(), 1, "{}", case.name);
             }
             Scenario::DropMidWaitStart => {
                 drop(scope);

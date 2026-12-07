@@ -348,11 +348,12 @@ impl Drop for RequestLease {
         }
         let span = self.span.take();
         if let Some(inflight) = self.inflight.take() {
-            if self.mode == LeaseMode::WaitFlush {
+            let abort = self.phase.pending_abort.take();
+            if self.mode == LeaseMode::WaitFlush && abort.is_none() {
                 self.phase.arm_flush(inflight, span);
             } else {
                 if let Some(span) = span {
-                    let abort = self.phase.pending_abort.take().unwrap_or(PendingAbort {
+                    let abort = abort.unwrap_or(PendingAbort {
                         error_type: "client_disconnected",
                         message: "client disconnected",
                     });

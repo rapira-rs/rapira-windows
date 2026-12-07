@@ -147,6 +147,16 @@ pub fn apply_runtime_env(cmd: &mut Command) {
     }
 }
 
+fn clear_otel_env(cmd: &mut Command) {
+    for (k, _) in std::env::vars_os() {
+        if k.to_str()
+            .is_some_and(|s| s.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("OTEL_")))
+        {
+            cmd.env_remove(k);
+        }
+    }
+}
+
 /// The version that `rapira --version` prints.
 pub fn rapira_version() -> String {
     let mut cmd = Command::new(rapira_bin());
@@ -260,6 +270,7 @@ fn spawn_attempt(
     cmd.arg("serve").arg(dir.join("rapira.toml"));
     cmd.current_dir(dir);
     apply_runtime_env(&mut cmd);
+    clear_otel_env(&mut cmd);
     configure_extensions_scan_dir(&mut cmd, dir);
     if spawn.phprc {
         cmd.env("PHPRC", dir);
@@ -692,6 +703,7 @@ impl Spawn {
             .env_remove("RAPIRA_EXTRACT_DIR")
             .stdin(Stdio::null());
         apply_runtime_env(&mut cmd);
+        clear_otel_env(&mut cmd);
         match &self.rust_log {
             Some(v) => cmd.env("RUST_LOG", v),
             None => cmd.env_remove("RUST_LOG"),

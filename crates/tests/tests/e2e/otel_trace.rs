@@ -488,6 +488,11 @@ fn otel_grpc_trace_continuity_streaming_errors_and_health() {
     assert_eq!(unary_seen["baggage"], serde_json::json!([CLIENT_BAGGAGE]));
     let stream_host_sid =
         assert_replaced_traceparent(stream_seen["traceparent"][0].as_str().unwrap(), "01");
+    assert_eq!(
+        stream_seen["tracestate"],
+        serde_json::json!([CLIENT_TRACESTATE])
+    );
+    assert_eq!(stream_seen["baggage"], serde_json::json!([CLIENT_BAGGAGE]));
     let connect_host_sid =
         assert_replaced_traceparent(connect_seen["traceparent"][0].as_str().unwrap(), "01");
     assert_eq!(

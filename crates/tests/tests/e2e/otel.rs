@@ -395,6 +395,7 @@ fn otel_http_json_and_grpc_transports_export_php_spans() {
             .and_then(|v| v.to_str().ok()),
         Some("gzip")
     );
+    assert_eq!(exports[0].grpc_compressed, Some(1));
     let (rs, _, sp) = find_span(&exports, "simple.op");
     assert_eq!(
         attrs_map(&rs.resource.as_ref().unwrap().attributes).get("service.name"),

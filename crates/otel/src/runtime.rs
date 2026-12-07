@@ -1,5 +1,6 @@
 //! OpenTelemetry SDK runtime, shared async `BatchSpanProcessor`, and OTLP exporter setup.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -249,7 +250,7 @@ const TRACESTATE_HEADER: HeaderName = HeaderName::from_static("tracestate");
 
 struct TraceHeaders<'a> {
     traceparent: &'a str,
-    headers: &'a http::HeaderMap,
+    tracestate: Option<Cow<'a, str>>,
 }
 
 impl Extractor for TraceHeaders<'_> {
@@ -257,9 +258,7 @@ impl Extractor for TraceHeaders<'_> {
         if key.eq_ignore_ascii_case("traceparent") {
             Some(self.traceparent)
         } else if key.eq_ignore_ascii_case("tracestate") {
-            self.headers
-                .get(&TRACESTATE_HEADER)
-                .and_then(|v| v.to_str().ok())
+            self.tracestate.as_deref()
         } else {
             None
         }
@@ -268,6 +267,26 @@ impl Extractor for TraceHeaders<'_> {
     fn keys(&self) -> Vec<&str> {
         Vec::new()
     }
+}
+
+fn join_tracestate(headers: &http::HeaderMap) -> Option<Cow<'_, str>> {
+    let mut iter = headers
+        .get_all(&TRACESTATE_HEADER)
+        .iter()
+        .filter_map(|v| v.to_str().ok());
+    let first = iter.next()?;
+    let Some(second) = iter.next() else {
+        return Some(Cow::Borrowed(first));
+    };
+    let mut joined = String::with_capacity(first.len() + 1 + second.len());
+    joined.push_str(first);
+    joined.push(',');
+    joined.push_str(second);
+    for next in iter {
+        joined.push(',');
+        joined.push_str(next);
+    }
+    Some(Cow::Owned(joined))
 }
 
 /// Extracts W3C `traceparent` and `tracestate` headers into a parent OpenTelemetry context.
@@ -282,7 +301,7 @@ pub fn extract_parent(headers: &http::HeaderMap) -> OtelContext {
         &OtelContext::new(),
         &TraceHeaders {
             traceparent,
-            headers,
+            tracestate: join_tracestate(headers),
         },
     )
 }
@@ -739,6 +758,53 @@ mod tests {
 
             span.end();
             let _ = provider.shutdown();
+        }
+    }
+
+    #[test]
+    fn extract_parent_combines_multiple_tracestate_fields() {
+        use opentelemetry::trace::TraceContextExt as _;
+
+        struct Case {
+            name: &'static str,
+            tracestate: &'static [&'static str],
+            want: &'static str,
+        }
+        let cases = [
+            Case {
+                name: "absent tracestate",
+                tracestate: &[],
+                want: "",
+            },
+            Case {
+                name: "single tracestate header",
+                tracestate: &["rojo=1"],
+                want: "rojo=1",
+            },
+            Case {
+                name: "multiple tracestate headers join in order",
+                tracestate: &["rojo=1", "congo=2"],
+                want: "rojo=1,congo=2",
+            },
+        ];
+        for case in cases {
+            let mut headers = http::HeaderMap::new();
+            headers.insert(
+                "traceparent",
+                "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+                    .parse()
+                    .unwrap(),
+            );
+            for &value in case.tracestate {
+                headers.append("tracestate", value.parse().unwrap());
+            }
+            let cx = extract_parent(&headers);
+            assert_eq!(
+                cx.span().span_context().trace_state().header(),
+                case.want,
+                "{}",
+                case.name
+            );
         }
     }
 }
