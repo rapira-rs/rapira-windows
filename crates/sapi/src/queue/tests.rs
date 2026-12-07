@@ -692,3 +692,65 @@ fn recv_interruptible_yields_queued_unit_to_idle_peer_and_takes_overflow() {
     );
     busy2_thread.join().unwrap();
 }
+
+#[test]
+fn recv_interruptible_returns_closed_when_intake_closes_with_idle_peers() {
+    let (queue, intake) = PoolQueue::new();
+    let busy = queue.worker_slot();
+
+    let (ready_tx, ready_rx) = bounded(1);
+    let (release_tx, release_rx) = bounded::<()>(1);
+    let q_peer = Arc::clone(&queue);
+    let idle_peer = thread::spawn(move || {
+        let me = thread::current();
+        q_peer.enter(WaitKind::Idle, &me);
+        let _ = ready_tx.send(());
+        let _ = release_rx.recv();
+        q_peer.leave(WaitKind::Idle, &me);
+    });
+    ready_rx.recv().unwrap();
+
+    // Queue one unit while the idle peer stays parked, then close intake and ensure busy drains and sees Closed without parking.
+    assert!(queue.limits.try_acquire_slot());
+    intake
+        .tx
+        .send(Entry {
+            unit: probe(),
+            budget_bytes: 0,
+        })
+        .unwrap();
+    drop(intake);
+
+    let start = Instant::now();
+    assert!(matches!(
+        busy.recv_interruptible(Duration::from_secs(5), || false),
+        Pull::Unit(_)
+    ));
+    assert!(matches!(
+        busy.recv_interruptible(Duration::from_secs(5), || false),
+        Pull::Closed
+    ));
+    assert!(start.elapsed() < Duration::from_secs(1));
+
+    let _ = release_tx.send(());
+    idle_peer.join().unwrap();
+}
+
+#[test]
+fn wait_loop_does_not_dequeue_after_deadline_expires() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let (queue, intake) = PoolQueue::new();
+    rt.block_on(intake.submit(probe(), 0)).unwrap();
+
+    let busy = queue.worker_slot();
+    let idle = queue.worker_slot();
+    let past = Instant::now() - Duration::from_millis(1);
+    assert!(matches!(
+        busy.wait_loop::<{ WaitKind::Busy as u8 }>(Some(past), &|| false),
+        Pull::NoUnit
+    ));
+    assert!(matches!(idle.recv(Duration::ZERO), Pull::Unit(_)));
+}

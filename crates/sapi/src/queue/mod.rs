@@ -558,9 +558,12 @@ impl WorkerSlot {
             || (self.queue.intake_closed.load(Ordering::Acquire) && self.rx.is_empty())
     }
 
-    /// Returns true and wakes idle peers when queued units do not exceed idle or waking peers.
+    /// Returns true and wakes idle peers when intake is open and queued units do not exceed idle or waking peers.
     #[inline]
     fn yield_to_idle_peers(&self) -> bool {
+        if self.queue.intake_closed.load(Ordering::Acquire) {
+            return false;
+        }
         let peers = self.queue.idle_or_waking.0.load(Ordering::Acquire);
         if peers > 0 {
             let queued = self.rx.len();
@@ -705,6 +708,9 @@ impl WorkerSlot {
                 self.handoff_remaining();
                 return Pull::Interrupted;
             }
+            if deadline.is_some_and(|until| Instant::now() >= until) {
+                return Pull::NoUnit;
+            }
             self.queue.enter(kind, &me);
             // A unit, reload, readiness change, or interrupt can arrive between the last check and entering the waiter list.
             let mut got = if !shed && interrupted() {
@@ -726,15 +732,16 @@ impl WorkerSlot {
                         }
                     }
                 }
-            }
-            self.queue.leave(kind, &me);
-            if got.is_none() {
+                // Pull before leaving so a waking idle peer keeps `idle_or_waking` reserved until it claims the unit, and skip pulling after the deadline passes.
                 got = if !shed && interrupted() {
                     Some(Pull::Interrupted)
-                } else {
+                } else if !expired {
                     self.take::<KIND>()
+                } else {
+                    None
                 };
             }
+            self.queue.leave(kind, &me);
             match got {
                 Some(pull) => {
                     if !shed {
@@ -742,8 +749,10 @@ impl WorkerSlot {
                     }
                     return pull;
                 }
-                None if expired => return Pull::NoUnit,
-                None if deadline.is_some_and(|until| Instant::now() >= until) => {
+                None if expired || deadline.is_some_and(|until| Instant::now() >= until) => {
+                    if !shed {
+                        self.handoff_remaining();
+                    }
                     return Pull::NoUnit;
                 }
                 None => {}

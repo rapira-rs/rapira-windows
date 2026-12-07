@@ -18,7 +18,7 @@ use crate::context::{
 };
 use crate::diagnostics::{Severity, error_type_to_level};
 use crate::engine::Workers;
-use crate::pool::{Event, Pool};
+use crate::pool::{Event, Pool, State};
 use crate::queue::{Pull, Wait, WorkerSlot};
 use crate::start::run_script;
 use crate::types::CgiExchange;
@@ -752,8 +752,10 @@ impl Worker {
                 // SAFETY: `rapira_timed_out` reads the atomic `EG(timed_out)` flag on this PHP worker thread.
                 Pull::NoUnit if unsafe { crate::rapira_timed_out() } => Pull::Interrupted,
                 Pull::NoUnit if matches!(wait, Wait::Never) => {
-                    // Keep max_execution_time armed while marking the worker idle for readiness and watchdog.
-                    self.pool.record_worker(self.index, Event::Idle);
+                    // Keep max_execution_time and any active watchdog deadline armed while PHP resumes execution.
+                    if self.pool.state(self.index) != State::Active {
+                        self.pool.record_worker(self.index, Event::Active);
+                    }
                     Pull::NoUnit
                 }
                 Pull::NoUnit => {
