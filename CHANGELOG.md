@@ -2,17 +2,36 @@
 
 ## [0.11.0](https://github.com/rapira-rs/rapira-windows/compare/v0.10.0...v0.11.0) (2026-12-07)
 
+### ⚠️ Breaking Changes
 
-### Features
+- 🧹 **mbregex and Oniguruma Removed**: Built `mbstring` with `--disable-mbregex` and removed `libonig` from Windows PHP build manifests and release bundles. Replace `mb_ereg*()` and `mb_split()` calls with PCRE functions using the `/u` modifier on UTF-8 input, [#40](https://github.com/rapira-rs/rapira-windows/pull/40).
 
-* sync OpenTelemetry, SAPI, runtime, and plugins with core v0.11.0 ([b09fa9c](https://github.com/rapira-rs/rapira-windows/commit/b09fa9c8edfb7e9750d4d6a533941fb7aa625578))
-* sync Windows server with Rapira 0.11.0 ([bfa4aa1](https://github.com/rapira-rs/rapira-windows/commit/bfa4aa143aa761b8d3eeb654b19f82b202e6faf3))
+### 🎯 Core
 
+- ✨ **Concurrent Dispatcher Units with PHP Fibers**: Allowed each HTTP and gRPC dispatcher worker thread to hold up to 128 unsettled units concurrently through `tryReceive()` and `receive()` so PHP Fibers can multiplex I/O-bound work. Added per-unit body budget leases, idle peer burst spreading, Windows timer pause and resume with watchdog extension across open units, and leaked Fiber C-stack cleanup during unclean shutdown, [#40](https://github.com/rapira-rs/rapira-windows/pull/40).
+- 🐛 **VFS `open_basedir` and SAPI Stability**: Resolved dangling symlinks before `open_basedir` checks and enforced `open_basedir` before missing-file errors in `/app` VFS openers. Stopped yielding busy pulls to idle peers after intake closes, prevented post-deadline unit dequeues, kept the pool watchdog armed after empty nonblocking `tryReceive()` calls, stopped timed-out response writes early, and fixed a temporary zval leak when flattening `Throwable::previous`, [#40](https://github.com/rapira-rs/rapira-windows/pull/40).
+- ⚡ **SAPI and Bundle Hot Paths**: Skipped object store scans in `Rapira\get_objects()` when no filter class is loaded, reduced CGI header allocations, hashed packed bundle manifests once, and enforced payload size limits while packing directories, [#40](https://github.com/rapira-rs/rapira-windows/pull/40).
 
-### Bug Fixes
+### 📊 Observability
 
-* **otel,http:** combine tracestate headers, keep write abort reason, and tighten tests ([c22c006](https://github.com/rapira-rs/rapira-windows/commit/c22c00689819d12214b869b4dd5e860ca981c472))
-* **sapi:** fix busy pull shutdown, expiry, and nonblocking watchdog state ([23b6c0c](https://github.com/rapira-rs/rapira-windows/commit/23b6c0cad5c418221beeffc5b18184f28cbf60dc))
+- ✨ **Native OpenTelemetry OTLP Tracing**: Added built-in OpenTelemetry trace export configured via `[otel]` or standard `OTEL_*` environment variables over OTLP `http/protobuf`, `http/json`, and `grpc` with Windows certificate store TLS verification, a shared non-blocking `BatchSpanProcessor`, and a bounded shutdown flush, [#40](https://github.com/rapira-rs/rapira-windows/pull/40).
+- ✨ **HTTP and gRPC Server Spans**: Added host server spans for HTTP, gRPC, gRPC-Web, and ConnectRPC dispatches with W3C `traceparent` extraction and replacement into PHP requests, combining multiple `tracestate` header fields and preserving client `tracestate` and `baggage`, [#40](https://github.com/rapira-rs/rapira-windows/pull/40).
+- ✨ **PHP OpenTelemetry API and Drop Metric**: Added `Rapira\OpenTelemetry\export_span()` and value types (`Scope`, `Trace\Span`, `Event`, `Link`, `Status`, `SpanKind`, `StatusCode`) to export spans through the host `BatchSpanProcessor`, plus `rapira_otel_spans_dropped_total` on `/metrics` when OpenTelemetry is enabled, [#40](https://github.com/rapira-rs/rapira-windows/pull/40).
+- ⚡ **Tracing Hot Path**: Formatted W3C `traceparent` headers on the stack, normalized PHP span attribute arrays in one pass, and used static header lookups, [#40](https://github.com/rapira-rs/rapira-windows/pull/40).
+
+### 📦 `http` plugin
+
+- ⚡ **Dispatcher, `sendFile`, and OTel Overhead Reduction**: Released request buffers and metadata immediately after PHP reads them, reduced dispatcher small-body and `writeHead()` allocations, validated trailers in place, moved `sendFile()` pooled buffer acquisition and file reads off the async runtime thread, cached connection peer and `Host` span attributes, and preserved the first write abort reason on response transfer, [#40](https://github.com/rapira-rs/rapira-windows/pull/40).
+
+### 📦 `grpc` plugin
+
+- 🐛 **Connect JSON Float Precision and Decode Limits**: Enabled exact `serde_json` float round-tripping so 17-digit doubles and `FLT_MAX` transcode cleanly, and bounded Connect JSON decoding to 32 MiB per field and recursion depth 100 in one streaming pass, [#40](https://github.com/rapira-rs/rapira-windows/pull/40).
+- 🐛 **ErrorDetail Reflection Guard and Concurrent Stream Safety**: Blocked `ReflectionClass::newInstanceWithoutConstructor()` on `ErrorDetail` and guarded `ServerStreamingCall::respond()` against generators already running on another Fiber, [#40](https://github.com/rapira-rs/rapira-windows/pull/40).
+- ⚡ **Route and Request Memory Optimizations**: Released gRPC request message buffers immediately after memoization and cached route keys and server IP addresses across calls, [#40](https://github.com/rapira-rs/rapira-windows/pull/40).
+
+### 📦 `static_files` middleware
+
+- ⚡ **Miss-Path Throughput**: Checked file metadata before canonicalizing paths, skipped write locks on cache misses, rejected trailing-slash requests early, and cached the canonical static root by Windows file identity and TTL, [#40](https://github.com/rapira-rs/rapira-windows/pull/40).
 
 ## [0.10.0](https://github.com/rapira-rs/rapira-windows/compare/v0.9.2...v0.10.0) (2026-12-03)
 
