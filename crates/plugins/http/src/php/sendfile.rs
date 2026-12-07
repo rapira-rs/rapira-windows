@@ -1,4 +1,4 @@
-//! This module implements sendFile(), with the root check and slice validation.
+//! This module implements sendFile(), with the root check and pooled blocking seek_read streaming.
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -89,7 +89,7 @@ fn resolve_root(root: &Path) -> ResolvedRoot {
 }
 
 /// Returns true when `canonical` is under the root in the same filesystem namespace.
-/// The first call of an app instance resolves the root. After a deploy and a reload, the root resolves into the new release.
+/// The first call of an app instance resolves the root. After a deploy, the root resolves into the new release.
 fn under_root(canonical: &Path, in_vfs: bool) -> bool {
     let cycle = rapira_sapi::exchange::cycle();
     SENDFILE_ROOT.with_borrow_mut(|state| {
@@ -149,8 +149,27 @@ fn open_send_file(
         let cwd_str = cwd.and_then(|c| c.to_str().ok());
         let lookup = if path_str.starts_with('/') || path_str.starts_with('\\') {
             vfs.lookup(path_str, None, true)
+        } else if let Some(c) = cwd_str {
+            let under_app = c
+                .strip_prefix("/app")
+                .or_else(|| c.strip_prefix("\\app"))
+                .is_some_and(|rest| {
+                    rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\')
+                });
+            if under_app {
+                vfs.lookup(path_str, Some(c), true)
+            } else if path_str.contains("..") {
+                let joined = Path::new(c).join(path_str);
+                joined
+                    .to_str()
+                    .map_or(rapira_bundle::VfsLookup::Outside, |s| {
+                        vfs.lookup(s, None, true)
+                    })
+            } else {
+                rapira_bundle::VfsLookup::Outside
+            }
         } else {
-            vfs.lookup(path_str, cwd_str, true)
+            vfs.lookup(path_str, None, true)
         };
         match lookup {
             rapira_bundle::VfsLookup::Outside => {}

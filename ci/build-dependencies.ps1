@@ -89,8 +89,6 @@ function Build-Arm64Dependencies {
         Run nmake @('/nologo', 'install_sw')
     } finally { Pop-Location }
 
-    Cmake libonig @('-DBUILD_SHARED_LIBS=OFF', '-DBUILD_TEST=OFF', '-DINSTALL_DOCUMENTATION=OFF')
-    Copy-Item (Join-Path $Root 'lib\onig.lib') (Join-Path $Root 'lib\onig_a.lib')
     $sodium = Join-Path $sources 'libsodium'
     Msbuild (Join-Path $sodium 'builds\msvc\vs2022\libsodium\libsodium.vcxproj') @('/p:Configuration=ReleaseDLL', "/p:OutDir=$Root\bin\")
     Copy-Item (Join-Path $Root 'bin\libsodium.lib') (Join-Path $Root 'lib')

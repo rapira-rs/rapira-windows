@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 pub use super::console::send_ctrl_break;
 use rapira_config::Mode;
 use serde_json::Value;
-use tests::{StatusBody, poll, server_log};
+use tests::wire::submit;
+use tests::{Resp, StatusBody, drain_resp_deadline, poll, req, server_log};
 use windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP;
 
 /// Startup budget for the server and its interpreter pools.
@@ -146,6 +147,16 @@ pub fn apply_runtime_env(cmd: &mut Command) {
     }
 }
 
+fn clear_otel_env(cmd: &mut Command) {
+    for (k, _) in std::env::vars_os() {
+        if k.to_str()
+            .is_some_and(|s| s.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("OTEL_")))
+        {
+            cmd.env_remove(k);
+        }
+    }
+}
+
 /// The version that `rapira --version` prints.
 pub fn rapira_version() -> String {
     let mut cmd = Command::new(rapira_bin());
@@ -259,6 +270,7 @@ fn spawn_attempt(
     cmd.arg("serve").arg(dir.join("rapira.toml"));
     cmd.current_dir(dir);
     apply_runtime_env(&mut cmd);
+    clear_otel_env(&mut cmd);
     configure_extensions_scan_dir(&mut cmd, dir);
     if spawn.phprc {
         cmd.env("PHPRC", dir);
@@ -673,14 +685,14 @@ impl Spawn {
         if let Some(packed) = self.packed.take() {
             return self.spawn_packed(packed);
         }
-        let dir = scratch_dir();
+        let dir = scratch_dir().into_path();
         let render = self.stage(&dir, true);
         spawn_ready(&self, dir, &render)
     }
 
     fn spawn_packed(&self, packed: PackedRun) -> Server {
         super::console::prepare();
-        let dir = packed.work_dir.unwrap_or_else(scratch_dir);
+        let dir = packed.work_dir.unwrap_or_else(|| scratch_dir().into_path());
         std::fs::create_dir_all(&dir).expect("create packed work_dir");
         let log = File::create(dir.join("server.log")).expect("create server.log");
         let mut cmd = Command::new(&packed.bin);
@@ -691,6 +703,7 @@ impl Spawn {
             .env_remove("RAPIRA_EXTRACT_DIR")
             .stdin(Stdio::null());
         apply_runtime_env(&mut cmd);
+        clear_otel_env(&mut cmd);
         match &self.rust_log {
             Some(v) => cmd.env("RUST_LOG", v),
             None => cmd.env_remove("RUST_LOG"),
@@ -730,7 +743,7 @@ impl Spawn {
 
     /// Starts a server that must fail its boot and waits for its exit.
     pub fn boot_failure(self) -> Exited {
-        let dir = scratch_dir();
+        let dir = scratch_dir().into_path();
         let render = self.stage(&dir, false);
         exit_of(&self, dir, &render)
     }
@@ -1054,12 +1067,48 @@ fn log_tail(dir: &Path) -> String {
     )
 }
 
-pub fn scratch_dir() -> PathBuf {
+/// Scratch directory that removes its tree on drop unless consumed by [`ScratchDir::into_path`].
+pub struct ScratchDir(Option<PathBuf>);
+
+impl ScratchDir {
+    pub fn path(&self) -> &Path {
+        self.0.as_deref().expect("scratch dir present")
+    }
+
+    /// Consumes the guard and keeps the directory on disk for another owner.
+    pub fn into_path(mut self) -> PathBuf {
+        self.0.take().expect("scratch dir present")
+    }
+}
+
+impl std::ops::Deref for ScratchDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Self::Target {
+        self.path()
+    }
+}
+
+impl AsRef<Path> for ScratchDir {
+    fn as_ref(&self) -> &Path {
+        self.path()
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+}
+
+pub fn scratch_dir() -> ScratchDir {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("rapira-e2e-{}-{seq}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("create scratch dir");
-    dir
+    ScratchDir(Some(dir))
 }
 
 pub fn fixture_path(name: &str) -> PathBuf {
@@ -1380,4 +1429,67 @@ pub async fn exited(mut srv: Server) -> Server {
 pub async fn stop(srv: Server) -> Server {
     send_ctrl_break(srv.pid());
     exited(srv).await
+}
+
+const METRICS_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
+const OBSERVABILITY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Files remaining under the server spool directory, polled until empty or 5 s pass.
+/// Clients can receive the final response bytes before `seal()` unlinks the spool files.
+pub fn spooled_files(srv: &Server) -> Vec<PathBuf> {
+    let spool = srv
+        .dir
+        .join("uploads")
+        .join(format!("rapira-spool-{}", srv.pid()));
+    let entries = |dir: &Path| -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .unwrap_or_else(|e| panic!("read {}: {e}", dir.display()))
+            .map(|e| e.expect("spool dir entry").path())
+            .collect()
+    };
+    let read = || -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        for subdir in entries(&spool) {
+            files.extend(entries(&subdir));
+        }
+        files
+    };
+    poll(Duration::from_secs(5), || {
+        Some(read()).filter(Vec::is_empty)
+    })
+    .unwrap_or_else(read)
+}
+
+/// Sends one HTTP request on `addr` and panics on transport errors or timeout.
+pub fn send_req(addr: SocketAddr, request: http::Request<Vec<u8>>) -> Resp {
+    let uri = request.uri().to_string();
+    let mut rx = submit(addr, request).unwrap_or_else(|e| panic!("HTTP {uri}: {e}"));
+    drain_resp_deadline(&mut rx, Instant::now() + OBSERVABILITY_TIMEOUT)
+        .unwrap_or_else(|| panic!("HTTP {uri}: no response within {OBSERVABILITY_TIMEOUT:?}"))
+}
+
+/// Sends one `GET` request for `path` on `addr` and panics on errors or timeout.
+pub fn get(addr: SocketAddr, path: &str) -> Resp {
+    send_req(addr, req(path))
+}
+
+/// Scrapes `/metrics` on `addr`, checks status and content type, and parses integer samples.
+pub fn scrape(addr: SocketAddr) -> BTreeMap<String, u64> {
+    let resp = get(addr, "/metrics");
+    assert_eq!(resp.status(), 200, "{}", resp.body_string());
+    assert_eq!(
+        resp.header("content-type").as_deref(),
+        Some(METRICS_TYPE),
+        "{}",
+        resp.body_string()
+    );
+    tests::metrics::samples(&resp.body_string())
+}
+
+/// Waits until the observability TCP listener accepts a connection.
+pub fn wait_observability(srv: &Server, addr: SocketAddr) {
+    poll(OBSERVABILITY_TIMEOUT, || {
+        TcpStream::connect_timeout(&addr, Duration::from_millis(200)).ok()
+    })
+    .unwrap_or_else(|| panic!("observability did not open\n{}", diagnostics(srv)));
 }

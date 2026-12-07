@@ -135,3 +135,18 @@ async fn a_blocked_worker_recovers_while_its_sibling_and_another_pool_serve() ->
     );
     Ok(())
 }
+
+#[test]
+fn empty_try_receive_keeps_the_pool_watchdog_armed() -> io::Result<()> {
+    let srv = Spawn::http(Mode::Dispatcher, fixture("watchdog/try-receive-spin.php"))
+        .http_pool("request_terminate_timeout_secs = 1")
+        .php_ini("display_errors = Off\nmax_execution_time = 0\nmax_input_time = -1")
+        .spawn();
+    let spin = http_get(srv.addr, "/?spin", WAIT)?;
+    assert_eq!((spin.status, spin.body.as_slice()), (200, b"ok".as_slice()));
+    wait_recycled(&srv, "http");
+
+    let next = http_get(srv.addr, "/", WAIT)?;
+    assert_eq!((next.status, next.body.as_slice()), (200, b"ok".as_slice()));
+    Ok(())
+}

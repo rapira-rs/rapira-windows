@@ -78,6 +78,16 @@ workers = 16                  # PHP interpreter threads; defaults to the CPU cou
 # [observability.metrics]     # GET /metrics; workers are interpreter threads
 # [observability.probes]      # GET /livez, GET /readyz
 
+# OpenTelemetry OTLP trace export for host HTTP and gRPC spans and PHP export_span() calls.
+# Standard OTEL_* environment variables configure sampling, batching, compression, and resource attributes.
+# TLS trusts the Windows certificate store; OTEL_EXPORTER_OTLP_* certificate variables have no effect. Use OTEL_EXPORTER_OTLP_INSECURE or OTEL_EXPORTER_OTLP_TRACES_INSECURE for schemeless gRPC endpoints.
+# [otel]
+# endpoint = "http://127.0.0.1:4318" # OTLP endpoint URL; or set OTEL_EXPORTER_OTLP_TRACES_ENDPOINT or OTEL_EXPORTER_OTLP_ENDPOINT
+# protocol = "http/protobuf"  # "http/protobuf" (the default) | "http/json" | "grpc"
+# service_name = "rapira"     # overrides OTEL_SERVICE_NAME; defaults to "unknown_service:rapira"
+# [otel.headers]
+# authorization = "Bearer ..."
+
 # [server]
 # pidfile = "rapira.pid"      # relative to this file's directory
 # A forced exit can leave the pidfile. Remove a stale pidfile before the next start.

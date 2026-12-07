@@ -1,6 +1,6 @@
 use crate::harness::{
-    Conn, Exited, Head, Server, Spawn, diagnostics, fixture_path, http_get, http_get_raw,
-    http_post, http_raw_bytes, parse_status_and_body, scratch_dir, toml_string,
+    Conn, Exited, Head, ScratchDir, Server, Spawn, diagnostics, fixture_path, http_get,
+    http_get_raw, http_post, http_raw_bytes, parse_status_and_body, scratch_dir, toml_string,
 };
 use rapira_config::Mode;
 use std::path::Path;
@@ -9,7 +9,7 @@ use tests::{StatusBody, fixture};
 
 const T: Duration = Duration::from_secs(10);
 
-fn static_root(files: &[(&str, &str)]) -> std::path::PathBuf {
+fn static_root(files: &[(&str, &str)]) -> ScratchDir {
     let dir = scratch_dir();
     for (name, contents) in files {
         let path = dir.join(name);
@@ -25,6 +25,15 @@ fn try_symlink_file(target: &str, link: &Path) -> bool {
         Ok(()) => true,
         Err(e) if e.raw_os_error() == Some(1314) => false,
         Err(e) => panic!("symlink {}: {e}", link.display()),
+    }
+}
+
+/// Creates a directory symlink on Windows when symlink privilege is present, returning `false` on `ERROR_PRIVILEGE_NOT_HELD` (1314).
+fn try_symlink_dir(target: &Path, link: &Path) -> bool {
+    match std::os::windows::fs::symlink_dir(target, link) {
+        Ok(()) => true,
+        Err(e) if e.raw_os_error() == Some(1314) => false,
+        Err(e) => panic!("symlink_dir {}: {e}", link.display()),
     }
 }
 
@@ -158,8 +167,6 @@ fn static_files_serve_over_the_wire() {
             assert_eq!(body, expected, "{}", case.name);
         }
     }
-
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -173,7 +180,6 @@ fn static_files_reject_symlinks_outside_root_or_to_forbidden_targets() {
     std::fs::write(root.join("index.php"), "<?php secret();").expect("write index.php");
 
     if !try_symlink_file("ok.css", &root.join("in-root.css")) {
-        let _ = std::fs::remove_dir_all(&work);
         return;
     }
     assert!(try_symlink_file("../secret.txt", &root.join("escape.txt")));
@@ -244,8 +250,78 @@ fn static_files_reject_symlinks_outside_root_or_to_forbidden_targets() {
         "retargeted symlink must miss to php after TTL"
     );
     assert_eq!(body, b"method=GET body=");
+}
 
-    let _ = std::fs::remove_dir_all(&work);
+#[test]
+fn static_files_follow_atomic_root_symlink_deploy_and_block_old_release() {
+    let work = scratch_dir();
+    let r1 = work.join("r1");
+    let r2 = work.join("r2");
+    let r3 = work.join("r3");
+    for dir in [&r1, &r2, &r3] {
+        std::fs::create_dir_all(dir).expect("create release dir");
+    }
+    std::fs::write(r1.join("a.css"), "v1").expect("write r1 a.css");
+    std::fs::write(r1.join("old.txt"), "old-secret").expect("write r1 old.txt");
+    std::fs::write(r2.join("new.css"), "v2").expect("write r2 new.css");
+    std::fs::create_dir_all(r2.join("a.css")).expect("create r2 a.css dir");
+
+    let current = work.join("current");
+    if !try_symlink_dir(&r1, &current) {
+        return;
+    }
+    assert!(try_symlink_file(
+        "../r1/old.txt",
+        &r2.join("escape-old.txt")
+    ));
+    assert!(try_symlink_file("../r2/new.css", &r3.join("escape-r2.txt")));
+
+    let swap_root = |target: &Path| {
+        let tmp = work.join("current.tmp");
+        let _ = std::fs::remove_dir(&tmp);
+        assert!(try_symlink_dir(target, &tmp));
+        std::fs::remove_dir(&current).expect("remove old root symlink");
+        std::fs::rename(&tmp, &current).expect("swap current symlink");
+    };
+
+    let srv = spawn_echo_loop(&current, None);
+
+    // Warm cached entry and cached canonical root on r1.
+    let raw = http_get_raw(srv.addr, "/a.css", &[], T).expect("GET /a.css on r1");
+    let StatusBody { status, body } = split_response(&raw);
+    assert_eq!(status, 200, "{}", diagnostics(&srv));
+    assert_eq!(body, b"v1");
+
+    // Deploy swap to r2 serves a new file immediately without waiting for TTL.
+    swap_root(&r2);
+    let raw = http_get_raw(srv.addr, "/new.css", &[], T).expect("GET /new.css on r2");
+    let StatusBody { status, body } = split_response(&raw);
+    assert_eq!(status, 200, "{}", diagnostics(&srv));
+    assert_eq!(head_field(&raw, "x-rapira-target"), "");
+    assert_eq!(body, b"v2");
+
+    // Symlink in r2 pointing back to r1 must miss to PHP.
+    let raw = http_get_raw(srv.addr, "/escape-old.txt", &[], T).expect("GET /escape-old.txt");
+    let StatusBody { status, body } = split_response(&raw);
+    assert_eq!(status, 200, "{}", diagnostics(&srv));
+    assert_eq!(head_field(&raw, "x-rapira-target"), "/escape-old.txt");
+    assert_eq!(body, b"method=GET body=");
+
+    // After TTL, a cached file replaced by a directory must evict and miss to PHP.
+    std::thread::sleep(Duration::from_millis(1100));
+    let raw = http_get_raw(srv.addr, "/a.css", &[], T).expect("GET /a.css dir on r2");
+    let StatusBody { status, body } = split_response(&raw);
+    assert_eq!(status, 200, "{}", diagnostics(&srv));
+    assert_eq!(head_field(&raw, "x-rapira-target"), "/a.css");
+    assert_eq!(body, b"method=GET body=");
+
+    // Swap to r3 without requesting any file in r3 first; a symlink back to r2 misses immediately.
+    swap_root(&r3);
+    let raw = http_get_raw(srv.addr, "/escape-r2.txt", &[], T).expect("GET /escape-r2.txt");
+    let StatusBody { status, body } = split_response(&raw);
+    assert_eq!(status, 200, "{}", diagnostics(&srv));
+    assert_eq!(head_field(&raw, "x-rapira-target"), "/escape-r2.txt");
+    assert_eq!(body, b"method=GET body=");
 }
 
 /// The client gets valid cached responses. A second request returns the same validators. A conditional request returns 304 from cache. Updated content appears after the freshness window ends.
@@ -323,8 +399,6 @@ fn cached_static_files_revalidate_over_the_wire() {
     assert!(!reloaded.is_empty(), "no etag after the reload: {text}");
     assert_ne!(reloaded, etag);
     assert!(text.ends_with("body{color:lime}"), "{text}");
-
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// One connection serves sequential requests through the middleware chain:
@@ -377,8 +451,6 @@ fn the_chain_serves_sequential_requests_on_one_connection() {
     assert_eq!(status, 200, "\n{}", diagnostics(&srv));
     let body = c.read_n(content_length(&fields), T).expect("third body");
     assert!(body.starts_with(b"ok:"), "third body must come from php");
-
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// Covers static routing: which paths and methods the middleware serves, which reach PHP, and which fail before PHP.
@@ -634,8 +706,6 @@ fn static_files_route_each_request_over_the_wire() {
         );
         assert_eq!(head_field(&raw, "x-rapira-target"), "");
     }
-
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// "A recipient of an If-Range header field MUST ignore the Range header field if the If-Range condition evaluates to false" (RFC 9110 section 13.1.5, https://www.rfc-editor.org/rfc/rfc9110#section-13.1.5). Entity tags match only under strong comparison (section 8.8.3.2, https://www.rfc-editor.org/rfc/rfc9110#section-8.8.3.2).
@@ -718,7 +788,6 @@ fn static_files_check_if_range() {
         );
     }
     drop(srv);
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// `http.static.forbid` decides which sources stay with PHP. Each case starts its own server.
@@ -765,7 +834,6 @@ fn the_forbid_list_decides_which_sources_reach_php() {
             case.name
         );
         drop(srv);
-        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
@@ -974,8 +1042,6 @@ fn cached_entries_answer_until_they_go_stale() {
 
     let raw = get("/gone.css", &[]);
     assert_eq!(head_field(&raw, "x-rapira-target"), "/gone.css");
-
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// httpdate formats years 1970 to 9999, so the middleware serves files with out-of-range mtimes without validators.
@@ -1061,8 +1127,6 @@ fn a_static_file_with_a_pre_epoch_mtime_is_served_without_validators() {
         assert_eq!(head_field(&raw, "etag"), "", "{}", case.name);
         assert_eq!(head_field(&raw, "x-rapira-target"), "", "{}", case.name);
     }
-
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -1102,7 +1166,6 @@ fn a_bad_static_root_refuses_to_boot() {
                     toml_string(&root.display().to_string())
                 ))
                 .boot_failure();
-        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(status.code(), Some(1), "{}: {log}", case.name);
         assert!(
             log.contains("http.static.root") && log.contains(case.log),
@@ -1110,6 +1173,97 @@ fn a_bad_static_root_refuses_to_boot() {
             case.name
         );
     }
+}
+
+#[test]
+fn large_static_file_modified_mid_stream_aborts_cleanly() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    const SIZE: u64 = 8 * 1024 * 1024 - 17;
+    let root = scratch_dir();
+    let trunc_path = root.join("trunc.bin");
+    let grow_path = root.join("grow.bin");
+    let clean_path = root.join("clean.bin");
+    std::fs::File::create(&trunc_path)
+        .expect("create trunc.bin")
+        .set_len(SIZE)
+        .expect("size trunc.bin");
+    std::fs::File::create(&grow_path)
+        .expect("create grow.bin")
+        .set_len(SIZE)
+        .expect("size grow.bin");
+    let clean_bytes = vec![b'z'; 400 * 1024];
+    std::fs::write(&clean_path, &clean_bytes).expect("write clean.bin");
+
+    let srv = spawn_echo_loop(&root, None);
+
+    for (target, file_path, new_len) in [
+        ("/trunc.bin", &trunc_path, 64 * 1024),
+        ("/grow.bin", &grow_path, SIZE + 1024 * 1024),
+    ] {
+        let mut client = TcpStream::connect_timeout(&srv.addr, T).expect("connect");
+        client.set_read_timeout(Some(T)).expect("read timeout");
+        client.set_write_timeout(Some(T)).expect("write timeout");
+        // Cap the receive window above one loopback segment (64 KiB) to avoid delayed-ACK stalls while holding the stream open before file mutation.
+        socket2::SockRef::from(&client)
+            .set_recv_buffer_size(256 * 1024)
+            .expect("set SO_RCVBUF");
+        write!(
+            client,
+            "GET {target} HTTP/1.1\r\nHost: e2e\r\nConnection: close\r\n\r\n"
+        )
+        .expect("send request");
+        client.flush().expect("flush request");
+
+        let mut prefix = [0u8; 4096];
+        client
+            .read_exact(&mut prefix)
+            .expect("read head and prefix");
+        assert!(prefix.starts_with(b"HTTP/1.1 200 "));
+        let head_end = prefix
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("response head");
+        assert!(head_end + 4 < prefix.len());
+        let expected_cl = format!("content-length: {SIZE}");
+        assert!(
+            String::from_utf8_lossy(&prefix[..head_end])
+                .to_ascii_lowercase()
+                .contains(&expected_cl),
+            "{target}: missing {expected_cl}"
+        );
+
+        std::fs::File::options()
+            .write(true)
+            .open(file_path)
+            .expect("open for mutation")
+            .set_len(new_len)
+            .expect("resize file");
+
+        let mut rest = Vec::new();
+        match client.read_to_end(&mut rest) {
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::BrokenPipe
+                ) => {}
+            Err(e) => panic!("{target}: expected clean abort, got {e:?}"),
+        }
+        let total = (prefix.len() - head_end - 4) + rest.len();
+        assert!(
+            total < SIZE as usize,
+            "{target}: expected aborted transfer < {SIZE}, got {total}"
+        );
+    }
+
+    let ok = http_get(srv.addr, "/clean.bin", T).expect("GET /clean.bin after aborts");
+    assert_eq!(ok.status, 200, "{}", diagnostics(&srv));
+    assert_eq!(ok.body.len(), clean_bytes.len());
 }
 
 /// A dispatcher pool over the echo loop behind the static middleware on `root`. The echo loop sets `x-rapira-target` and echoes the method and body, making PHP answers visible. `forbid` holds the TOML value of `http.static.forbid`, or None to omit the key.

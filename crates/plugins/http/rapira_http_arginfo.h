@@ -1,4 +1,4 @@
-/* This is a generated file, edit the .stub.php file instead.
+/* This is a generated file, edit rapira_http.stub.php instead.
  * Stub hash: e3d45ee785c68207527a1ded7109e7a271bb815c */
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Rapira_Http_FormField___construct, 0, 0, 3)
@@ -232,9 +232,9 @@ static zend_class_entry *register_class_Rapira_Http_FormField(void)
 
 	zval property_headers_default_value;
 	ZVAL_UNDEF(&property_headers_default_value);
-	zend_string *property_headers_name = zend_string_init("headers", sizeof("headers") - 1, 1);
+	zend_string *property_headers_name = zend_string_init("headers", sizeof("headers") - 1, true);
 	zend_declare_typed_property(class_entry, property_headers_name, &property_headers_default_value, ZEND_ACC_PUBLIC|ZEND_ACC_READONLY, NULL, (zend_type) ZEND_TYPE_INIT_MASK(MAY_BE_ARRAY));
-	zend_string_release(property_headers_name);
+	zend_string_release_ex(property_headers_name, true);
 
 	return class_entry;
 }
@@ -252,33 +252,33 @@ static zend_class_entry *register_class_Rapira_Http_UploadedFile(void)
 
 	zval property_clientFilename_default_value;
 	ZVAL_UNDEF(&property_clientFilename_default_value);
-	zend_string *property_clientFilename_name = zend_string_init("clientFilename", sizeof("clientFilename") - 1, 1);
+	zend_string *property_clientFilename_name = zend_string_init("clientFilename", sizeof("clientFilename") - 1, true);
 	zend_declare_typed_property(class_entry, property_clientFilename_name, &property_clientFilename_default_value, ZEND_ACC_PUBLIC|ZEND_ACC_READONLY, NULL, (zend_type) ZEND_TYPE_INIT_MASK(MAY_BE_STRING));
-	zend_string_release(property_clientFilename_name);
+	zend_string_release_ex(property_clientFilename_name, true);
 
 	zval property_clientMediaType_default_value;
 	ZVAL_UNDEF(&property_clientMediaType_default_value);
-	zend_string *property_clientMediaType_name = zend_string_init("clientMediaType", sizeof("clientMediaType") - 1, 1);
+	zend_string *property_clientMediaType_name = zend_string_init("clientMediaType", sizeof("clientMediaType") - 1, true);
 	zend_declare_typed_property(class_entry, property_clientMediaType_name, &property_clientMediaType_default_value, ZEND_ACC_PUBLIC|ZEND_ACC_READONLY, NULL, (zend_type) ZEND_TYPE_INIT_MASK(MAY_BE_STRING|MAY_BE_NULL));
-	zend_string_release(property_clientMediaType_name);
+	zend_string_release_ex(property_clientMediaType_name, true);
 
 	zval property_headers_default_value;
 	ZVAL_UNDEF(&property_headers_default_value);
-	zend_string *property_headers_name = zend_string_init("headers", sizeof("headers") - 1, 1);
+	zend_string *property_headers_name = zend_string_init("headers", sizeof("headers") - 1, true);
 	zend_declare_typed_property(class_entry, property_headers_name, &property_headers_default_value, ZEND_ACC_PUBLIC|ZEND_ACC_READONLY, NULL, (zend_type) ZEND_TYPE_INIT_MASK(MAY_BE_ARRAY));
-	zend_string_release(property_headers_name);
+	zend_string_release_ex(property_headers_name, true);
 
 	zval property_tmpPath_default_value;
 	ZVAL_UNDEF(&property_tmpPath_default_value);
-	zend_string *property_tmpPath_name = zend_string_init("tmpPath", sizeof("tmpPath") - 1, 1);
+	zend_string *property_tmpPath_name = zend_string_init("tmpPath", sizeof("tmpPath") - 1, true);
 	zend_declare_typed_property(class_entry, property_tmpPath_name, &property_tmpPath_default_value, ZEND_ACC_PUBLIC|ZEND_ACC_READONLY, NULL, (zend_type) ZEND_TYPE_INIT_MASK(MAY_BE_STRING));
-	zend_string_release(property_tmpPath_name);
+	zend_string_release_ex(property_tmpPath_name, true);
 
 	zval property_size_default_value;
 	ZVAL_UNDEF(&property_size_default_value);
-	zend_string *property_size_name = zend_string_init("size", sizeof("size") - 1, 1);
+	zend_string *property_size_name = zend_string_init("size", sizeof("size") - 1, true);
 	zend_declare_typed_property(class_entry, property_size_name, &property_size_default_value, ZEND_ACC_PUBLIC|ZEND_ACC_READONLY, NULL, (zend_type) ZEND_TYPE_INIT_MASK(MAY_BE_LONG));
-	zend_string_release(property_size_name);
+	zend_string_release_ex(property_size_name, true);
 
 	return class_entry;
 }
@@ -292,15 +292,15 @@ static zend_class_entry *register_class_Rapira_Http_Multipart(void)
 
 	zval property_fields_default_value;
 	ZVAL_UNDEF(&property_fields_default_value);
-	zend_string *property_fields_name = zend_string_init("fields", sizeof("fields") - 1, 1);
+	zend_string *property_fields_name = zend_string_init("fields", sizeof("fields") - 1, true);
 	zend_declare_typed_property(class_entry, property_fields_name, &property_fields_default_value, ZEND_ACC_PUBLIC|ZEND_ACC_READONLY, NULL, (zend_type) ZEND_TYPE_INIT_MASK(MAY_BE_ARRAY));
-	zend_string_release(property_fields_name);
+	zend_string_release_ex(property_fields_name, true);
 
 	zval property_files_default_value;
 	ZVAL_UNDEF(&property_files_default_value);
-	zend_string *property_files_name = zend_string_init("files", sizeof("files") - 1, 1);
+	zend_string *property_files_name = zend_string_init("files", sizeof("files") - 1, true);
 	zend_declare_typed_property(class_entry, property_files_name, &property_files_default_value, ZEND_ACC_PUBLIC|ZEND_ACC_READONLY, NULL, (zend_type) ZEND_TYPE_INIT_MASK(MAY_BE_ARRAY));
-	zend_string_release(property_files_name);
+	zend_string_release_ex(property_files_name, true);
 
 	return class_entry;
 }
@@ -314,50 +314,50 @@ static zend_class_entry *register_class_Rapira_Http_Request(void)
 
 	zval property_method_default_value;
 	ZVAL_UNDEF(&property_method_default_value);
-	zend_string *property_method_name = zend_string_init("method", sizeof("method") - 1, 1);
+	zend_string *property_method_name = zend_string_init("method", sizeof("method") - 1, true);
 	zend_declare_typed_property(class_entry, property_method_name, &property_method_default_value, ZEND_ACC_PUBLIC|ZEND_ACC_READONLY, NULL, (zend_type) ZEND_TYPE_INIT_MASK(MAY_BE_STRING));
-	zend_string_release(property_method_name);
+	zend_string_release_ex(property_method_name, true);
 
 	zval property_uri_default_value;
 	ZVAL_UNDEF(&property_uri_default_value);
-	zend_string *property_uri_name = zend_string_init("uri", sizeof("uri") - 1, 1);
+	zend_string *property_uri_name = zend_string_init("uri", sizeof("uri") - 1, true);
 	zend_declare_typed_property(class_entry, property_uri_name, &property_uri_default_value, ZEND_ACC_PUBLIC|ZEND_ACC_READONLY, NULL, (zend_type) ZEND_TYPE_INIT_MASK(MAY_BE_STRING));
-	zend_string_release(property_uri_name);
+	zend_string_release_ex(property_uri_name, true);
 
 	zval property_target_default_value;
 	ZVAL_UNDEF(&property_target_default_value);
-	zend_string *property_target_name = zend_string_init("target", sizeof("target") - 1, 1);
+	zend_string *property_target_name = zend_string_init("target", sizeof("target") - 1, true);
 	zend_declare_typed_property(class_entry, property_target_name, &property_target_default_value, ZEND_ACC_PUBLIC|ZEND_ACC_READONLY, NULL, (zend_type) ZEND_TYPE_INIT_MASK(MAY_BE_STRING));
-	zend_string_release(property_target_name);
+	zend_string_release_ex(property_target_name, true);
 
 	zval property_authority_default_value;
 	ZVAL_UNDEF(&property_authority_default_value);
-	zend_string *property_authority_name = zend_string_init("authority", sizeof("authority") - 1, 1);
+	zend_string *property_authority_name = zend_string_init("authority", sizeof("authority") - 1, true);
 	zend_declare_typed_property(class_entry, property_authority_name, &property_authority_default_value, ZEND_ACC_PUBLIC|ZEND_ACC_READONLY, NULL, (zend_type) ZEND_TYPE_INIT_MASK(MAY_BE_STRING|MAY_BE_NULL));
-	zend_string_release(property_authority_name);
+	zend_string_release_ex(property_authority_name, true);
 
 	zval property_protocol_default_value;
 	ZVAL_UNDEF(&property_protocol_default_value);
-	zend_string *property_protocol_name = zend_string_init("protocol", sizeof("protocol") - 1, 1);
+	zend_string *property_protocol_name = zend_string_init("protocol", sizeof("protocol") - 1, true);
 	zend_declare_typed_property(class_entry, property_protocol_name, &property_protocol_default_value, ZEND_ACC_PUBLIC|ZEND_ACC_READONLY, NULL, (zend_type) ZEND_TYPE_INIT_MASK(MAY_BE_STRING));
-	zend_string_release(property_protocol_name);
+	zend_string_release_ex(property_protocol_name, true);
 
 	zval property_headers_default_value;
 	ZVAL_UNDEF(&property_headers_default_value);
-	zend_string *property_headers_name = zend_string_init("headers", sizeof("headers") - 1, 1);
+	zend_string *property_headers_name = zend_string_init("headers", sizeof("headers") - 1, true);
 	zend_declare_typed_property(class_entry, property_headers_name, &property_headers_default_value, ZEND_ACC_PUBLIC|ZEND_ACC_READONLY, NULL, (zend_type) ZEND_TYPE_INIT_MASK(MAY_BE_ARRAY));
-	zend_string_release(property_headers_name);
+	zend_string_release_ex(property_headers_name, true);
 
 	zval property_body_default_value;
 	ZVAL_UNDEF(&property_body_default_value);
-	zend_string *property_body_name = zend_string_init("body", sizeof("body") - 1, 1);
+	zend_string *property_body_name = zend_string_init("body", sizeof("body") - 1, true);
 	zend_string *property_body_class_Rapira_Http_Multipart = zend_string_init("Rapira\\Http\\Multipart", sizeof("Rapira\\Http\\Multipart")-1, 1);
 	zend_declare_typed_property(class_entry, property_body_name, &property_body_default_value, ZEND_ACC_PUBLIC|ZEND_ACC_READONLY, NULL, (zend_type) ZEND_TYPE_INIT_CLASS(property_body_class_Rapira_Http_Multipart, 0, MAY_BE_STRING));
-	zend_string_release(property_body_name);
+	zend_string_release_ex(property_body_name, true);
 
 	zval property_remote_default_value;
 	ZVAL_UNDEF(&property_remote_default_value);
-	zend_string *property_remote_name = zend_string_init("remote", sizeof("remote") - 1, 1);
+	zend_string *property_remote_name = zend_string_init("remote", sizeof("remote") - 1, true);
 	zend_string *property_remote_class_Rapira_InetAddress = zend_string_init("Rapira\\InetAddress", sizeof("Rapira\\InetAddress") - 1, 1);
 	zend_string *property_remote_class_Rapira_UnixAddress = zend_string_init("Rapira\\\125nixAddress", sizeof("Rapira\\\125nixAddress") - 1, 1);
 	zend_type_list *property_remote_type_list = malloc(ZEND_TYPE_LIST_SIZE(2));
@@ -366,11 +366,11 @@ static zend_class_entry *register_class_Rapira_Http_Request(void)
 	property_remote_type_list->types[1] = (zend_type) ZEND_TYPE_INIT_CLASS(property_remote_class_Rapira_UnixAddress, 0, 0);
 	zend_type property_remote_type = ZEND_TYPE_INIT_UNION(property_remote_type_list, 0);
 	zend_declare_typed_property(class_entry, property_remote_name, &property_remote_default_value, ZEND_ACC_PUBLIC|ZEND_ACC_READONLY, NULL, property_remote_type);
-	zend_string_release(property_remote_name);
+	zend_string_release_ex(property_remote_name, true);
 
 	zval property_server_default_value;
 	ZVAL_UNDEF(&property_server_default_value);
-	zend_string *property_server_name = zend_string_init("server", sizeof("server") - 1, 1);
+	zend_string *property_server_name = zend_string_init("server", sizeof("server") - 1, true);
 	zend_string *property_server_class_Rapira_InetAddress = zend_string_init("Rapira\\InetAddress", sizeof("Rapira\\InetAddress") - 1, 1);
 	zend_string *property_server_class_Rapira_UnixAddress = zend_string_init("Rapira\\\125nixAddress", sizeof("Rapira\\\125nixAddress") - 1, 1);
 	zend_type_list *property_server_type_list = malloc(ZEND_TYPE_LIST_SIZE(2));
@@ -379,20 +379,20 @@ static zend_class_entry *register_class_Rapira_Http_Request(void)
 	property_server_type_list->types[1] = (zend_type) ZEND_TYPE_INIT_CLASS(property_server_class_Rapira_UnixAddress, 0, 0);
 	zend_type property_server_type = ZEND_TYPE_INIT_UNION(property_server_type_list, 0);
 	zend_declare_typed_property(class_entry, property_server_name, &property_server_default_value, ZEND_ACC_PUBLIC|ZEND_ACC_READONLY, NULL, property_server_type);
-	zend_string_release(property_server_name);
+	zend_string_release_ex(property_server_name, true);
 
 	zval property_tls_default_value;
 	ZVAL_UNDEF(&property_tls_default_value);
-	zend_string *property_tls_name = zend_string_init("tls", sizeof("tls") - 1, 1);
+	zend_string *property_tls_name = zend_string_init("tls", sizeof("tls") - 1, true);
 	zend_string *property_tls_class_Rapira_Tls = zend_string_init("Rapira\\Tls", sizeof("Rapira\\Tls")-1, 1);
 	zend_declare_typed_property(class_entry, property_tls_name, &property_tls_default_value, ZEND_ACC_PUBLIC|ZEND_ACC_READONLY, NULL, (zend_type) ZEND_TYPE_INIT_CLASS(property_tls_class_Rapira_Tls, 0, MAY_BE_NULL));
-	zend_string_release(property_tls_name);
+	zend_string_release_ex(property_tls_name, true);
 
 	zval property_receivedAt_default_value;
 	ZVAL_UNDEF(&property_receivedAt_default_value);
-	zend_string *property_receivedAt_name = zend_string_init("receivedAt", sizeof("receivedAt") - 1, 1);
+	zend_string *property_receivedAt_name = zend_string_init("receivedAt", sizeof("receivedAt") - 1, true);
 	zend_declare_typed_property(class_entry, property_receivedAt_name, &property_receivedAt_default_value, ZEND_ACC_PUBLIC|ZEND_ACC_READONLY, NULL, (zend_type) ZEND_TYPE_INIT_MASK(MAY_BE_DOUBLE));
-	zend_string_release(property_receivedAt_name);
+	zend_string_release_ex(property_receivedAt_name, true);
 
 	return class_entry;
 }

@@ -1049,3 +1049,14 @@ fn shed_and_discard_lifecycle() {
         }
     }
 }
+
+#[test]
+fn release_message_clears_request_bytes() {
+    let (tx, _rx) = oneshot::channel();
+    let mut call = base_call(None);
+    call.message = Bytes::from_static(b"proto-bytes");
+    let mut st = CallState::new(call, Reply::Unary(tx));
+    assert_eq!(st.request().message.as_ref(), b"proto-bytes");
+    st.release_message();
+    assert!(st.request().message.is_empty());
+}

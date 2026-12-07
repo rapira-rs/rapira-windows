@@ -144,6 +144,7 @@ void rapira_register_classes(void) {
     rapira_ce_inet_address = register_class_Rapira_InetAddress();
     rapira_ce_unix_address = register_class_Rapira_UnixAddress();
     rapira_ce_tls = register_class_Rapira_Tls();
+    rapira_register_otel_classes();
 
     // Setting clone_obj to NULL makes the engine throw on clone (Zend/zend_vm_def.h:6050-6056).
     rapira_dispatcher_handlers = std_object_handlers;
@@ -195,23 +196,60 @@ PHP_RINIT_FUNCTION(rapira) {
     return SUCCESS;
 }
 
+// On fatal error, timeout, or OOM, PHP marks objects destructed so
+// zend_fiber_object_destroy() never runs, and zend_fiber_object_free() never
+// frees suspended Fiber C stacks. Reclaim those stacks during RSHUTDOWN before
+// the object store frees the objects.
+static void rapira_reclaim_leaked_fibers(void) {
+    if (zend_ce_fiber == NULL) {
+        return;
+    }
+    const zend_objects_store *store = &EG(objects_store);
+    if (store->object_buckets == NULL) {
+        return;
+    }
+    for (uint32_t handle = 1; handle < store->top; handle++) {
+        zend_object *obj = store->object_buckets[handle];
+        if (!IS_OBJ_VALID(obj) || obj->ce != zend_ce_fiber) {
+            continue;
+        }
+        zend_fiber *fiber =
+            (zend_fiber *)((char *)obj - offsetof(zend_fiber, std));
+        if (fiber->context.status == ZEND_FIBER_STATUS_SUSPENDED &&
+            fiber->caller == NULL && fiber->context.stack != NULL) {
+            fiber->context.status = ZEND_FIBER_STATUS_DEAD;
+            fiber->context.cleanup = NULL;
+            zend_fiber_destroy_context(&fiber->context);
+            fiber->context.stack = NULL;
+        }
+    }
+}
+
 PHP_RSHUTDOWN_FUNCTION(rapira) {
     (void)type;
     (void)module_number;
 #ifdef HAVE_PHP_SESSION
     // Write active session data before closing the response because session RSHUTDOWN runs later.
     if (PS(session_status) == php_session_active) {
-        zend_try { php_session_flush(1); }
+        zend_try { php_session_flush(true); }
         zend_end_try();
     }
 #endif
     // php_header runs header callbacks; bailout leaves RSHUTDOWN to seal the response later.
     // https://github.com/php/php-src/security/advisories/GHSA-g3vh-838c-65v7
     zend_try { php_header(); }
-    zend_catch { return FAILURE; }
+    zend_catch {
+        if (CG(unclean_shutdown)) {
+            rapira_reclaim_leaked_fibers();
+        }
+        return FAILURE;
+    }
     zend_end_try();
     rapira_rs_finish_response();
     rapira_dispatcher_release();
+    if (CG(unclean_shutdown)) {
+        rapira_reclaim_leaked_fibers();
+    }
     return SUCCESS;
 }
 

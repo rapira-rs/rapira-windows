@@ -372,7 +372,6 @@ fn script_name_keeps_the_name_of_a_symlinked_entrypoint() -> anyhow::Result<()> 
         std::fs::copy(fixture("boot_server/values.php"), dir.join("values.php"))?;
         std::fs::write(dir.join("front.php"), case.script)?;
         if !try_symlink_file("front.php", &dir.join("index.php")) {
-            let _ = std::fs::remove_dir_all(&dir);
             return Ok(());
         }
         let srv =
@@ -391,7 +390,6 @@ fn script_name_keeps_the_name_of_a_symlinked_entrypoint() -> anyhow::Result<()> 
             case.name
         );
         drop(srv);
-        std::fs::remove_dir_all(&dir)?;
     }
     Ok(())
 }
@@ -854,7 +852,6 @@ fn first_call_teardown_bailout_recycles_instead_of_serving_on_corrupt_state() ->
     wait_serving(&srv, "http", 1);
     wait_handled(&srv, "http", 1, 0);
     wait_restarts(&srv, "http", 1);
-    std::fs::remove_dir_all(&tmp)?;
     Ok(())
 }
 

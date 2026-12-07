@@ -16,6 +16,8 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use rapira_http_middleware::{MiddlewareChain, Peer};
 use rapira_net::Serve;
+use rapira_otel::Otel;
+use rapira_otel::opentelemetry_sdk::trace::SdkTracer;
 use rapira_sapi::CgiExchange;
 use rapira_sapi::work::{Intake, Refused, Unit, now_unix_f64};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
@@ -38,6 +40,7 @@ pub(crate) struct Shared {
     pub intake: Intake,
     pub chain: Arc<MiddlewareChain>,
     pub inflight: Arc<Inflight>,
+    pub tracer: Option<SdkTracer>,
     /// True while the listener drains. Each response then closes its connection.
     pub closing: Arc<AtomicBool>,
 }
@@ -45,6 +48,7 @@ pub(crate) struct Shared {
 /// `!Send` state owned by one `LocalSet` IO shard to avoid cross-core atomics and `watch` mutexes.
 pub(crate) struct ShardState {
     pub shared: Arc<Shared>,
+    pub otel: crate::otel::OtelShard,
     pub inflight: Rc<LocalInflight>,
     local_open: Cell<usize>,
     draining: Cell<bool>,
@@ -71,6 +75,7 @@ impl ShardState {
 pub(crate) struct ConnCtx {
     pub shard: Rc<ShardState>,
     pub phase: Rc<ConnPhase>,
+    pub otel: crate::otel::ConnCache,
     pub remote: SocketAddr,
     pub server: SocketAddr,
 }
@@ -78,10 +83,23 @@ pub(crate) struct ConnCtx {
 /// Handles one HTTP request on the connection's IO shard.
 async fn handle_request(
     conn: Rc<ConnCtx>,
-    req: HttpRequest<Incoming>,
+    mut req: HttpRequest<Incoming>,
 ) -> Result<Response<TrackBody<ResponseBody>>, std::convert::Infallible> {
     let mut scope = RequestScope::new(Rc::clone(&conn.phase), Rc::clone(&conn.shard.inflight));
     let shared = &conn.shard.shared;
+    if let Some(tracer) = &shared.tracer {
+        let (mut parts, body) = req.into_parts();
+        if let Some(span) = crate::otel::start_request(
+            tracer,
+            &mut parts,
+            &conn.remote,
+            &conn.otel,
+            &conn.shard.otel,
+        ) {
+            scope.attach_span(span);
+        }
+        req = HttpRequest::from_parts(parts, body);
+    }
     let is_head = req.method() == Method::HEAD;
 
     let peer = Peer {
@@ -135,7 +153,8 @@ async fn handle_request(
             Err(status) => return Ok(scope.refuse(status)),
         };
 
-    let (responder, slot) = HttpResponder::pair(is_head);
+    let slot = conn.phase.take_or_alloc_slot();
+    let responder = HttpResponder::with_slot(Arc::clone(&slot), is_head);
     scope.attach_slot(slot);
     let unit = if shared.cfg.superglobals {
         Unit::Cgi(Box::new(CgiExchange::new(request, Box::new(responder))))
@@ -211,8 +230,10 @@ fn run_shard(
         && shared.cfg.listen.port() != 0)
         .then_some(shared.cfg.listen);
 
+    let otel = crate::otel::OtelShard::new(&shared.cfg);
     let shard_state = Rc::new(ShardState {
         shared,
+        otel,
         inflight: Rc::new(LocalInflight::new(inflight_atomic)),
         local_open: Cell::new(0),
         draining: Cell::new(false),
@@ -285,6 +306,7 @@ fn spawn_shard_conn(
     let conn = Rc::new(ConnCtx {
         shard: Rc::clone(shard_state),
         phase: Rc::clone(&phase),
+        otel: crate::otel::ConnCache::new(),
         remote,
         server,
     });
@@ -356,7 +378,11 @@ fn wait_shards_ready(ready_rxs: Vec<std_mpsc::Receiver<std::io::Result<()>>>) ->
 }
 
 impl Serving {
-    fn start(intake: Intake, mut config: Config) -> Result<(Self, ShardedListener)> {
+    fn start(
+        intake: Intake,
+        mut config: Config,
+        otel: Option<Arc<Otel>>,
+    ) -> Result<(Self, ShardedListener)> {
         let cpus = thread::available_parallelism().map_or(1, usize::from);
         let num_shards = cpus.clamp(1, 16);
         let chain = Arc::new(MiddlewareChain::new(std::mem::take(&mut config.middleware)));
@@ -365,6 +391,7 @@ impl Serving {
             intake,
             chain,
             inflight: Arc::new(Inflight::with_shards(num_shards)),
+            tracer: otel.as_deref().map(Otel::tracer),
             closing: Arc::new(AtomicBool::new(false)),
         });
         let (cut, _) = watch::channel(false);
@@ -464,6 +491,7 @@ impl Serving {
 pub(crate) async fn serve(
     server: Server,
     intake: Intake,
+    otel: Option<Arc<Otel>>,
     stop: watch::Receiver<bool>,
     drain_grace: Duration,
 ) -> Result<()> {
@@ -472,7 +500,7 @@ pub(crate) async fn serve(
         prepared,
         spool: _spool,
     } = server;
-    let (mut serving, listener) = Serving::start(intake, config)?;
+    let (mut serving, listener) = Serving::start(intake, config, otel)?;
     match prepared.run(stop, listener).await {
         Ok(()) => serving.drain(drain_grace).await,
         Err(e) => {

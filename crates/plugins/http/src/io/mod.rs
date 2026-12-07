@@ -21,6 +21,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::time::{Instant, Sleep};
 
+use crate::otel::HttpSpan;
 use crate::responder::{ResponseBody, ResponseSlot, Start, refusal};
 
 /// Nonblocking TCP stream accepted by `rapira_net` and registered on one shard's Tokio reactor.
@@ -158,6 +159,12 @@ pub(crate) enum IoPhase {
     InRequest,
 }
 
+#[derive(Clone, Copy)]
+struct PendingAbort {
+    error_type: &'static str,
+    message: &'static str,
+}
+
 /// Shared per-connection state mutated without atomics on the shard's `LocalSet`.
 pub(crate) struct ConnPhase {
     phase: Cell<IoPhase>,
@@ -165,8 +172,20 @@ pub(crate) struct ConnPhase {
     epoch: Cell<u64>,
     /// Pending response completion waiting for `ShardIo::poll_flush` to finish writing to the kernel socket.
     pending_complete: Cell<Option<Arc<ResponseSlot>>>,
+    /// Idle `ResponseSlot` kept across keep-alive requests when no worker holds a second reference.
+    spare_slot: Cell<Option<Arc<ResponseSlot>>>,
     /// Inflight counter kept active after `TrackBody` drops while `hyper` flushes buffered response bytes.
     awaiting_flush: Cell<Option<Rc<LocalInflight>>>,
+    /// Host span kept open until `ShardIo::poll_flush` drains buffered bytes or errors.
+    awaiting_span: Cell<Option<HttpSpan>>,
+    /// First write failure recorded while the active span is still owned by `RequestScope` or `TrackBody`.
+    pending_abort: Cell<Option<PendingAbort>>,
+}
+
+#[derive(Clone, Copy)]
+struct PhaseSnapshot {
+    phase: IoPhase,
+    epoch: u64,
 }
 
 impl ConnPhase {
@@ -175,18 +194,29 @@ impl ConnPhase {
             phase: Cell::new(IoPhase::ReadHead),
             epoch: Cell::new(0),
             pending_complete: Cell::new(None),
+            spare_slot: Cell::new(None),
             awaiting_flush: Cell::new(None),
+            awaiting_span: Cell::new(None),
+            pending_abort: Cell::new(None),
         })
+    }
+
+    /// Reuses the connection's idle `ResponseSlot` when available.
+    #[inline]
+    pub(crate) fn take_or_alloc_slot(&self) -> Arc<ResponseSlot> {
+        self.spare_slot.take().unwrap_or_else(ResponseSlot::new)
     }
 
     #[inline]
     pub(crate) fn enter_request(&self) {
         self.phase.set(IoPhase::InRequest);
+        self.pending_abort.set(None);
     }
 
     #[inline]
     pub(crate) fn leave_request(&self) {
         self.phase.set(IoPhase::ReadHead);
+        self.pending_abort.set(None);
         self.epoch.set(self.epoch.get().wrapping_add(1));
     }
 
@@ -198,11 +228,14 @@ impl ConnPhase {
         }
     }
 
-    /// Transfers the active inflight count so `phase` stays `InRequest` until `ShardIo::poll_flush` drains `hyper`'s write buffer.
+    /// Transfers the active inflight count and optional host span so `phase` stays `InRequest` until `ShardIo::poll_flush` drains `hyper`'s write buffer.
     #[inline]
-    fn arm_flush(&self, inflight: Rc<LocalInflight>) {
+    fn arm_flush(&self, inflight: Rc<LocalInflight>, span: Option<HttpSpan>) {
         if let Some(prev) = self.awaiting_flush.replace(Some(inflight)) {
             prev.dec();
+        }
+        if let Some(prev) = self.awaiting_span.replace(span) {
+            prev.abort("connection_replaced", "previous response did not flush");
         }
     }
 
@@ -217,30 +250,49 @@ impl ConnPhase {
     /// Called by `ShardIo::poll_flush` when `hyper`'s `WriteBuf` has drained completely to the socket.
     #[inline]
     pub(crate) fn on_flushed(&self) {
-        if let Some(cancel) = self.pending_complete.take() {
-            cancel.mark_done();
+        if let Some(mut slot) = self.pending_complete.take() {
+            if ResponseSlot::try_reset(&mut slot) {
+                self.spare_slot.set(Some(slot));
+            } else {
+                slot.mark_done();
+            }
         }
+        if let Some(span) = self.awaiting_span.take() {
+            span.finish();
+        }
+        self.pending_abort.set(None);
         self.finish_flush();
     }
 
     /// Cancels any response whose final bytes had not yet flushed when the socket errored or dropped.
     #[inline]
-    pub(crate) fn cancel_pending(&self) {
+    pub(crate) fn cancel_pending(&self, error_type: &'static str, message: &'static str) {
         if let Some(cancel) = self.pending_complete.take() {
             cancel.cancel_if_incomplete();
+        }
+        if let Some(span) = self.awaiting_span.take() {
+            span.abort(error_type, message);
+        } else if self.pending_abort.get().is_none() {
+            self.pending_abort.set(Some(PendingAbort {
+                error_type,
+                message,
+            }));
         }
         self.finish_flush();
     }
 
     #[inline]
-    fn current(&self) -> (IoPhase, u64) {
-        (self.phase.get(), self.epoch.get())
+    fn current(&self) -> PhaseSnapshot {
+        PhaseSnapshot {
+            phase: self.phase.get(),
+            epoch: self.epoch.get(),
+        }
     }
 }
 
 impl Drop for ConnPhase {
     fn drop(&mut self) {
-        self.cancel_pending();
+        self.cancel_pending("connection_closed", "connection closed");
     }
 }
 
@@ -257,6 +309,7 @@ struct RequestLease {
     phase: Rc<ConnPhase>,
     inflight: Option<Rc<LocalInflight>>,
     slot: Option<Arc<ResponseSlot>>,
+    span: Option<HttpSpan>,
     mode: LeaseMode,
 }
 
@@ -293,10 +346,19 @@ impl Drop for RequestLease {
         if self.slot.is_some() {
             self.cancel_slot();
         }
+        let span = self.span.take();
         if let Some(inflight) = self.inflight.take() {
-            if self.mode == LeaseMode::WaitFlush {
-                self.phase.arm_flush(inflight);
+            let abort = self.phase.pending_abort.take();
+            if self.mode == LeaseMode::WaitFlush && abort.is_none() {
+                self.phase.arm_flush(inflight, span);
             } else {
+                if let Some(span) = span {
+                    let abort = abort.unwrap_or(PendingAbort {
+                        error_type: "client_disconnected",
+                        message: "client disconnected",
+                    });
+                    span.abort(abort.error_type, abort.message);
+                }
                 self.phase.leave_request();
                 inflight.dec();
             }
@@ -319,9 +381,15 @@ impl RequestScope {
                 phase,
                 inflight: Some(inflight),
                 slot: None,
+                span: None,
                 mode: LeaseMode::Direct,
             },
         }
+    }
+
+    #[inline]
+    pub(crate) fn attach_span(&mut self, span: HttpSpan) {
+        self.lease.span = Some(span);
     }
 
     #[inline]
@@ -347,6 +415,9 @@ impl RequestScope {
         mut self,
         resp: Response<ResponseBody>,
     ) -> Response<TrackBody<ResponseBody>> {
+        if let Some(span) = &mut self.lease.span {
+            span.record_status(resp.status());
+        }
         if resp.body().is_complete() {
             self.lease.arm_complete();
             self.lease.mode = LeaseMode::WaitFlush;
@@ -357,6 +428,9 @@ impl RequestScope {
 
     /// Returns a host refusal response, marking any attached PHP slot done immediately without arming `ConnPhase`.
     pub(crate) fn refuse(mut self, status: StatusCode) -> Response<TrackBody<ResponseBody>> {
+        if let Some(span) = &mut self.lease.span {
+            span.record_status(status);
+        }
         self.lease.mark_done();
         self.lease.mode = LeaseMode::WaitFlush;
         let lease = self.lease;
@@ -384,7 +458,12 @@ impl<B: Body + Unpin> TrackBody<B> {
                     self.lease.mode = LeaseMode::WaitFlush;
                 }
             }
-            Poll::Ready(Some(Err(_))) => self.lease.cancel_slot(),
+            Poll::Ready(Some(Err(_))) => {
+                if let Some(span) = self.lease.span.take() {
+                    span.abort("stream_aborted", "stream aborted");
+                }
+                self.lease.cancel_slot();
+            }
             Poll::Ready(None) => {
                 self.lease.arm_complete();
                 self.lease.mode = LeaseMode::WaitFlush;
@@ -471,7 +550,7 @@ impl<S> ShardIo<S> {
             && sleep.as_mut().poll(cx).is_ready()
         {
             self.write_armed = false;
-            self.phase.cancel_pending();
+            self.phase.cancel_pending("write_timeout", "write timeout");
             tracing::warn!(target: "http", "response write timed out");
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -493,7 +572,7 @@ impl<S: AsyncRead + Unpin> Read for ShardIo<S> {
         match Pin::new(&mut this.io).poll_read(cx, buf) {
             Poll::Ready(res) => Poll::Ready(res),
             Poll::Pending => {
-                let (phase, epoch) = this.phase.current();
+                let PhaseSnapshot { phase, epoch } = this.phase.current();
                 if phase != IoPhase::ReadHead {
                     return Poll::Pending;
                 }
@@ -550,7 +629,8 @@ impl<S: AsyncWrite + Unpin> Write for ShardIo<S> {
             Poll::Ready(res) => {
                 this.write_armed = false;
                 if res.is_err() {
-                    this.phase.cancel_pending();
+                    this.phase
+                        .cancel_pending("response_write_error", "response write error");
                 }
                 Poll::Ready(res)
             }
@@ -567,7 +647,8 @@ impl<S: AsyncWrite + Unpin> Write for ShardIo<S> {
                 if res.is_ok() {
                     this.phase.on_flushed();
                 } else {
-                    this.phase.cancel_pending();
+                    this.phase
+                        .cancel_pending("response_write_error", "response write error");
                 }
                 Poll::Ready(res)
             }
@@ -596,7 +677,8 @@ impl<S: AsyncWrite + Unpin> Write for ShardIo<S> {
             Poll::Ready(res) => {
                 this.write_armed = false;
                 if res.is_err() {
-                    this.phase.cancel_pending();
+                    this.phase
+                        .cancel_pending("response_write_error", "response write error");
                 }
                 Poll::Ready(res)
             }

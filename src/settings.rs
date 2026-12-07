@@ -10,6 +10,7 @@ pub(crate) struct FileConfig {
     pub(crate) http: Option<rapira_http::config::Section>,
     pub(crate) grpc: Option<rapira_grpc::config::Section>,
     pub(crate) observability: Option<rapira_observability::config::Section>,
+    pub(crate) otel: Option<rapira_otel::config::Section>,
     #[serde(default)]
     pub(crate) server: ServerSection,
     #[serde(default)]
@@ -27,6 +28,7 @@ pub struct Settings {
     pub http: Option<rapira_http::config::Settings>,
     pub grpc: Option<rapira_grpc::config::Settings>,
     pub observability: Option<rapira_observability::config::Settings>,
+    pub otel: Option<rapira_otel::config::Settings>,
     pub server: ServerSettings,
     pub log: LogSettings,
 }
@@ -49,11 +51,14 @@ fn config_dir(path: &Path) -> anyhow::Result<PathBuf> {
     Ok(rapira_bundle::strip_verbatim(parent))
 }
 
-pub fn resolve(path: &Path) -> anyhow::Result<Settings> {
+pub(crate) fn load_file_config(path: &Path) -> anyhow::Result<FileConfig> {
     let text = rapira_bundle::read_to_string(path)
         .with_context(|| format!("reading config file {}", path.display()))?;
-    let file: FileConfig =
-        toml::from_str(&text).with_context(|| format!("parsing config file {}", path.display()))?;
+    toml::from_str(&text).with_context(|| format!("parsing config file {}", path.display()))
+}
+
+pub fn resolve(path: &Path) -> anyhow::Result<Settings> {
+    let file = load_file_config(path)?;
     let dir = config_dir(path)?;
     settings(file, &dir)
 }
@@ -74,6 +79,7 @@ pub(crate) fn settings(file: FileConfig, dir: &Path) -> anyhow::Result<Settings>
         .observability
         .map(rapira_observability::config::resolve)
         .transpose()?;
+    let otel = rapira_otel::config::resolve(file.otel)?;
     let server = resolve_server(file.server, dir)?;
     let log = resolve_log(file.log)?;
 
@@ -81,6 +87,7 @@ pub(crate) fn settings(file: FileConfig, dir: &Path) -> anyhow::Result<Settings>
         http,
         grpc,
         observability,
+        otel,
         server,
         log,
     })
@@ -169,6 +176,16 @@ mod tests {
                 error: Some("unknown field `path`"),
             },
             Case {
+                name: "empty otel table",
+                toml: "[http.pool]\nentrypoint = \"a.php\"\n[otel]\n",
+                error: None,
+            },
+            Case {
+                name: "unknown key in the otel table",
+                toml: "[http.pool]\nentrypoint = \"a.php\"\n[otel]\nbogus = 1\n",
+                error: Some("unknown field `bogus`"),
+            },
+            Case {
                 name: "shipped example",
                 toml: include_str!("../examples/rapira.toml"),
                 error: None,
@@ -223,6 +240,10 @@ mod tests {
             Case {
                 name: "observability table only",
                 toml: "[observability]\nlisten = \"127.0.0.1:9180\"\n[observability.metrics]\n",
+            },
+            Case {
+                name: "otel table only",
+                toml: "[otel]\n",
             },
         ];
         for case in cases {

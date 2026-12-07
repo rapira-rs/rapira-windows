@@ -11,6 +11,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::server::graceful::GracefulShutdown;
 use rapira_net::{PreparedListener, Serve};
+use rapira_otel::SpanSink;
 use rapira_sapi::pool::Pool;
 use tokio::sync::watch;
 
@@ -43,6 +44,7 @@ impl Server {
         self,
         pools: Arc<[Arc<Pool>]>,
         build: Build,
+        otel_sink: Option<Arc<SpanSink>>,
         stop: watch::Receiver<bool>,
         drain_grace: Duration,
     ) -> Result<()> {
@@ -59,6 +61,7 @@ impl Server {
                 routes: Arc::new(Routes {
                     pools,
                     build,
+                    otel_sink,
                     metrics: self.metrics,
                     probes: self.probes,
                 }),
@@ -83,6 +86,7 @@ impl Server {
 struct Routes {
     pools: Arc<[Arc<Pool>]>,
     build: Build,
+    otel_sink: Option<Arc<SpanSink>>,
     metrics: bool,
     probes: bool,
 }
@@ -129,10 +133,11 @@ fn respond(routes: &Routes, req: &Request<Incoming>) -> Response<String> {
                 .iter()
                 .map(|pool| stats::pool_stats(&pool.snapshot()))
                 .collect();
+            let otel_dropped = routes.otel_sink.as_deref().map(SpanSink::dropped);
             reply(
                 StatusCode::OK,
                 text::CONTENT_TYPE,
-                text::render(&pools, &routes.build),
+                text::render(&pools, &routes.build, otel_dropped),
             )
         }
         (&Method::GET, "/livez") if routes.probes => {

@@ -3,7 +3,7 @@
 // Rust entrypoints. rapira_rs_receive and rapira_rs_try_receive leave an exception pending when they return false for errors.
 extern void rapira_rs_log_call(zend_string *message, zend_object *level,
                                HashTable *context);
-extern bool rapira_rs_receive(int64_t timeout_us, zval *rv);
+extern bool rapira_rs_receive(int64_t timeout_us, zval *rv, bool *timed_out);
 extern bool rapira_rs_try_receive(zval *rv);
 extern void rapira_rs_dispatcher_counts(zend_long *pending, zend_long *active);
 extern bool rapira_rs_held_is_finalized(const rapira_held *held);
@@ -25,10 +25,6 @@ void rapira_set_dispatcher(int mode, const rapira_plugin *plugin,
 }
 
 int rapira_current_mode(void) { return rapira_mode; }
-
-const rapira_plugin *rapira_current_plugin(void) {
-    return rapira_plugin_current;
-}
 
 // Memoized plugin Dispatcher for the current request cycle; RSHUTDOWN releases it.
 ZEND_TLS zval rapira_dispatcher_memo;
@@ -187,6 +183,10 @@ ZEND_FUNCTION(Rapira_get_objects) {
     // Look up WeakMap via EG(class_table) because PHP does not export its class entry.
     object_init_ex(return_value, zend_hash_str_find_ptr(EG(class_table),
                                                         ZEND_STRL("weakmap")));
+    if (names != 0 && zend_hash_num_elements(&wanted) == 0) {
+        zend_hash_destroy(&wanted);
+        return;
+    }
     zend_object *map = Z_OBJ_P(return_value);
     zval null;
     ZVAL_NULL(&null);
@@ -237,13 +237,27 @@ ZEND_FUNCTION(rapira_sapi_receive) {
         zend_argument_value_error(1, "must be greater than or equal to -1");
         RETURN_THROWS();
     }
-    RAPIRA_RETURN_THROWS_UNLESS(
-        rapira_rs_receive((int64_t)timeout, return_value), "receive");
+    if (rapira_timed_out()) {
+        zend_timeout();
+    }
+    bool timed_out = false;
+    bool ok = rapira_rs_receive((int64_t)timeout, return_value, &timed_out);
+    if (timed_out || rapira_timed_out()) {
+        zend_timeout();
+    }
+    RAPIRA_RETURN_THROWS_UNLESS(ok, "receive");
 }
 
 ZEND_FUNCTION(rapira_sapi_try_receive) {
     ZEND_PARSE_PARAMETERS_NONE();
-    if (!rapira_rs_try_receive(return_value)) {
+    if (rapira_timed_out()) {
+        zend_timeout();
+    }
+    bool ok = rapira_rs_try_receive(return_value);
+    if (rapira_timed_out()) {
+        zend_timeout();
+    }
+    if (!ok) {
         if (EG(exception)) {
             RETURN_THROWS();
         }

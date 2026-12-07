@@ -7,10 +7,6 @@
     "url": "https://codeload.github.com/winlibs/openssl/tar.gz/5cc37af43ae0abd60363013536b678be5b54fb70",
     "sha256": "28657481d983dafd34571b2ad252e4dae8f7c660adc7301eaf6ae526e780a963"
   },
-  "libonig": {
-    "url": "https://codeload.github.com/winlibs/oniguruma/tar.gz/fceeeffdb609661ffaea9be4075c6ff4d6696611",
-    "sha256": "064ef4fe0f63b466f7cd90276f5375f0315ec14450e91139540f27cc2cad9f04"
-  },
   "libsodium": {
     "url": "https://codeload.github.com/winlibs/libsodium/tar.gz/1777bbc853d2aeb124e7b842a11b916193db7bdf",
     "sha256": "bf705a4170bab83fae69c06a374ecf6c2aeda6300f7bcd16aaa988092d8b090f"

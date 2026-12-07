@@ -12,12 +12,14 @@ use connectrpc::{
     MethodDescriptor, MethodKind, Payload, Protocol, RequestContext, Response, http,
 };
 use futures_util::stream;
+use rapira_otel::opentelemetry_sdk::trace::SdkTracer;
 use rapira_sapi::work::{Intake, Unit, now_unix_f64};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout_at;
 
 use crate::call::{Call, CallState, Deadline, Part, Reply, StreamReply, expired};
-use crate::schema::{Method, Schema};
+use crate::otel::{GrpcSpan, ServerEndpoint};
+use crate::schema::{Method, Route, Schema};
 
 /// Counts one call in flight until it drops, also when the client leaves first.
 pub(crate) struct InFlight(Arc<AtomicUsize>);
@@ -42,6 +44,8 @@ pub(crate) struct PhpDispatcher {
     pub(crate) intake: Intake,
     /// The calls in flight that the drain counts (serve.rs).
     pub(crate) inflight: Arc<AtomicUsize>,
+    pub(crate) tracer: Option<SdkTracer>,
+    pub(crate) server_addr: Option<ServerEndpoint>,
 }
 
 impl Dispatcher for PhpDispatcher {
@@ -58,10 +62,9 @@ impl Dispatcher for PhpDispatcher {
         request: Payload,
         format: CodecFormat,
     ) -> UnaryResult {
-        let schema = Arc::clone(&self.schema);
-        let intake = self.intake.clone();
-        let path: Arc<str> = Arc::from(path);
-        Box::pin(async move { unary(&schema, &intake, path, ctx, request, format).await })
+        let this = self.clone();
+        let route = self.schema.route(path).expect("lookup found the route");
+        Box::pin(async move { this.unary(route, ctx, request, format).await })
     }
 
     fn call_server_streaming(
@@ -71,13 +74,9 @@ impl Dispatcher for PhpDispatcher {
         request: Bytes,
         format: CodecFormat,
     ) -> StreamingResult {
-        let schema = Arc::clone(&self.schema);
-        let intake = self.intake.clone();
-        let inflight = Arc::clone(&self.inflight);
-        let path: Arc<str> = Arc::from(path);
-        Box::pin(server_streaming(
-            schema, intake, inflight, path, ctx, request, format,
-        ))
+        let this = self.clone();
+        let route = self.schema.route(path).expect("lookup found the route");
+        Box::pin(this.server_streaming(route, ctx, request, format))
     }
 
     fn call_client_streaming(
@@ -180,15 +179,101 @@ fn missing_reply(path: &str, until: Option<Instant>) -> ConnectError {
     ConnectError::internal("internal error")
 }
 
-async fn unary(
+impl PhpDispatcher {
+    async fn unary(
+        self,
+        route: Route,
+        mut ctx: RequestContext,
+        request: Payload,
+        format: CodecFormat,
+    ) -> Result<EncodedResponse, ConnectError> {
+        let span = GrpcSpan::start(
+            self.tracer.as_ref(),
+            &route.path,
+            &mut ctx,
+            self.server_addr.as_ref(),
+        );
+        let res = unary_inner(
+            &self.schema,
+            &self.intake,
+            route.method,
+            route.path,
+            ctx,
+            request,
+            format,
+        )
+        .await;
+        if let Some(span) = span {
+            match &res {
+                Ok(_) => span.finish_ok(),
+                Err(err) => span.finish_err(err),
+            }
+        }
+        res
+    }
+
+    async fn server_streaming(
+        self,
+        route: Route,
+        mut ctx: RequestContext,
+        request: Bytes,
+        format: CodecFormat,
+    ) -> Result<Response<EncodedStream>, ConnectError> {
+        let span = GrpcSpan::start(
+            self.tracer.as_ref(),
+            &route.path,
+            &mut ctx,
+            self.server_addr.as_ref(),
+        );
+        match server_streaming_head(
+            &self.schema,
+            &self.intake,
+            route.method,
+            &route.path,
+            &mut ctx,
+            request,
+            format,
+        )
+        .await
+        {
+            Ok(head) => {
+                let body = Body {
+                    parts: head.parts,
+                    until: head.until,
+                    schema: self.schema,
+                    method: route.method,
+                    path: route.path,
+                    format,
+                    span,
+                    _counted: InFlight::start(&self.inflight),
+                };
+                let mut response = Response::stream(stream::try_unfold(body, Body::next));
+                response.headers = head.headers;
+                response.trailers = head.trailers;
+                if head.plain_reply {
+                    response.compress = Some(false);
+                }
+                Ok(response)
+            }
+            Err(err) => {
+                if let Some(span) = span {
+                    span.finish_err(&err);
+                }
+                Err(err)
+            }
+        }
+    }
+}
+
+async fn unary_inner(
     schema: &Schema,
     intake: &Intake,
+    method: Method,
     path: Arc<str>,
     mut ctx: RequestContext,
     request: Payload,
     format: CodecFormat,
 ) -> Result<EncodedResponse, ConnectError> {
-    let method = *schema.method(&path).expect("lookup found the route");
     // connectrpc gives a Connect unary request to this handler for a method of each kind.
     if method.kind != MethodKind::Unary {
         return Err(ConnectError::unimplemented(format!(
@@ -243,25 +328,25 @@ async fn unary(
     Ok(response)
 }
 
-async fn server_streaming(
-    schema: Arc<Schema>,
-    intake: Intake,
-    inflight: Arc<AtomicUsize>,
-    path: Arc<str>,
-    mut ctx: RequestContext,
+struct PreparedStreamHead {
+    headers: http::HeaderMap,
+    trailers: http::HeaderMap,
+    plain_reply: bool,
+    parts: mpsc::Receiver<Part>,
+    until: Option<Instant>,
+}
+
+async fn server_streaming_head(
+    schema: &Schema,
+    intake: &Intake,
+    method: Method,
+    path: &Arc<str>,
+    ctx: &mut RequestContext,
     request: Bytes,
     format: CodecFormat,
-) -> Result<Response<EncodedStream>, ConnectError> {
-    let method = *schema.method(&path).expect("lookup found the route");
-    let plain_reply = plain_reply(&ctx);
-    let call = call(
-        &schema,
-        method,
-        Arc::clone(&path),
-        &mut ctx,
-        request,
-        format,
-    )?;
+) -> Result<PreparedStreamHead, ConnectError> {
+    let plain_reply = plain_reply(ctx);
+    let call = call(schema, method, Arc::clone(path), ctx, request, format)?;
     let until = call.until();
     let bytes = call.message.len();
     let (head_tx, head) = oneshot::channel();
@@ -278,24 +363,15 @@ async fn server_streaming(
         Ok(Ok(head)) => head,
         // fail() before the first yield
         Ok(Err(err)) => return Err(err),
-        Err(_) => return Err(missing_reply(&path, until)),
+        Err(_) => return Err(missing_reply(path, until)),
     };
-    let body = Body {
+    Ok(PreparedStreamHead {
+        headers: head.headers,
+        trailers: head.trailers,
+        plain_reply,
         parts,
         until,
-        schema,
-        method,
-        path,
-        format,
-        _counted: InFlight::start(&inflight),
-    };
-    let mut response = Response::stream(stream::try_unfold(body, Body::next));
-    response.headers = head.headers;
-    response.trailers = head.trailers;
-    if plain_reply {
-        response.compress = Some(false);
-    }
-    Ok(response)
+    })
 }
 
 /// The body of a streaming response after its head. It holds the parts that PHP sends. Its drop closes the call for PHP.
@@ -307,30 +383,62 @@ struct Body {
     method: Method,
     path: Arc<str>,
     format: CodecFormat,
+    span: Option<GrpcSpan>,
     /// The handler returns at the head, so the body keeps the call in the count of the drain until the stream ends.
     _counted: InFlight,
 }
 
 impl Body {
+    fn finish_span_err(&mut self, err: &ConnectError) {
+        if let Some(span) = self.span.take() {
+            span.finish_err(err);
+        }
+    }
+
     /// Returns one message of the response stream, with the body for the next step. Returns None when PHP ended the stream with success. An error ends the stream and drops the body.
     async fn next(mut self) -> Result<Option<(EncodedBody, Self)>, ConnectError> {
         let part = match self.until {
             None => self.parts.recv().await,
             // timeout_at polls recv first, so this check ends the stream at the deadline even when the generator always has a message ready.
-            Some(until) if Instant::now() >= until => return Err(deadline()),
+            Some(until) if Instant::now() >= until => {
+                let err = deadline();
+                self.finish_span_err(&err);
+                return Err(err);
+            }
             Some(until) => match timeout_at(until.into(), self.parts.recv()).await {
                 Ok(part) => part,
-                Err(_) => return Err(deadline()),
+                Err(_) => {
+                    let err = deadline();
+                    self.finish_span_err(&err);
+                    return Err(err);
+                }
             },
         };
         match part {
             Some(Part::Message(message)) => {
-                let message = encode(&self.schema, self.method, &self.path, self.format, message)?;
-                Ok(Some((EncodedBody::from(message), self)))
+                match encode(&self.schema, self.method, &self.path, self.format, message) {
+                    Ok(message) => Ok(Some((EncodedBody::from(message), self))),
+                    Err(err) => {
+                        self.finish_span_err(&err);
+                        Err(err)
+                    }
+                }
             }
-            Some(Part::End) => Ok(None),
-            Some(Part::Fail(err)) => Err(err),
-            None => Err(missing_reply(&self.path, self.until)),
+            Some(Part::End) => {
+                if let Some(span) = self.span.take() {
+                    span.finish_ok();
+                }
+                Ok(None)
+            }
+            Some(Part::Fail(err)) => {
+                self.finish_span_err(&err);
+                Err(err)
+            }
+            None => {
+                let err = missing_reply(&self.path, self.until);
+                self.finish_span_err(&err);
+                Err(err)
+            }
         }
     }
 }

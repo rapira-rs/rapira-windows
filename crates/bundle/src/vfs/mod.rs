@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
 
-use crate::archive::{Bundle, EntryKind, bundle_identity_hash};
+use crate::archive::{Bundle, EntryKind};
 
 pub use glob::{
     GLOB_BRACE, GLOB_MARK, GLOB_NOCHECK, GLOB_NOESCAPE, GLOB_NOSORT, GLOB_ONLYDIR, GlobLookup,
@@ -100,14 +100,16 @@ fn dir_node(mode: u32, mtime: u64, ino: u64) -> VfsNode {
 impl Vfs {
     /// Builds an indexed in-memory VFS from a decoded `Bundle`.
     pub fn from_bundle(bundle: Bundle) -> Self {
-        let Bundle { manifest, payload } = bundle;
+        let Bundle {
+            manifest,
+            manifest_sha256: bundle_id,
+            payload,
+        } = bundle;
         let config_path = format!("{MOUNT_ROOT}/{}", manifest.config);
         let php_ini_path = manifest
             .php_ini
             .as_ref()
             .map(|p| format!("{MOUNT_ROOT}/{p}"));
-        let bundle_id =
-            bundle_identity_hash(&manifest).unwrap_or_else(|_| manifest.payload_sha256.clone());
 
         let mut nodes = HashMap::with_capacity(manifest.entries.len() + 1);
         let mut child_maps: HashMap<String, BTreeMap<String, (bool, bool)>> = HashMap::new();
@@ -247,22 +249,8 @@ impl Vfs {
         }
         let cwd_cow = cwd.map(normalize_slashes);
         let cwd_ref = cwd_cow.as_deref();
-        let target: Cow<'_, str> = match self.lookup(path, cwd_ref, true) {
-            VfsLookup::Found { canonical, .. } => Cow::Borrowed(canonical),
-            _ => match self.lookup(path, cwd_ref, false) {
-                VfsLookup::Found { canonical, .. } => Cow::Borrowed(canonical),
-                _ => {
-                    let Some(stripped) = strip_file_scheme(path) else {
-                        return false;
-                    };
-                    let is_unc = is_unc_or_device_raw(stripped);
-                    let norm = normalize_slashes(stripped);
-                    let Some(lex) = normalize_lexical(norm.as_ref(), cwd_ref, is_unc) else {
-                        return false;
-                    };
-                    Cow::Owned(lex)
-                }
-            },
+        let Some(target) = self.resolve_for_open_basedir(path, cwd_ref) else {
+            return false;
         };
         for entry in open_basedir.split(';').filter(|s| !s.is_empty()) {
             let (base, allow_subpath): (Cow<'_, str>, bool) = match self
@@ -301,6 +289,84 @@ impl Vfs {
             }
         }
         false
+    }
+
+    /// Resolves symlinks (including dangling targets) lexically before checking `open_basedir`.
+    fn resolve_for_open_basedir(&self, path: &str, cwd: Option<&str>) -> Option<Cow<'_, str>> {
+        match self.lookup(path, cwd, true) {
+            VfsLookup::Found { canonical, .. } => return Some(Cow::Borrowed(canonical)),
+            VfsLookup::Loop => return None,
+            VfsLookup::NotFound | VfsLookup::Outside => {}
+        }
+        let stripped = strip_file_scheme(path)?;
+        if stripped.is_empty() {
+            return None;
+        }
+        let is_unc = is_unc_or_device_raw(stripped);
+        let norm = normalize_slashes(stripped);
+        if is_unc || has_windows_host_prefix(norm.as_ref()) {
+            return normalize_lexical(norm.as_ref(), cwd, is_unc).map(Cow::Owned);
+        }
+        let full: Cow<'_, str> = if norm.starts_with('/') {
+            Cow::Borrowed(norm.as_ref())
+        } else {
+            let base = cwd.filter(|c| !c.is_empty())?;
+            if is_unc_or_device_raw(base) || has_windows_host_prefix(base) {
+                return normalize_lexical(norm.as_ref(), Some(base), is_unc_or_device_raw(base))
+                    .map(Cow::Owned);
+            }
+            if !base.starts_with('/') {
+                return None;
+            }
+            Cow::Owned(format!("{}/{}", base.trim_end_matches('/'), norm))
+        };
+
+        let mut pending: VecDeque<&str> = full.split('/').filter(|s| !s.is_empty()).collect();
+        let mut cur = String::with_capacity(full.len());
+        let mut symlinks_followed = 0usize;
+
+        while let Some(segment) = pending.pop_front() {
+            match segment {
+                "." => continue,
+                ".." => {
+                    if let Some(slash) = cur.rfind('/') {
+                        cur.truncate(slash);
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            let prev_len = cur.len();
+            cur.push('/');
+            cur.push_str(segment);
+            if cur.len() > MOUNT_ROOT.len()
+                && is_mount_path(&cur)
+                && let Some(node) = self.nodes.get(cur.as_str())
+            {
+                match node {
+                    VfsNode::Symlink { target, .. } => {
+                        symlinks_followed += 1;
+                        if symlinks_followed > MAX_SYMLINK_DEPTH {
+                            return None;
+                        }
+                        if target.starts_with('/') {
+                            cur.clear();
+                        } else {
+                            cur.truncate(prev_len);
+                        }
+                        for part in target.rsplit('/').filter(|s| !s.is_empty()) {
+                            pending.push_front(part);
+                        }
+                    }
+                    VfsNode::File { .. } if !pending.is_empty() => return None,
+                    _ => {}
+                }
+            }
+        }
+        if cur.is_empty() {
+            cur.push('/');
+        }
+        Some(Cow::Owned(cur))
     }
 
     /// Resolves `raw` component-by-component and follows symlinks before applying `..`.
@@ -873,6 +939,7 @@ pub(super) mod tests {
                 payload_size: payload.len() as u64,
                 entries,
             },
+            manifest_sha256: String::new(),
             payload: Bytes::from(payload),
         };
         Vfs::from_bundle(bundle)
@@ -1151,6 +1218,11 @@ pub(super) mod tests {
             Spec::Link("alias", "src"),
             Spec::Dir("secret"),
             Spec::Link("src/escape", "../secret/key.txt"),
+            Spec::Link("src/dangling_out", "../secret/missing.txt"),
+            Spec::Link("src/dangling_in", "missing.txt"),
+            Spec::Link("src/dangling_chain", "dangling_out"),
+            Spec::Link("src/loop_a", "loop_b"),
+            Spec::Link("src/loop_b", "loop_a"),
             Spec::File("secret/key.txt", b"secret"),
         ]);
 
@@ -1253,6 +1325,34 @@ pub(super) mod tests {
                 open_basedir: r"C:\Temp;/app/secret",
                 cwd: None,
                 want: true,
+            },
+            Case {
+                name: "dangling symlink targeting outside open_basedir is rejected",
+                raw: "/app/src/dangling_out",
+                open_basedir: "/app/src",
+                cwd: None,
+                want: false,
+            },
+            Case {
+                name: "chained dangling symlink targeting outside open_basedir is rejected",
+                raw: "/app/src/dangling_chain",
+                open_basedir: "/app/src",
+                cwd: None,
+                want: false,
+            },
+            Case {
+                name: "dangling symlink targeting inside open_basedir is allowed",
+                raw: "/app/src/dangling_in",
+                open_basedir: "/app/src",
+                cwd: None,
+                want: true,
+            },
+            Case {
+                name: "symlink cycle fails open_basedir",
+                raw: "/app/src/loop_a",
+                open_basedir: "/app/src",
+                cwd: None,
+                want: false,
             },
             Case {
                 name: "Windows host drive prefix matches case-insensitively with virtual cwd",

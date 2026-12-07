@@ -83,6 +83,7 @@ clangd reads the generated commands from the ignored `target/clangd` directory. 
 | `crates/net` | Prepared TCP listeners and `WSAEventSelect` accept loop |
 | `crates/http_middleware` | Push-based `Middleware` and `BodyEncoder` traits, `MiddlewareChain`, `RequestCtx`, and `ResponseHead` |
 | `crates/observability` | TCP metrics and readiness probes on a PHP-free thread |
+| `crates/otel` | OpenTelemetry tracing runtime, configuration, and PHP span normalization |
 | `crates/interceptors/auth` | gRPC bearer-token authentication with constant-time SHA-256 verification |
 | `crates/plugins/http` | HTTP/1.1 server, sharded `LocalSet` I/O, and `Rapira\Http` PHP API |
 | `crates/plugins/grpc` | Unary and server-streaming gRPC, gRPC-Web, Connect, and `Rapira\Grpc` PHP API |

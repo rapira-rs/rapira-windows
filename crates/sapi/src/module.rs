@@ -12,7 +12,6 @@ unsafe extern "C" fn ini_defaults(configuration_hash: *mut HashTable) {
     for (name, value) in [
         (c"display_errors", c"0"),
         (c"log_errors", c"1"),
-        (c"hard_timeout", c"0"),
         // Disable OPcache restart kill timeouts because resident app instances hold the shared memory lock.
         (c"opcache.force_restart_timeout", c"0"),
         (c"opcache.cache_id", cache_id.as_c_str()),

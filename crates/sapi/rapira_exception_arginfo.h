@@ -1,4 +1,4 @@
-/* This is a generated file, edit the .stub.php file instead.
+/* This is a generated file, edit rapira_exception.stub.php instead.
  * Stub hash: e42af5aaf5acd25345acdd874b96d61e64a35319 */
 
 static zend_class_entry *register_class_Rapira_Exception_RapiraThrowable(zend_class_entry *class_entry_Throwable)

@@ -13,6 +13,7 @@ Checks: >
   -readability-else-after-return,
   -readability-function-cognitive-complexity,
   -readability-identifier-length,
+  -readability-implicit-bool-conversion,
   -readability-magic-numbers,
   -readability-isolate-declaration,
   -readability-math-missing-parentheses,
@@ -22,3 +23,6 @@ Checks: >
 WarningsAsErrors: 'bugprone-*,cert-*,clang-analyzer-*,concurrency-*'
 HeaderFilterRegex: 'crates[\\/](sapi|plugins)[\\/].*\.h$'
 FormatStyle: file
+CheckOptions:
+  # Zend's emalloc expands ZEND_MM_PAGE_SIZE * ZEND_MM_FIRST_PAGE as int before size_t subtraction.
+  bugprone-implicit-widening-of-multiplication-result.IgnoreConstantIntExpr: true

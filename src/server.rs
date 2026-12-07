@@ -197,6 +197,17 @@ pub fn serve(settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<()> {
         rt_builder.worker_threads(1).thread_name("rapira-ctrl");
     }
     let rt = rt_builder.build().context("starting the IO runtime")?;
+    let otel = or_exit(
+        settings
+            .otel
+            .as_ref()
+            .map(|cfg| rapira_otel::Otel::start(cfg, rt.handle()))
+            .transpose()
+            .context("starting OpenTelemetry"),
+    );
+    if let Some(otel) = &otel {
+        engine.set_otel_sink(otel.sink());
+    }
     let (stop, _) = watch::channel(false);
     let grace = settings.server.drain_grace();
     let mut services = Vec::new();
@@ -217,9 +228,10 @@ pub fn serve(settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<()> {
     let mut tasks = JoinSet::new();
     for (plugin, intake) in services {
         let name = plugin.name();
+        let otel = otel.clone();
         let stop = stop.subscribe();
         tasks.spawn_on(
-            async move { (name, plugin.serve(intake, stop, grace).await) },
+            async move { (name, plugin.serve(intake, otel, stop, grace).await) },
             rt.handle(),
         );
     }
@@ -228,12 +240,13 @@ pub fn serve(settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<()> {
     rt.spawn(async move {
         while let Some(result) = tasks.join_next().await {
             let (name, result) = result.unwrap_or_else(|e| ("task", Err(e.into())));
-            service_end(name, result, &stopped, &plugins_wake);
+            service_end(&format!("plugin {name}"), result, &stopped, &plugins_wake);
         }
         let mut state = plugins_wake.0.lock().unwrap();
         state.plugins_done = true;
         plugins_wake.1.notify_one();
     });
+    let otel_sink = otel.as_ref().map(|o| o.sink());
     let obs = obs.map(|server| {
         let build = rapira_observability::Build {
             version: env!("CARGO_PKG_VERSION"),
@@ -247,7 +260,7 @@ pub fn serve(settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<()> {
                 .name("rapira-obs".into())
                 .spawn(move || {
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        server.serve(pools, build, stopped.clone(), grace)
+                        server.serve(pools, build, otel_sink, stopped.clone(), grace)
                     }))
                     .unwrap_or_else(|_| Err(anyhow::anyhow!("observability thread panicked")));
                     service_end("observability", result, &stopped, &obs_wake);
@@ -300,6 +313,12 @@ pub fn serve(settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<()> {
         thread.join().expect("observability caught its panic");
     }
     drop(engine);
+    if let Some(otel) = otel {
+        let left = deadline
+            .expect("Action::Finish only occurs after Action::BeginDrain sets deadline")
+            .saturating_duration_since(Instant::now());
+        otel.shutdown(left);
+    }
     rt.shutdown_background();
     ensure!(!failed, "a server listener stopped");
     Ok(())
@@ -308,7 +327,7 @@ pub fn serve(settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<()> {
 /// A listener failure wakes the main loop directly. During an operator stop, a cut drain still exits successfully.
 fn service_end(name: &str, result: Result<()>, stop: &watch::Receiver<bool>, wake: &Wake) {
     if let Err(e) = result {
-        error!(target: "rapira", "plugin {name}: {e:#}");
+        error!(target: "rapira", "{name}: {e:#}");
     }
     if !*stop.borrow() {
         let mut state = wake.0.lock().unwrap();

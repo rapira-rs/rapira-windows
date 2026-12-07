@@ -9,6 +9,7 @@ pub mod exchange;
 pub mod exit;
 mod log;
 mod module;
+mod otel;
 pub mod plugin;
 pub mod pool;
 pub mod queue;
@@ -50,6 +51,7 @@ unsafe extern "C" {
     // Disarm and re-arm the per-thread execution timer around parked receives (module.c).
     pub(crate) fn rapira_receive_untimed();
     pub(crate) fn rapira_receive_timed();
+    pub(crate) fn rapira_extend_timeout();
     // Construct a unit object in rv and return the address of its held field (rapira_dispatcher.c).
     pub(crate) fn rapira_unit_object(
         rv: *mut zval,

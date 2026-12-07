@@ -20,6 +20,7 @@ use connectrpc_health::Status;
 use http_body::{Body, Frame, SizeHint};
 use hyper::body::Incoming;
 use rapira_net::{Connections, Serve};
+use rapira_otel::Otel;
 use rapira_sapi::work::Intake;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Notify, watch};
@@ -28,6 +29,7 @@ use tower::Service as _;
 
 use crate::Server;
 use crate::dispatch::{InFlight, PhpDispatcher};
+use crate::otel::ServerEndpoint;
 
 /// Maximum decoded message size (4 MiB). Framed protocols add a 5-byte envelope on the wire.
 const MAX_MESSAGE_SIZE: usize = 4 * 1024 * 1024;
@@ -254,6 +256,7 @@ fn status_in_trailers(headers: &mut http::HeaderMap) {
 pub(crate) async fn serve(
     server: Server,
     intake: Intake,
+    otel: Option<Arc<Otel>>,
     stop: watch::Receiver<bool>,
     drain_grace: Duration,
 ) -> Result<()> {
@@ -262,6 +265,8 @@ pub(crate) async fn serve(
         schema: server.schema,
         intake,
         inflight: Arc::clone(&inflight),
+        tracer: otel.as_deref().map(Otel::tracer),
+        server_addr: Some(ServerEndpoint::from_addr(*server.listener.addr())),
     };
     // The plugin routes come first, so a configured service cannot hide health or reflection.
     let mut service = ConnectRpcService::new(Chain(server.router, dispatcher))
@@ -314,6 +319,8 @@ mod tests {
             schema,
             intake,
             inflight: Arc::clone(&inflight),
+            tracer: None,
+            server_addr: None,
         };
         let service = ConnectRpcService::new(Chain(Router::new(), dispatcher));
         let (health_tx, health_rx) = watch::channel(Status::Serving);
