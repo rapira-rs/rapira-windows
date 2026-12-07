@@ -345,7 +345,6 @@ fn a_missing_tokens_file_fails_the_boot() {
     let Exited { status, log } = Spawn::grpc(fixture("grpc/wire-worker.php"))
         .grpc_extra(&auth(&tokens))
         .boot_failure();
-    let _ = std::fs::remove_dir_all(dir);
     assert_eq!(status.code(), Some(1), "{log}");
     assert!(log.contains("reading grpc.auth.tokens_file"), "{log}");
 }

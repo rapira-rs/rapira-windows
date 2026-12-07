@@ -8,7 +8,7 @@ use tests::grpc::{
     Conn, ECHO_PATH, ERROR_INFO, Fields, Response, Wire, envelope, fields, status_bytes,
     status_details,
 };
-use tests::{fixture, server_log};
+use tests::{fixture, poll, server_log};
 
 use crate::harness::{Server, Spawn, listen, logged_remote, stop};
 
@@ -41,22 +41,15 @@ async fn call(listen: SocketAddr, message: Vec<u8>, headers: Fields) -> Response
 
 /// Polls the log of `srv` for 10 s until it holds `n` `dispatcher` app records; returns their contexts.
 fn dispatcher_records(srv: &Server, n: usize) -> Vec<Value> {
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        let records: Vec<Value> = server_log::app_contexts(&srv.log_file(), "dispatcher")
+    let mut last = Vec::new();
+    poll(Duration::from_secs(10), || {
+        last = server_log::app_contexts(&srv.log_file(), "dispatcher")
             .iter()
             .map(|c| serde_json::from_str(c).expect("a dispatcher record holds JSON"))
             .collect();
-        if records.len() >= n {
-            return records;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "{} of {n} dispatcher records within 10s",
-            records.len()
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+        (last.len() >= n).then(|| last.clone())
+    })
+    .unwrap_or_else(|| panic!("{} of {n} dispatcher records within 10s", last.len()))
 }
 
 /// Expected values: GrpcDispatcher.php and echo.proto.
@@ -304,14 +297,14 @@ const OUTCOME_CASES: &[OutcomeCase] = &[
         }),
     },
     OutcomeCase {
-        name: "receive while a call is open",
+        name: "receive(0) while a call is open times out",
         steps: &[Step {
             message: "busy",
             want: Want::Ok("busy"),
         }],
         log: Some(AppResult {
             message: "busy",
-            text: "this worker holds one unit at a time, and its call is unfinalized",
+            text: "Rapira\\Exception\\TimeoutException",
         }),
     },
     OutcomeCase {
@@ -330,7 +323,7 @@ const OUTCOME_CASES: &[OutcomeCase] = &[
         }],
         log: Some(AppResult {
             message: "keep-md",
-            text: "this worker holds one unit at a time, and its call is unfinalized",
+            text: "active=1",
         }),
     },
     OutcomeCase {

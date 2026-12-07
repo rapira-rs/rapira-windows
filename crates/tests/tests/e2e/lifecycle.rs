@@ -402,7 +402,6 @@ fn an_unreadable_entrypoint_refuses_to_boot() {
     let Exited { status, log } =
         Spawn::http_entrypoint(Mode::Dispatcher, &script.display().to_string()).boot_failure();
     drop(lock);
-    let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(status.code(), Some(1), "\n{log}");
     assert!(log.contains("http.pool.entrypoint"), "\n{log}");
     assert!(log.contains("is not readable"), "\n{log}");

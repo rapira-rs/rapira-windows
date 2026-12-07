@@ -100,13 +100,20 @@ workers = 1
     )
     .unwrap();
     if !try_symlink_file("asset.txt", app.join("public/in-root.css")) {
-        let _ = fs::remove_dir_all(&work);
         return;
     }
     assert!(try_symlink_file("../.env", app.join("public/escape.css")));
     assert!(try_symlink_file(
         "sub/secret.php",
         app.join("public/php-link.css")
+    ));
+    assert!(try_symlink_file(
+        "../config/missing",
+        app.join("public/dangling-out")
+    ));
+    assert!(try_symlink_file(
+        "sub/missing",
+        app.join("public/dangling-in")
     ));
     fs::write(app.join("downloads/report.bin"), "0123456789abcdef").unwrap();
     assert!(try_symlink_file(
@@ -160,7 +167,6 @@ workers = 1
             stderr.contains("in-memory VFS requires PHP 8.5 or later"),
             "unexpected stderr on PHP 8.4: {stderr:?}"
         );
-        let _ = fs::remove_dir_all(&work);
         return;
     }
 
@@ -379,6 +385,18 @@ workers = 1
     assert_eq!(obd["allowed_glob_iter"], 1, "{obd}");
     assert_eq!(obd["blocked_readlink"], true, "{obd}");
     assert_eq!(obd["blocked_spl_realpath"], true, "{obd}");
+    assert_eq!(obd["dangling_out_readlink"], true, "{obd}");
+    assert_eq!(obd["dangling_out_lstat"], true, "{obd}");
+    assert_eq!(obd["dangling_out_is_link"], true, "{obd}");
+    assert_eq!(obd["dangling_out_filetype"], true, "{obd}");
+    assert_eq!(obd["dangling_out_stat"], true, "{obd}");
+    assert_eq!(obd["dangling_in_readlink"], "sub/missing", "{obd}");
+    assert_eq!(obd["dangling_in_is_link"], true, "{obd}");
+    assert_eq!(obd["dangling_in_filetype"], "link", "{obd}");
+    assert_eq!(obd["dangling_in_lstat"], true, "{obd}");
+    assert_eq!(obd["dangling_in_stat"], true, "{obd}");
+    assert_eq!(obd["missing_fopen_obd"], true, "{obd}");
+    assert_eq!(obd["missing_opendir_obd"], true, "{obd}");
     assert_eq!(obd["blocked_host_file"], true, "{obd}");
     assert_eq!(obd["blocked_host_drive_app"], true, "{obd}");
     assert_eq!(obd["blocked_spl_is_readable"], true, "{obd}");
@@ -403,8 +421,6 @@ workers = 1
     assert_eq!(dot_obd["dot_set"], true, "{dot_obd}");
     assert_eq!(dot_obd["dot_leaked"], false, "{dot_obd}");
     srv_dot.stop();
-    drop(srv_dot);
-    let _ = fs::remove_dir_all(&work);
 }
 
 #[test]
@@ -443,7 +459,7 @@ fn packed_binary_extract_dir_flag_and_env_are_idempotent() {
 
     let extract_dir = work.join("extracted");
     let expected_parent = canonical_path(&work)
-        .unwrap_or_else(|_| work.clone())
+        .unwrap_or_else(|_| work.to_path_buf())
         .join("extracted");
     let phprc_dir = work.join("phprc");
     fs::create_dir_all(&phprc_dir).unwrap();
@@ -540,8 +556,6 @@ fn packed_binary_extract_dir_flag_and_env_are_idempotent() {
     assert_ne!(Some(&dir_v2), first_dir.as_ref());
     assert_eq!(v2["has_old_file"], false);
     srv_v2.stop();
-    drop(srv_v2);
-    let _ = fs::remove_dir_all(&work);
 }
 
 #[tokio::test]
@@ -628,8 +642,6 @@ workers = 1
     assert_eq!(ok.body.as_ref(), HI, "{ok:?}");
 
     let _srv = stop(srv).await;
-    drop(_srv);
-    let _ = fs::remove_dir_all(&work);
 }
 
 #[test]
@@ -787,8 +799,6 @@ fn pack_cli_rejects_invalid_inputs_and_repacking() {
             case.want_err
         );
     }
-
-    let _ = fs::remove_dir_all(&work);
 }
 
 #[test]
@@ -835,6 +845,4 @@ fn pack_supports_nested_config_under_subdirectory() {
     assert_eq!(status, 200, "{}", diagnostics(&srv));
     assert_eq!(body, b"method=GET body=");
     srv.stop();
-    drop(srv);
-    let _ = fs::remove_dir_all(&work);
 }

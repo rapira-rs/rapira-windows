@@ -271,7 +271,6 @@ fn socket_wait_under_static_load_keeps_the_worker() -> anyhow::Result<()> {
     wait_serving(&srv, "http", 1);
     wait_handled(&srv, "http", 1, 1);
     wait_restarts(&srv, "http", 1);
-    let _ = std::fs::remove_dir_all(&root);
     Ok(())
 }
 

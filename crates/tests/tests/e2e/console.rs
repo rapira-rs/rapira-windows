@@ -65,7 +65,6 @@ pub fn prepare() {
             let _ = child.kill();
             let _ = child.wait();
         }
-        let _ = std::fs::remove_dir_all(dir);
         result.expect("console delivery preflight");
     });
 }
