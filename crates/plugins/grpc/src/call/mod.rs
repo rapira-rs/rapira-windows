@@ -1,4 +1,4 @@
-//! Pure Rust gRPC call state machine, metadata codec, and `ErrorDetail` normalization.
+//! gRPC call state, response writes, metadata and `ErrorDetail` normalization.
 
 #[cfg(test)]
 mod tests;
@@ -16,7 +16,8 @@ use bytes::Bytes;
 use connectrpc::http::header::{HeaderMap, HeaderName, HeaderValue};
 use connectrpc::{ConnectError, ErrorDetail, Protocol};
 use rapira_sapi::pool::{Event, record};
-use rapira_sapi::work::BudgetLease;
+use rapira_sapi::stream;
+use rapira_sapi::work::{BudgetLease, Held};
 use tokio::sync::{mpsc, oneshot};
 
 #[derive(Clone, Copy)]
@@ -153,6 +154,44 @@ pub fn context_metadata(headers: &HeaderMap) -> Vec<MetadataField> {
     out
 }
 
+/// Validates a response metadata field name and text value before mutating call state.
+/// Returns the lower-case header name.
+pub fn validate_response_field(
+    binary: bool,
+    name: &[u8],
+    value: &[u8],
+) -> Result<HeaderName, &'static CStr> {
+    let Ok(name) = HeaderName::from_bytes(name) else {
+        return Err(c"the metadata name is not a valid header name");
+    };
+    // The Header-Name rule. See https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-HTTP2.md#requests
+    if !name
+        .as_str()
+        .bytes()
+        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'z' | b'_' | b'-' | b'.'))
+    {
+        return Err(c"a metadata name must use only 0-9 a-z _ - .");
+    }
+    if reserved(name.as_str()) {
+        return Err(c"the metadata name is reserved for the transport");
+    }
+    match (binary, is_binary(name.as_str().as_bytes())) {
+        (false, true) => {
+            return Err(
+                c"a metadata name with the -bin suffix takes binary values: use addBinaryHeader() or addBinaryTrailer()",
+            );
+        }
+        (true, false) => {
+            return Err(c"a binary metadata name must have the -bin suffix");
+        }
+        _ => {}
+    }
+    if !binary && !printable(value) {
+        return Err(c"a text metadata value must be printable ASCII");
+    }
+    Ok(name)
+}
+
 /// Response metadata in wire form. `-bin` values are base64 without padding, because implementations "should emit un-padded values" (PROTOCOL-HTTP2 Requests).
 /// A text value loses its edge spaces. An HTTP/2 field value "MUST NOT start or end with an ASCII whitespace character" (https://www.rfc-editor.org/rfc/rfc9113#section-8.2.1), and for gRPC "it may be stripped" (PROTOCOL-HTTP2 Requests).
 pub(crate) fn wire(fields: &[MetadataField]) -> HeaderMap {
@@ -221,7 +260,7 @@ impl StreamReply {
     }
 }
 
-/// Outcome returned by pure `CallState` operations. The PHP FFI adapter throws the corresponding exception after dropping owned state.
+/// The PHP adapter throws the corresponding exception after it drops the owned state.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Verb {
     Ok,
@@ -357,36 +396,11 @@ impl CallState {
 
     /// Validates one response metadata entry, then adds it to its half. Checks the entry before call state so a bad entry gives `ValueError` on a finalized call too.
     pub(crate) fn add(&mut self, trailer: bool, binary: bool, name: &[u8], value: &[u8]) -> Verb {
-        let Ok(name) = HeaderName::from_bytes(name) else {
-            return Verb::BadField(c"the metadata name is not a valid header name");
+        let name = match validate_response_field(binary, name, value) {
+            Ok(name) => name,
+            Err(error) => return Verb::BadField(error),
         };
-        // The Header-Name rule. See https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-HTTP2.md#requests
-        if !name
-            .as_str()
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'z' | b'_' | b'-' | b'.'))
-        {
-            return Verb::BadField(c"a metadata name must use only 0-9 a-z _ - .");
-        }
-        if reserved(name.as_str()) {
-            return Verb::BadField(c"the metadata name is reserved for the transport");
-        }
-        match (binary, is_binary(name.as_str().as_bytes())) {
-            (false, true) => {
-                return Verb::BadField(
-                    c"a metadata name with the -bin suffix takes binary values: use addBinaryHeader() or addBinaryTrailer()",
-                );
-            }
-            (true, false) => {
-                return Verb::BadField(c"a binary metadata name must have the -bin suffix");
-            }
-            _ => {}
-        }
-        if !binary && !printable(value) {
-            return Verb::BadField(c"a text metadata value must be printable ASCII");
-        }
-        // A call that the plugin closed keeps the entry, and finish() gives WorkDiscardedException.
-        if self.settled() {
+        if self.is_finalized() {
             return Verb::Finalized;
         }
         // The first yield of a streaming response sent the headers. It also fixed the trailers of a stream that ends with success; fail() sends a later trailer.
@@ -425,11 +439,9 @@ impl CallState {
     }
 
     /// Sends the one outcome of the call, with both metadata halves in wire form. On a streaming response the outcome is a status: before the head it goes out with both halves; after the head it ends the stream with every trailer.
-    pub(crate) fn finish(
-        &mut self,
-        result: Result<&[u8], ConnectError>,
-        send_part: impl FnOnce(&mpsc::Sender<Part>, Part, Option<Instant>) -> bool,
-    ) -> Verb {
+    /// # Safety
+    /// For a stream, the calling thread must run an active PHP request.
+    pub(crate) unsafe fn finish(&mut self, result: Result<&[u8], ConnectError>) -> Verb {
         if self.cancelled() {
             self.discard();
             return Verb::Discarded;
@@ -454,11 +466,14 @@ impl CallState {
                         .with_headers(wire(&self.headers))
                         .with_trailers(trailers)))
                     .is_ok(),
-                None => send_part(
-                    &out.parts,
-                    Part::Fail(err.with_trailers(trailers)),
-                    self.req.until(),
-                ),
+                // SAFETY: The caller runs the streaming PHP request.
+                None => unsafe {
+                    stream::send(
+                        &out.parts,
+                        Part::Fail(err.with_trailers(trailers)),
+                        self.req.until(),
+                    )
+                },
             },
             (Reply::Stream(_), Ok(_)) => unreachable!("only UnaryCall has respond(string)"),
         };
@@ -484,11 +499,9 @@ impl CallState {
     }
 
     /// Sends one message of a streaming response. The first message commits the head before it. Returns false when the message has no destination and discards the call.
-    pub(crate) fn send(
-        &mut self,
-        message: &[u8],
-        send_part: impl FnOnce(&mpsc::Sender<Part>, Part, Option<Instant>) -> bool,
-    ) -> bool {
+    /// # Safety
+    /// The calling thread must run an active PHP request.
+    pub(crate) unsafe fn send(&mut self, message: &[u8]) -> bool {
         if self.cancelled() {
             self.discard();
             return false;
@@ -497,12 +510,15 @@ impl CallState {
         let Some(Reply::Stream(out)) = self.reply.as_mut() else {
             return false;
         };
+        // SAFETY: The caller runs the streaming PHP request.
         let sent = commit(out, &self.headers, &self.trailers)
-            && send_part(
-                &out.parts,
-                Part::Message(Bytes::copy_from_slice(message)),
-                self.req.until(),
-            );
+            && unsafe {
+                stream::send(
+                    &out.parts,
+                    Part::Message(Bytes::copy_from_slice(message)),
+                    self.req.until(),
+                )
+            };
         if !sent {
             self.discard();
             return false;
@@ -511,10 +527,9 @@ impl CallState {
     }
 
     /// After the generator ends, sends the head of a stream with no message, then the end of the stream.
-    pub(crate) fn end(
-        &mut self,
-        send_part: impl FnOnce(&mpsc::Sender<Part>, Part, Option<Instant>) -> bool,
-    ) {
+    /// # Safety
+    /// The calling thread must run an active PHP request.
+    pub(crate) unsafe fn end(&mut self) {
         self.streaming = false;
         if self.cancelled() {
             self.discard();
@@ -524,8 +539,9 @@ impl CallState {
         let Some(Reply::Stream(mut out)) = self.reply.take() else {
             return;
         };
+        // SAFETY: The caller runs the streaming PHP request.
         let sent = commit(&mut out, &self.headers, &self.trailers)
-            && send_part(&out.parts, Part::End, self.req.until());
+            && unsafe { stream::send(&out.parts, Part::End, self.req.until()) };
         if out.late_trailer {
             tracing::debug!(
                 target: "grpc",
