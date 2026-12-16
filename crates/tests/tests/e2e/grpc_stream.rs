@@ -4,13 +4,17 @@ use std::time::Duration;
 
 use http::Method;
 use http_body_util::BodyExt;
+use opentelemetry_proto::tonic::common::v1::any_value::Value as ProtoValue;
 use serde_json::{Value, json};
-use tests::grpc::{Conn, Envelope, Fields, WATCH_PATH, Wire, envelope, envelopes, web_trailers};
+use tests::grpc::{
+    Conn, Envelope, Fields, WATCH_PATH, Wire, echo, envelope, envelopes, web_trailers,
+};
 use tests::{fixture, poll, server_log};
 
 use crate::harness::{
     Server, Spawn, exited, listen, plugin_error, send_ctrl_break, stop, wait_recycled,
 };
+use crate::otel_collector::{CollectorProto, MockCollector, attrs_map, find_spans, wait_spans};
 
 const DISCARDED: &str = "Rapira\\Exception\\WorkDiscardedException";
 
@@ -21,12 +25,6 @@ fn stream_worker() -> Server {
     Spawn::grpc(fixture("grpc/stream-worker.php"))
         .json_log()
         .spawn()
-}
-
-/// `EchoRequest { text }`, and `EchoResponse { text }` with the same bytes: field 1, length-delimited.
-fn echo(text: &str) -> Vec<u8> {
-    assert!(text.len() < 128, "the length must fit one varint byte");
-    [&[0x0a, text.len() as u8], text.as_bytes()].concat()
 }
 
 /// Sources: PROTOCOL-HTTP2 (a response is the headers, the length-prefixed messages and the trailers with `grpc-status`), PROTOCOL-WEB (the trailers are the last body frame, with the flag 0x80), the Connect protocol (a streaming response is HTTP 200 with enveloped messages; its last envelope has the flag 0x02 and holds the EndStreamResponse JSON, which has no `error` key on success) and proto3 JSON.
@@ -682,6 +680,7 @@ async fn a_message_that_does_not_transcode_ends_a_json_stream() {
         )
         .await
         .unwrap();
+    drop(conn);
 
     assert_eq!(got.status, 200, "{got:?}");
     let mut all = envelopes(&got.body);
@@ -720,7 +719,15 @@ async fn a_passed_deadline_ends_the_stream() {
         },
     ];
 
-    let srv = stream_worker();
+    let collector = MockCollector::start(CollectorProto::Http);
+    let srv = Spawn::grpc(fixture("grpc/stream-worker.php"))
+        .env("OTEL_BSP_SCHEDULE_DELAY", "100")
+        .toml(&format!(
+            "[otel]\nendpoint = \"http://{}\"\n",
+            collector.addr
+        ))
+        .json_log()
+        .spawn();
     let log = srv.log_file();
     for case in cases {
         let before = server_log::app_contexts(&log, "returned").len();
@@ -760,6 +767,15 @@ async fn a_passed_deadline_ends_the_stream() {
             vec![DISCARDED; before + 1],
             "{}",
             case.name
+        );
+    }
+    let exports = wait_spans(&srv, &collector, 2);
+    let spans = find_spans(&exports, WATCH_PATH.trim_start_matches('/'));
+    assert_eq!(spans.len(), 2);
+    for (_, _, span) in spans {
+        assert_eq!(
+            attrs_map(&span.attributes).get("rpc.response.status_code"),
+            Some(&ProtoValue::StringValue("DEADLINE_EXCEEDED".to_owned()))
         );
     }
     stop(srv).await;
@@ -868,6 +884,42 @@ async fn a_passed_deadline_ends_the_wait_for_a_client_that_does_not_read() {
     stop(srv).await;
 }
 
+/// The deadline in `Call\Context` applies to the final status even after PHP returns.
+#[tokio::test]
+async fn the_deadline_can_pass_between_buffered_data_and_the_final_status() -> anyhow::Result<()> {
+    let srv = stream_worker();
+    let mut conn = Conn::open(&listen(&srv), Wire::H2).await?;
+    let response = conn
+        .request(
+            Method::POST,
+            WATCH_PATH,
+            &[
+                ("content-type", "application/grpc"),
+                ("te", "trailers"),
+                ("grpc-timeout", "2S"),
+                ("grpc-encoding", "gzip"),
+                ("grpc-accept-encoding", "gzip"),
+            ],
+            &envelope(&echo("buffered")),
+        )
+        .await?;
+    // Keep the window full until the deadline. PHP must finish before the client reads.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        server_log::app_contexts(&srv.log_file(), "buffered").len(),
+        1
+    );
+    let body =
+        tokio::time::timeout(Duration::from_secs(5), response.into_body().collect()).await??;
+    let trailers = body.trailers().expect("gRPC status");
+    assert_eq!(trailers["grpc-status"], "4");
+    let messages = envelopes(&body.to_bytes());
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[1].flags, 1);
+    stop(srv).await;
+    Ok(())
+}
+
 /// A passed deadline closes the call while the generator does not wait at a yield and the client does not read.
 #[tokio::test]
 async fn a_passed_deadline_closes_the_call_when_the_client_does_not_read() {
@@ -895,7 +947,15 @@ async fn a_passed_deadline_closes_the_call_when_the_client_does_not_read() {
             .expect("the next-yield record");
     let expired: Value =
         serde_json::from_str(&server_log::wait_app_record(&log, "expired")).unwrap();
-    assert_eq!(expired, json!({ "finalized": true, "cancelled": true }));
+    assert_eq!(
+        expired,
+        json!({
+            "finalized": true,
+            "cancelled": true,
+            "addBinaryHeader": "Rapira\\Exception\\AlreadyFinalizedError",
+            "addBinaryTrailer": "Rapira\\Exception\\AlreadyFinalizedError",
+        })
+    );
     let next: Value = serde_json::from_str(&next).unwrap();
     assert_eq!(next, json!({ "result": DISCARDED }));
 
@@ -909,7 +969,7 @@ async fn a_passed_deadline_closes_the_call_when_the_client_does_not_read() {
     stop(srv).await;
 }
 
-/// Sources: `StreamingResponder::respond` throws `WorkDiscardedException` without starting the generator when the host closed the call first.
+/// `StreamingResponder::respond` must throw before the first generator instruction.
 #[tokio::test]
 async fn respond_on_a_closed_call_does_not_start_the_generator() {
     let srv = stream_worker();
@@ -925,14 +985,28 @@ async fn respond_on_a_closed_call_does_not_start_the_generator() {
         .unwrap();
 
     assert_eq!(got.grpc_status(), Some("4"), "{got:?}");
-    // The app logs this record after respond() threw.
     server_log::wait_app_record(&log, "late");
     assert_eq!(server_log::app_results(&log, "late"), [DISCARDED]);
+
+    // Drop the second request before the response head. This call has no deadline.
+    let body = envelope(&echo("reset-before-start"));
+    let ready = log.clone();
+    tokio::select! {
+        reply = conn.grpc(WATCH_PATH, &[], &body) => panic!("early reply: {reply:?}"),
+        record = tokio::task::spawn_blocking(move || server_log::wait_app_record(&ready, "before-reset")) => record.unwrap(),
+    };
+    // The reset closes one stream. The same HTTP/2 connection can start another.
+    let next = conn
+        .grpc(WATCH_PATH, &[], &envelope(&echo("empty")))
+        .await
+        .unwrap();
+    assert_eq!(next.grpc_status(), Some("0"), "{next:?}");
+    server_log::wait_app_record(&log, "reset-before-start");
     assert_eq!(
-        server_log::app_contexts(&log, "started"),
-        Vec::<String>::new(),
-        "the generator must not start"
+        server_log::app_results(&log, "reset-before-start"),
+        [DISCARDED]
     );
+    assert!(server_log::app_contexts(&log, "started").is_empty());
     stop(srv).await;
 }
 

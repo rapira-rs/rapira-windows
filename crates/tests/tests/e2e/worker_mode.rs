@@ -8,7 +8,8 @@ use tests::wire::submit;
 use tests::{StatusBody, drain, drain_resp, drain_resp_deadline, fixture, req, server_log};
 
 use crate::harness::{
-    Conn, Head, Spawn, fixture_path, http_post, wait_handled, wait_queued, wait_serving,
+    Conn, Head, Spawn, fixture_path, http_post, wait_handled, wait_queued, wait_restarts,
+    wait_serving,
 };
 
 /// Superglobals are rebuilt for each unit in the resident loop. Query state must not leak.
@@ -123,10 +124,16 @@ fn self_stopping_loop_recycles_and_serves_again() -> anyhow::Result<()> {
         assert_eq!(resp.status(), 200);
         assert_eq!(resp.body_string(), "once");
     }
+    wait_restarts(&srv, "http", 2);
     srv.stop();
 
     let turns = server_log::app_contexts(&srv.log_file(), "one-turn-done").len();
     assert_eq!(turns, 3, "each bootstrap must run the script to completion");
+    let pulls = server_log::app_results(&srv.log_file(), "shutdown-pull");
+    assert_eq!(
+        pulls, ["false"; 3],
+        "shutdown must leave work for the next app"
+    );
     Ok(())
 }
 
@@ -416,6 +423,19 @@ fn server_keys_keep_order_and_mangling() -> anyhow::Result<()> {
             ],
             keys: &["CONTENT_LENGTH", "HTTP_HOST", "HTTP_COOKIE", "HTTP_X_REP"],
             values: &[("HTTP_COOKIE", "a=1; b=2"), ("HTTP_X_REP", "1, 2")],
+        },
+        Case {
+            name: "filtered fields keep the other fields in wire order",
+            content_type: None,
+            headers: &[
+                ("x_1", "skip"),
+                ("x_2", "skip"),
+                ("x-a", "one"),
+                ("x-b", "two"),
+                ("x_3", "skip"),
+            ],
+            keys: &["CONTENT_LENGTH", "HTTP_HOST", "HTTP_X_A", "HTTP_X_B"],
+            values: &[("HTTP_X_A", "one"), ("HTTP_X_B", "two")],
         },
         Case {
             name: "every optional key in its place",

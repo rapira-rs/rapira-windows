@@ -239,6 +239,28 @@ fn assert_completed_response_finalizes(path: &str, contents: &[u8]) {
 }
 
 #[test]
+fn cancelling_the_next_request_preserves_the_flushed_exchange() -> anyhow::Result<()> {
+    let srv = Spawn::http(
+        Mode::Dispatcher,
+        fixture_path("lifecycle/completed-response-worker.php"),
+    )
+    .spawn();
+    let mut client = Conn::open(srv.addr, T)?;
+    client.send(b"GET /retain HTTP/1.1\r\nHost: e2e\r\n\r\n")?;
+    assert_eq!(client.read_head(T)?.status, 200);
+    assert_eq!(client.read_n(5, T)?, b"01234");
+    client.send(b"GET /cancel HTTP/1.1\r\nHost: e2e\r\n\r\n")?;
+    assert_eq!(client.read_head(T)?.status, 200);
+    client.read_body_until(b"started", T)?;
+    client.leave();
+
+    let result = http_get(srv.addr, "/state", T)?;
+    assert_eq!(result.status, 200);
+    assert_eq!(result.body, b"3:finalized", "{}", diagnostics(&srv));
+    Ok(())
+}
+
+#[test]
 fn later_connection_error_does_not_cancel_completed_response() {
     let srv = Spawn::http(
         Mode::Dispatcher,
@@ -599,7 +621,7 @@ fn a_timed_worker_can_recycle_before_a_completed_body_is_read() -> std::io::Resu
 }
 
 /// A client reads nothing after the head. The write timeout closes the connection, and the cut body has no chunked terminator. max_requests = 1 is a quota of 2, so the app instance ends after the large unit.
-/// With 64 KiB pieces, the PHP thread waits on the full spill channel until the cut. With 12 pieces of 1 MiB, all pieces fit in the spill buffer, so the worker recycles without waiting for the stalled client while the IO shard cuts the connection at the write timeout.
+/// With 64 KiB pieces, the PHP thread waits on the full spill channel until the cut. With 12 pieces of 1 MiB, all pieces fit in the spill buffer, so the worker recycles without waiting for the stalled client while the server cuts the connection at the write timeout.
 #[test]
 fn the_write_timeout_cuts_a_stalled_client_before_the_app_instance_ends() {
     struct Case {
@@ -614,7 +636,7 @@ fn the_write_timeout_cuts_a_stalled_client_before_the_app_instance_ends() {
             waits_for_cut: true,
         },
         Case {
-            name: "12 pieces of 1 MiB: the spill buffer accepts the chunks and the IO shard cuts the stalled client",
+            name: "12 pieces of 1 MiB: the spill buffer accepts the chunks and the server cuts the stalled client",
             probe: "stall",
             waits_for_cut: false,
         },

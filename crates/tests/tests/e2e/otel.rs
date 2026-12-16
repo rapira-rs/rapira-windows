@@ -1,6 +1,5 @@
 //! End-to-end tests for `Rapira\OpenTelemetry\*`, `rapira_otel_spans_dropped_total`, and OTLP exports.
 
-use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use opentelemetry_proto::tonic::common::v1::AnyValue;
@@ -10,9 +9,12 @@ use opentelemetry_proto::tonic::trace::v1::{Status, span, status};
 use rapira_config::Mode;
 use tests::{fixture, poll, server_log};
 
-use crate::harness::{Spawn, diagnostics, free_port, get, scrape, wait_observability};
+use crate::harness::{
+    EXIT_OK, Server, Spawn, assert_exit_code, diagnostics, get, scrape, send_ctrl_break,
+    wait_log_contains,
+};
 use crate::otel_collector::{
-    CollectorProto, MockCollector, REQ_TIMEOUT, attrs_map, find_span, wait_spans,
+    CollectorProto, ExportGate, MockCollector, REQ_TIMEOUT, attrs_map, find_span, wait_spans,
 };
 
 #[test]
@@ -37,17 +39,13 @@ fn otel_php_types_defaults_and_disabled_noop() {
     ];
 
     for case in cases {
-        let obs = SocketAddr::from(([127, 0, 0, 1], free_port()));
         let mut spawn =
-            Spawn::http(Mode::Dispatcher, fixture("otel/dispatcher.php")).toml(&format!(
-                "[observability]\nlisten = \"{obs}\"\n[observability.metrics]\n{}",
-                case.extra_toml
-            ));
+            Spawn::http(Mode::Dispatcher, fixture("otel/dispatcher.php")).toml(case.extra_toml);
         for &(k, v) in case.env_vars {
             spawn = spawn.env(k, v);
         }
         let srv = spawn.spawn();
-        wait_observability(&srv, obs);
+        let obs = srv.observability_addr();
 
         let resp = get(srv.addr, "/types");
         assert_eq!(resp.status(), 200, "{}: {}", case.name, diagnostics(&srv));
@@ -65,7 +63,6 @@ fn otel_php_types_defaults_and_disabled_noop() {
 #[test]
 fn otel_http_protobuf_exports_php_spans_normalizes_and_counts_drops() {
     let collector = MockCollector::start(CollectorProto::Http);
-    let obs = SocketAddr::from(([127, 0, 0, 1], free_port()));
 
     let srv = Spawn::http(Mode::Dispatcher, fixture("otel/dispatcher.php"))
         .json_log()
@@ -76,14 +73,13 @@ fn otel_http_protobuf_exports_php_spans_normalizes_and_counts_drops() {
         )
         .env("OTEL_BSP_SCHEDULE_DELAY", "100")
         .toml(&format!(
-            "[observability]\nlisten = \"{obs}\"\n[observability.metrics]\n\
-             [otel]\nendpoint = \"http://{}\"\nprotocol = \"http/protobuf\"\n\
+            "[otel]\nendpoint = \"http://{}\"\nprotocol = \"http/protobuf\"\n\
              service_name = \"rapira-e2e-svc\"\n\
              [otel.headers]\nuser-agent = \"rapira-e2e/1.0\"\nx-literal = \"100%safe\"\n",
             collector.addr
         ))
         .spawn();
-    wait_observability(&srv, obs);
+    let obs = srv.observability_addr();
 
     let resp = get(srv.addr, "/export-rich");
     assert_eq!(resp.status(), 200, "{}", diagnostics(&srv));
@@ -451,45 +447,104 @@ fn otel_classic_mode_and_shutdown_flush() {
     );
 }
 
-#[test]
-fn otel_queue_full_drops_increment_metrics_counter() {
-    let (collector, gate) = MockCollector::start_gated(CollectorProto::Http);
-    let obs = SocketAddr::from(([127, 0, 0, 1], free_port()));
-    let mut srv = Spawn::http(Mode::Dispatcher, fixture("otel/dispatcher.php"))
-        .env("OTEL_BSP_MAX_QUEUE_SIZE", "2")
-        .env("OTEL_BSP_MAX_EXPORT_BATCH_SIZE", "1")
+fn start_gated_export(collector: &MockCollector, gate: &ExportGate, concurrency: &str) -> Server {
+    let srv = Spawn::http(Mode::Dispatcher, fixture("otel/dispatcher.php"))
+        .env("OTEL_BSP_MAX_QUEUE_SIZE", "3")
+        .env("OTEL_BSP_MAX_EXPORT_BATCH_SIZE", "2")
+        .env("OTEL_BSP_MAX_CONCURRENT_EXPORTS", concurrency)
+        .env("OTEL_BSP_EXPORT_TIMEOUT", "10000")
+        .env("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT", "10000")
         .env("OTEL_BSP_SCHEDULE_DELAY", "60000")
         .toml(&format!(
-            "[observability]\nlisten = \"{obs}\"\n[observability.metrics]\n\
+            "[server]\nstop_timeout_secs = 1\n\
              [otel]\nendpoint = \"http://{}\"\nprotocol = \"http/protobuf\"\n\
              service_name = \"queue-drop-svc\"\n",
             collector.addr
         ))
         .spawn();
-    wait_observability(&srv, obs);
-
     let resp = get(srv.addr, "/export-one");
     assert_eq!(resp.status(), 200, "{}", diagnostics(&srv));
     assert_eq!(resp.body_string(), "one-ok");
     gate.wait_entered(&srv);
+    srv
+}
 
+fn fill_queue(collector: &MockCollector, gate: &ExportGate) -> Server {
+    let srv = start_gated_export(collector, gate, "1");
+    let obs = srv.observability_addr();
     let burst = get(srv.addr, "/export-burst");
     assert_eq!(burst.status(), 200, "{}", diagnostics(&srv));
     assert_eq!(burst.body_string(), "burst-ok");
 
+    // The first export holds both spans from /export-one. The queue accepts
+    // three of the five PHP spans and drops the rest and the host span.
     poll(REQ_TIMEOUT, || {
-        (scrape(obs).get("rapira_otel_spans_dropped_total").copied() == Some(5)).then_some(())
+        (scrape(obs).get("rapira_otel_spans_dropped_total").copied() == Some(3)).then_some(())
     })
     .unwrap_or_else(|| {
         let m = scrape(obs);
         panic!(
-            "expected 5 dropped spans, got {m:#?}\n{}",
+            "expected 3 dropped spans, got {m:#?}\n{}",
             diagnostics(&srv)
         );
     });
 
+    srv
+}
+
+fn wait_for_stop(srv: &mut Server) {
+    let status = srv.wait_exit(Duration::from_secs(2));
+    assert_exit_code(status, EXIT_OK, srv);
+}
+
+#[test]
+fn otel_stop_exports_accepted_spans_in_order_when_the_collector_resumes() {
+    let (collector, gate) = MockCollector::start_gated(CollectorProto::Http);
+    let mut srv = fill_queue(&collector, &gate);
+    send_ctrl_break(srv.pid());
+    assert!(
+        wait_log_contains(&srv, "BatchSpanProcessor.Shutdown", REQ_TIMEOUT),
+        "{}",
+        diagnostics(&srv)
+    );
     gate.release();
-    let _ = wait_spans(&srv, &collector, 3);
-    srv.stop();
-    assert_eq!(collector.span_count(), 3);
+    wait_for_stop(&mut srv);
+    let log = std::fs::read_to_string(srv.log_file()).expect("read server log");
+    assert!(!log.contains("OpenTelemetry shutdown"), "{log}");
+
+    // Shutdown must flush the last span before the scheduled export.
+    let exports = collector.exports();
+    assert_eq!(exports.len(), 3, "{log}");
+    assert_eq!(collector.span_count(), 5, "{log}");
+    find_span(&exports[..1], "simple.op");
+    find_span(&exports[..1], "GET");
+    let (_, burst, _) = find_span(&exports[1..2], "burst.0");
+    assert_eq!(burst.spans[0].name, "burst.0");
+    assert_eq!(burst.spans[1].name, "burst.1");
+    find_span(&exports[2..], "burst.2");
+}
+
+fn assert_export_timeout(mut srv: Server) {
+    let start = Instant::now();
+    send_ctrl_break(srv.pid());
+    wait_for_stop(&mut srv);
+    let elapsed = start.elapsed();
+    let log = std::fs::read_to_string(srv.log_file()).expect("read server log");
+    assert!(log.contains("OpenTelemetry shutdown timed out"), "{log}");
+    assert!(
+        (Duration::from_millis(900)..Duration::from_secs(2)).contains(&elapsed),
+        "shutdown took {elapsed:?}\n{log}"
+    );
+}
+
+#[test]
+fn otel_full_queue_counts_drops_and_keeps_the_stop_deadline() {
+    let (collector, gate) = MockCollector::start_gated(CollectorProto::Http);
+    assert_export_timeout(fill_queue(&collector, &gate));
+}
+
+#[test]
+fn otel_stop_waits_for_an_in_flight_concurrent_export_with_an_empty_queue() {
+    let (collector, gate) = MockCollector::start_gated(CollectorProto::Http);
+    assert_export_timeout(start_gated_export(&collector, &gate, "2"));
 }

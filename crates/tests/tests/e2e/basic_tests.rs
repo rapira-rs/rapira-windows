@@ -71,7 +71,7 @@ fn fibers_stress_worker() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The host frees a pending exception after the unit, and its destructor raises a fatal error. The bailout stays inside the C helper: the unit keeps its reply, the app recycles, and the same worker serves the next request.
+/// The destructor of a pending exception raises a fatal error. The worker must recycle and serve the next request.
 #[test]
 fn worker_survives_a_fatal_in_a_released_exception() -> anyhow::Result<()> {
     struct Case {
@@ -89,10 +89,10 @@ fn worker_survives_a_fatal_in_a_released_exception() -> anyhow::Result<()> {
             body: "ok counter=2",
         },
         Case {
-            name: "an output callback throws it at teardown, after the reply seals",
+            name: "an output callback throws it at teardown",
             query: "/?boom=teardown",
-            status: 200,
-            body: "buffered",
+            status: 500,
+            body: "",
         },
     ];
     let srv = Spawn::http(Mode::Worker, fixture("shared/release-fatal-worker.php")).spawn();
@@ -885,40 +885,76 @@ fn filter_raw_input_does_not_accumulate() -> anyhow::Result<()> {
 }
 
 #[test]
-fn worker_finish_request_flush_bailout_recycles() -> anyhow::Result<()> {
-    let srv = Spawn::http(
-        Mode::Worker,
-        fixture("basic_tests/finish-request-bailout-worker.php"),
-    )
-    .spawn();
-    let StatusBody {
-        status: s1,
-        body: b1,
-    } = drain(submit(srv.addr, req("/?boom=0"))?);
-    let StatusBody {
-        status: s2,
-        body: b2,
-    } = drain(submit(srv.addr, req("/?boom=1"))?);
-    let StatusBody {
-        status: s3,
-        body: b3,
-    } = drain(submit(srv.addr, req("/?boom=0"))?);
-
-    assert_eq!(s1, 200);
-    assert!(b1.contains("ok counter=1"), "req1 baseline (got: {b1:?})");
-    assert_eq!(
-        s2, 500,
-        "fatal during the finish_request flush must commit a 500 (got {s2}, {b2:?})"
-    );
-    assert!(
-        !b2.contains("resumed-after-fatal"),
-        "script must not resume past the bailout (got: {b2:?})"
-    );
-    assert_eq!(s3, 200, "worker must recover (got {s3})");
-    assert!(
-        b3.contains("ok counter=1"),
-        "recycle resets statics (got: {b3:?})"
-    );
+fn finish_request_rejects_output_from_failed_handlers() -> anyhow::Result<()> {
+    struct Case {
+        failure: &'static str,
+        status: u16,
+        body: &'static str,
+        truncated: bool,
+        next: &'static str,
+    }
+    let cases = [
+        Case {
+            failure: "fatal",
+            status: 500,
+            body: "",
+            truncated: false,
+            next: "ok counter=1",
+        },
+        Case {
+            failure: "throw",
+            status: 500,
+            body: "",
+            truncated: false,
+            next: "ok counter=1",
+        },
+        Case {
+            failure: "exit",
+            status: 500,
+            body: "",
+            truncated: false,
+            next: "ok counter=1",
+        },
+        Case {
+            failure: "implicit",
+            status: 500,
+            body: "",
+            truncated: false,
+            next: "ok counter=3",
+        },
+        Case {
+            failure: "stream",
+            status: 200,
+            body: "part",
+            truncated: true,
+            next: "ok counter=1",
+        },
+    ];
+    for case in cases {
+        let mut srv = Spawn::http(
+            Mode::Worker,
+            fixture("basic_tests/finish-request-bailout-worker.php"),
+        )
+        .json_log()
+        .spawn();
+        let baseline = drain(submit(srv.addr, req("/"))?);
+        assert_eq!(baseline.status, 200, "{}", case.failure);
+        assert_eq!(baseline.body, "ok counter=1", "{}", case.failure);
+        let response = drain_resp(submit(srv.addr, req(&format!("/?boom={}", case.failure)))?);
+        assert_eq!(response.status(), case.status, "{}", case.failure);
+        assert_eq!(response.body_string(), case.body, "{}", case.failure);
+        assert_eq!(response.truncated, case.truncated, "{}", case.failure);
+        let next = drain(submit(srv.addr, req("/"))?);
+        assert_eq!(next.status, 200, "{}", case.failure);
+        assert_eq!(next.body, case.next, "{}", case.failure);
+        wait_handled(&srv, "http", 3, 1);
+        srv.stop();
+        assert!(
+            server_log::app_contexts(&srv.log_file(), "resumed-after-fatal").is_empty(),
+            "{}",
+            case.failure
+        );
+    }
     Ok(())
 }
 

@@ -64,11 +64,12 @@ fn plain_format_is_uncolored_when_redirected() {
     .unwrap_or_else(|| panic!("no plain banner line in server.log\n{}", diagnostics(&srv)));
 }
 
+// Keep HTTP listener records visible so the harness can read the bound port.
 /// `[log.targets] php = "warn"` shows the PHP diagnostics that `level = "error"` hides.
 #[test]
 fn log_targets_php_restores_php_diagnostics() {
     let mut srv = Spawn::http(Mode::Dispatcher, fixture_path("logging/warn-worker.php"))
-        .toml("[log]\nlevel = \"error\"")
+        .toml("[log]\nlevel = \"error\"\n[log.targets]\nhttp = \"info\"")
         .no_rust_log()
         .spawn();
     let code = http_get(srv.addr, "/", Duration::from_secs(10))
@@ -83,7 +84,7 @@ fn log_targets_php_restores_php_diagnostics() {
     );
 
     let srv = Spawn::http(Mode::Dispatcher, fixture_path("logging/warn-worker.php"))
-        .toml("[log]\nlevel = \"error\"\n[log.targets]\nphp = \"warn\"")
+        .toml("[log]\nlevel = \"error\"\n[log.targets]\nhttp = \"info\"\nphp = \"warn\"")
         .no_rust_log()
         .spawn();
     let code = http_get(srv.addr, "/", Duration::from_secs(10))
@@ -133,27 +134,27 @@ fn log_filter_source_and_target_prefix() {
         Case {
             name: "config spec with a target prefix",
             rust_log: None,
-            log: "[log]\nlevel = \"error\"\n[log.targets]\nph = \"warn\"\n",
+            log: "[log]\nlevel = \"error\"\n[log.targets]\nhttp = \"info\"\nph = \"warn\"\n",
             shown: &["WARN-MARK"],
             hidden: &["NOTICE-MARK", BANNER],
         },
         Case {
             name: "RUST_LOG replaces the whole config spec",
             rust_log: Some("info"),
-            log: "[log]\nlevel = \"error\"\n[log.targets]\nphp = \"warn\"\n",
+            log: "[log]\nlevel = \"error\"\n[log.targets]\nhttp = \"info\"\nphp = \"warn\"\n",
             shown: &["WARN-MARK", "NOTICE-MARK", BANNER],
             hidden: &[],
         },
         Case {
             name: "blank RUST_LOG falls back to the config spec",
             rust_log: Some("  "),
-            log: "[log]\nlevel = \"error\"\n[log.targets]\nphp = \"warn\"\n",
+            log: "[log]\nlevel = \"error\"\n[log.targets]\nhttp = \"info\"\nphp = \"warn\"\n",
             shown: &["WARN-MARK"],
             hidden: &["NOTICE-MARK", BANNER],
         },
         Case {
             name: "invalid RUST_LOG directive is dropped, the rest stays",
-            rust_log: Some("!!!,warn"),
+            rust_log: Some("!!!,warn,http=info"),
             log: "[log]\nlevel = \"trace\"\n",
             shown: &["WARN-MARK"],
             hidden: &["NOTICE-MARK", BANNER],
@@ -232,7 +233,7 @@ fn filtered_log_context_does_not_call_the_serializer() {
     let cases = [
         Case {
             name: "global level filters the context",
-            targets: "",
+            targets: "http = \"info\"",
             body: "skipped",
             records: &[],
         },
@@ -244,7 +245,7 @@ fn filtered_log_context_does_not_call_the_serializer() {
         },
         Case {
             name: "app target enables info",
-            targets: "app = \"info\"",
+            targets: "http = \"info\"\napp = \"info\"",
             body: "serialized",
             records: &[(Level::INFO, "context-filter", r#"{"item":"value"}"#)],
         },

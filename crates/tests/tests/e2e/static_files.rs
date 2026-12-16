@@ -80,6 +80,14 @@ fn static_files_serve_over_the_wire() {
     assert!(head.contains("\r\naccept-ranges: bytes\r\n"), "{head}");
     assert!(text.ends_with("body{color:red}"), "{text}");
 
+    // A hit must return the file before the client sends the request body.
+    let mut client = Conn::open(srv.addr, T).unwrap();
+    client
+        .send(b"GET /app.css HTTP/1.1\r\nHost: e2e\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n")
+        .unwrap();
+    assert_eq!(client.read_head(T).unwrap().status, 200);
+    assert_eq!(client.read_n(15, T).unwrap(), b"body{color:red}");
+
     let StatusBody { status: code, body } = http_get(srv.addr, "/nope", T).expect("GET /nope");
     assert_eq!(code, 200, "\n{}", diagnostics(&srv));
     assert!(body.starts_with(b"ok:"), "a miss must reach php");
@@ -379,6 +387,31 @@ fn cached_static_files_revalidate_over_the_wire() {
         text.ends_with("\r\n\r\n"),
         "a HEAD response has no body: {text}"
     );
+    struct HeadRange {
+        name: &'static str,
+        range: &'static str,
+    }
+    for case in [
+        HeadRange {
+            name: "partial",
+            range: "bytes=0-3",
+        },
+        HeadRange {
+            name: "past the end",
+            range: "bytes=15-",
+        },
+    ] {
+        let req = format!(
+            "HEAD /app.css HTTP/1.1\r\nHost: localhost\r\nRange: {}\r\nConnection: close\r\n\r\n",
+            case.range
+        );
+        let raw = http_raw_bytes(srv.addr, req.as_bytes(), T).expect(case.name);
+        assert_eq!(split_response(&raw).status, 200, "{}", case.name);
+        assert_eq!(head_field(&raw, "content-range"), "", "{}", case.name);
+        assert_eq!(head_field(&raw, "content-length"), "15", "{}", case.name);
+        assert_eq!(head_field(&raw, "etag"), etag, "{}", case.name);
+        assert!(split_response(&raw).body.is_empty(), "{}", case.name);
+    }
 
     // The new file changes both the length and the mtime, triggering cache revalidation.
     let path = root.join("app.css");
@@ -631,7 +664,7 @@ fn static_files_route_each_request_over_the_wire() {
         assert_eq!(body, case.body, "{}", case.name);
     }
 
-    // A HEAD with a NUL byte fails in the file-name arm. A GET answers 404 inside ServeDir.
+    // A NUL byte in the file name sends HEAD to PHP too.
     let raw = http_raw_bytes(
         srv.addr,
         b"HEAD /a%00.css HTTP/1.1\r\nHost: e2e\r\nConnection: close\r\n\r\n",
@@ -679,7 +712,8 @@ fn static_files_route_each_request_over_the_wire() {
     assert_eq!(head_field(&raw, "content-range"), "bytes */10");
     assert_eq!(head_field(&raw, "x-rapira-target"), "");
 
-    // ServeDir omits multipart/byteranges, so it ignores multi-range headers and serves the full file. "A server MAY ignore the Range header field" (RFC 9110 section 14.2, https://www.rfc-editor.org/rfc/rfc9110#section-14.2).
+    // The server sends the whole file for a request with more than one range.
+    // https://www.rfc-editor.org/rfc/rfc9110#section-14.2
     let raw =
         http_get_raw(srv.addr, "/data.bin", &[("Range", "bytes=0-1,3-4")], T).expect("multi-range");
     assert_eq!(
@@ -692,6 +726,48 @@ fn static_files_route_each_request_over_the_wire() {
         String::from_utf8_lossy(&raw)
     );
     assert_eq!(head_field(&raw, "content-range"), "");
+
+    // RFC 9110 section 14.2: ignore an unknown range unit and send the full representation.
+    let raw = http_get_raw(srv.addr, "/data.bin", &[("Range", "items=0-5")], T)
+        .expect("unknown range unit");
+    assert_eq!(
+        split_response(&raw),
+        StatusBody {
+            status: 200,
+            body: &b"abcdefghij"[..]
+        },
+        "{}",
+        String::from_utf8_lossy(&raw)
+    );
+    assert_eq!(head_field(&raw, "content-range"), "");
+
+    // RFC 9110 section 14.1: range units are case-insensitive.
+    let raw = http_get_raw(srv.addr, "/data.bin", &[("Range", "BYTES=0-3")], T)
+        .expect("uppercase range unit");
+    assert_eq!(
+        split_response(&raw),
+        StatusBody {
+            status: 206,
+            body: &b"abcd"[..]
+        },
+        "{}",
+        String::from_utf8_lossy(&raw)
+    );
+    assert_eq!(head_field(&raw, "content-range"), "bytes 0-3/10");
+
+    // RFC 9110 section 14.1.2: a suffix longer than the representation selects the whole file.
+    let raw = http_get_raw(srv.addr, "/data.bin", &[("Range", "bytes=-20")], T)
+        .expect("oversized suffix range");
+    assert_eq!(
+        split_response(&raw),
+        StatusBody {
+            status: 206,
+            body: &b"abcdefghij"[..]
+        },
+        "{}",
+        String::from_utf8_lossy(&raw)
+    );
+    assert_eq!(head_field(&raw, "content-range"), "bytes 0-9/10");
 
     if has_loop {
         let raw = http_get_raw(srv.addr, "/loop.css", &[], T).expect("GET /loop.css");
@@ -840,7 +916,11 @@ fn the_forbid_list_decides_which_sources_reach_php() {
 /// Each check deletes or rewrites the file after the first request, so only the HTTP cache can give the old answer. The entries expire after one second.
 #[test]
 fn cached_entries_answer_until_they_go_stale() {
-    let big = "x".repeat(262_145);
+    let big = format!(
+        "{}MARKER01{}",
+        "x".repeat(131_072),
+        "x".repeat(262_145 - 131_072 - 8)
+    );
     let root = static_root(&[
         ("memory.css", "body{}"),
         ("data.bin", "abcdefghij"),
@@ -929,6 +1009,20 @@ fn cached_entries_answer_until_they_go_stale() {
     // A file over the 256 KiB cap gets no entry.
     let raw = get("/big.bin", &[]);
     assert_eq!(head_field(&raw, "content-length"), "262145");
+    assert_eq!(head_field(&raw, "etag"), "");
+    let resumed = get(
+        "/big.bin",
+        &[("If-Range", "\"old\""), ("Range", "bytes=10-")],
+    );
+    assert_eq!(split_response(&resumed).status, 200);
+    assert_eq!(split_response(&resumed).body, big.as_bytes());
+    let range = get("/big.bin", &[("Range", "bytes=131072-131079")]);
+    assert_eq!(split_response(&range).status, 206);
+    assert_eq!(
+        head_field(&range, "content-range"),
+        "bytes 131072-131079/262145"
+    );
+    assert_eq!(split_response(&range).body, b"MARKER01");
     assert_eq!(
         split_response(&raw),
         StatusBody {
@@ -974,7 +1068,7 @@ fn cached_entries_answer_until_they_go_stale() {
         assert_eq!(body, b"abcdefghij");
     }
 
-    // Both bodies have six bytes. Only the mtime shows the difference.
+    // Both bodies have six bytes. The second write changes the mtime.
     let rewrite = root.join("rewrite.css");
     write_at(&rewrite, "aaaaaa", 1_000_000);
     let first = get("/rewrite.css", &[]);
@@ -986,16 +1080,27 @@ fn cached_entries_answer_until_they_go_stale() {
     assert_eq!(head_field(&inside, "etag"), rewrite_etag);
     assert_eq!(split_response(&inside).body, b"aaaaaa");
 
-    // Both writes keep the mtime. Only the length shows the difference.
+    // Both writes keep the mtime and change the length.
     let resize = root.join("resize.css");
     write_at(&resize, "aaaaaa", 1_000_000);
     assert_eq!(split_response(&get("/resize.css", &[])).body, b"aaaaaa");
     write_at(&resize, "aaaaaaaaa", 1_000_000);
 
+    // An in-place write can keep the file index, size, and mtime. NTFS updates the change time.
+    let in_place = root.join("in-place.css");
+    write_at(&in_place, "aaaaaa", 1_000_000);
+    let before = get("/in-place.css", &[]);
+    let etag = head_field(&before, "etag");
+    assert!(!etag.is_empty());
+    assert_eq!(split_response(&before).body, b"aaaaaa");
+
     // A rename puts a new file in place with the same mtime and the same length. The NTFS file index shows the difference.
     let swap = root.join("swap.css");
     write_at(&swap, "aaaaaa", 1_000_000);
-    assert_eq!(split_response(&get("/swap.css", &[])).body, b"aaaaaa");
+    let first = get("/swap.css", &[]);
+    let old = head_field(&first, "etag");
+    assert!(!old.is_empty());
+    assert_eq!(split_response(&first).body, b"aaaaaa");
     let staged = root.join("swap.css.new");
     write_at(&staged, "bbbbbb", 1_000_000);
     std::fs::rename(&staged, &swap).expect("rename over swap.css");
@@ -1025,7 +1130,43 @@ fn cached_entries_answer_until_they_go_stale() {
     assert_eq!(head_field(&after, "content-length"), "9");
     assert_eq!(split_response(&after).body, b"aaaaaaaaa");
 
-    assert_eq!(split_response(&get("/swap.css", &[])).body, b"bbbbbb");
+    write_at(&in_place, "bbbbbb", 1_000_000);
+    let after = get("/in-place.css", &[("If-None-Match", &etag)]);
+    assert_eq!(split_response(&after).status, 200);
+    assert_eq!(split_response(&after).body, b"bbbbbb");
+    assert_ne!(head_field(&after, "etag"), etag);
+
+    let after = get("/swap.css", &[]);
+    assert_eq!(split_response(&after).body, b"bbbbbb");
+    let current = head_field(&after, "etag");
+    assert_ne!(current, old);
+    assert_eq!(head_field(&head("/swap.css"), "etag"), current);
+    let stale = get(
+        "/swap.css",
+        &[
+            ("If-None-Match", &old),
+            ("If-Modified-Since", &head_field(&first, "last-modified")),
+        ],
+    );
+    assert_eq!(
+        split_response(&stale),
+        StatusBody {
+            status: 200,
+            body: &b"bbbbbb"[..]
+        }
+    );
+    let resumed = get("/swap.css", &[("If-Range", &old), ("Range", "bytes=3-")]);
+    assert_eq!(
+        split_response(&resumed),
+        StatusBody {
+            status: 200,
+            body: &b"bbbbbb"[..]
+        }
+    );
+    assert_eq!(
+        split_response(&get("/swap.css", &[("If-Match", &old)])).status,
+        412
+    );
 
     // A HEAD revalidation reads only metadata, so the cached body stays in memory for the subsequent GET after deletion.
     assert_eq!(split_response(&head("/kept.bin")).status, 200);
@@ -1180,28 +1321,46 @@ fn large_static_file_modified_mid_stream_aborts_cleanly() {
     use std::io::{Read, Write};
     use std::net::TcpStream;
 
-    const SIZE: u64 = 8 * 1024 * 1024 - 17;
+    struct Case {
+        name: &'static str,
+        size: u64,
+        new_len: u64,
+    }
+    const SIZE: u64 = 8 * 1024 * 1024;
+    let cases = [
+        Case {
+            name: "trunc.bin",
+            size: SIZE - 17,
+            new_len: 64 * 1024,
+        },
+        Case {
+            name: "grow.bin",
+            size: SIZE - 17,
+            new_len: SIZE,
+        },
+        Case {
+            name: "grow-aligned.bin",
+            size: SIZE,
+            new_len: SIZE + 1,
+        },
+    ];
     let root = scratch_dir();
-    let trunc_path = root.join("trunc.bin");
-    let grow_path = root.join("grow.bin");
     let clean_path = root.join("clean.bin");
-    std::fs::File::create(&trunc_path)
-        .expect("create trunc.bin")
-        .set_len(SIZE)
-        .expect("size trunc.bin");
-    std::fs::File::create(&grow_path)
-        .expect("create grow.bin")
-        .set_len(SIZE)
-        .expect("size grow.bin");
     let clean_bytes = vec![b'z'; 400 * 1024];
     std::fs::write(&clean_path, &clean_bytes).expect("write clean.bin");
 
     let srv = spawn_echo_loop(&root, None);
 
-    for (target, file_path, new_len) in [
-        ("/trunc.bin", &trunc_path, 64 * 1024),
-        ("/grow.bin", &grow_path, SIZE + 1024 * 1024),
-    ] {
+    for Case {
+        name,
+        size,
+        new_len,
+    } in cases
+    {
+        let target = format!("/{name}");
+        let file_path = root.join(name);
+        let file = std::fs::File::create(&file_path).expect(name);
+        file.set_len(size).expect(name);
         let mut client = TcpStream::connect_timeout(&srv.addr, T).expect("connect");
         client.set_read_timeout(Some(T)).expect("read timeout");
         client.set_write_timeout(Some(T)).expect("write timeout");
@@ -1226,7 +1385,7 @@ fn large_static_file_modified_mid_stream_aborts_cleanly() {
             .position(|w| w == b"\r\n\r\n")
             .expect("response head");
         assert!(head_end + 4 < prefix.len());
-        let expected_cl = format!("content-length: {SIZE}");
+        let expected_cl = format!("content-length: {size}");
         assert!(
             String::from_utf8_lossy(&prefix[..head_end])
                 .to_ascii_lowercase()
@@ -1234,12 +1393,7 @@ fn large_static_file_modified_mid_stream_aborts_cleanly() {
             "{target}: missing {expected_cl}"
         );
 
-        std::fs::File::options()
-            .write(true)
-            .open(file_path)
-            .expect("open for mutation")
-            .set_len(new_len)
-            .expect("resize file");
+        file.set_len(new_len).expect("resize file");
 
         let mut rest = Vec::new();
         match client.read_to_end(&mut rest) {
@@ -1256,8 +1410,8 @@ fn large_static_file_modified_mid_stream_aborts_cleanly() {
         }
         let total = (prefix.len() - head_end - 4) + rest.len();
         assert!(
-            total < SIZE as usize,
-            "{target}: expected aborted transfer < {SIZE}, got {total}"
+            total < size as usize,
+            "{target}: expected aborted transfer < {size}, got {total}"
         );
     }
 
