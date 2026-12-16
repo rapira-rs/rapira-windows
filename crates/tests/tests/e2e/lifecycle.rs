@@ -280,7 +280,7 @@ fn queued_clients_gone_do_not_use_the_max_requests_quota() -> anyhow::Result<()>
     Ok(())
 }
 
-/// max_requests = 2 is a quota of 3, so the storm recycles the app many times. Each recycle boots the app again in the same process, and no request fails.
+/// With max_requests = 2 the app restarts after three requests. Keep clients active across two restarts.
 #[test]
 fn max_requests_restarts_the_app_without_losing_requests() {
     struct Case {
@@ -306,8 +306,12 @@ fn max_requests_restarts_the_app_without_losing_requests() {
             .json_log()
             .spawn();
         wait_serving(&srv, "http", 1);
+        let log = srv.log_file();
         let storm = storm(srv.addr, 8);
-        std::thread::sleep(Duration::from_secs(2));
+        // Each request opens a socket. Stop after the third boot to limit port use on fast runners.
+        let restarted = poll(Duration::from_secs(2), || {
+            (server_log::app_contexts(&log, "booted").len() >= 3).then_some(())
+        });
         let tally = storm.halt();
         assert_eq!(
             (tally.failed, tally.refused, tally.dropped),
@@ -318,10 +322,9 @@ fn max_requests_restarts_the_app_without_losing_requests() {
             diagnostics(&srv)
         );
         assert!(tally.ok > 0, "{}: the storm got no response", case.name);
-        let log = srv.log_file();
         assert!(
-            server_log::app_contexts(&log, "booted").len() >= 2,
-            "{}: the app booted again\n{}",
+            restarted.is_some(),
+            "{}: the app did not restart twice\n{}",
             case.name,
             diagnostics(&srv)
         );
