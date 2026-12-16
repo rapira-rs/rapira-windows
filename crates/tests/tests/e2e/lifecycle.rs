@@ -162,6 +162,58 @@ fn an_idle_server_stops_on_ctrl_break() {
     }
 }
 
+#[test]
+fn the_server_replaces_a_stale_pidfile() -> anyhow::Result<()> {
+    let dir = scratch_dir();
+    let pidfile = dir.join("rapira.pid");
+    std::fs::write(&pidfile, "1234567890\n")?;
+    let mut srv = Spawn::http(Mode::Dispatcher, fixture_path("shared/echo-worker.php"))
+        .toml(&format!(
+            "[server]\npidfile = {}",
+            toml_string(&pidfile.to_string_lossy())
+        ))
+        .spawn();
+    wait_serving(&srv, "http", 1);
+    assert_eq!(
+        std::fs::read_to_string(&pidfile)?.trim(),
+        srv.pid().to_string()
+    );
+    srv.stop();
+    assert!(!pidfile.try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn a_fatal_opcache_exit_removes_the_pidfile_and_spool() -> anyhow::Result<()> {
+    if php_version().starts_with("8.4.") && php_extension("php_opcache.dll").is_none() {
+        tests::assert_skip_allowed("opcache");
+        return Ok(());
+    }
+    let dir = scratch_dir();
+    let pidfile = dir.join("rapira.pid");
+    let uploads = dir.join("uploads");
+    let ini = std::fs::read_to_string(tests::fixture("ini/shared/php.ini"))?;
+    let Exited { status, log } =
+        Spawn::http(Mode::Dispatcher, fixture_path("shared/echo-worker.php"))
+            .toml(&format!(
+                "[server]\npidfile = {}",
+                toml_string(&pidfile.to_string_lossy())
+            ))
+            .http_extra(&format!(
+                "[http.uploads]\ndir = {}",
+                toml_string(&uploads.to_string_lossy())
+            ))
+            .php_ini(&format!(
+                "{ini}\nopcache.enable = 1\nopcache.file_cache_only = 1\n"
+            ))
+            .boot_failure();
+    assert_eq!(status.code(), Some(-2), "{log}");
+    assert!(log.contains("opcache.file_cache_only"), "{log}");
+    assert!(!pidfile.try_exists()?);
+    assert!(std::fs::read_dir(uploads)?.next().is_none());
+    Ok(())
+}
+
 /// The held request keeps the stop open. The pidfile names the server until it exits.
 #[test]
 fn the_pidfile_names_the_server_until_its_exit() {

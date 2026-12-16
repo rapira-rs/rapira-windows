@@ -155,11 +155,19 @@ mod console {
 pub fn serve(settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<()> {
     info!(target: "rapira", "rapira_windows v{} starting", env!("CARGO_PKG_VERSION"));
 
+    let pidfile = settings
+        .server
+        .pidfile
+        .as_deref()
+        .map(PidFile::claim)
+        .transpose()
+        .context("claiming pidfile")?;
     let obs = settings
         .observability
         .map(rapira_observability::Server::from_settings)
         .transpose()
         .context("preparing observability")?;
+    let has_grpc = settings.grpc.is_some();
     let mut plugins: Vec<(Box<dyn Plugin>, PoolSettings)> = Vec::new();
     if let Some(http) = settings.http {
         let pool = http.pool.clone();
@@ -174,20 +182,29 @@ pub fn serve(settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<()> {
     let _console = console::Watcher::install(Arc::clone(&wake))
         .context("installing console control handler")?;
 
+    // OPcache can call exit() before PHP startup returns.
+    // https://github.com/php/php-src/blob/8aaada3f9605d81a38b8240f93c7389dfbc77ef9/ext/opcache/zend_accelerator_debug.c#L91
+    unsafe extern "C" {
+        fn atexit(callback: extern "C" fn()) -> i32;
+    }
+    extern "C" fn cleanup() {
+        rapira_sapi::exit::cleanup();
+    }
+    // SAFETY: The callback uses only process-wide state.
+    ensure!(
+        unsafe { atexit(cleanup) } == 0,
+        "registering startup cleanup"
+    );
+
     let mut engine = rapira_sapi::Engine::start(
         &crate::PLUGIN_REGISTERS,
         plugins.iter().map(|(_, pool)| pool),
         php_ini,
     )?;
-    let _pidfile = settings
-        .server
-        .pidfile
-        .as_deref()
-        .map(PidFile::write)
-        .transpose()
-        .context("writing pidfile")?;
+    if let Some(pidfile) = &pidfile {
+        pidfile.publish().context("writing pidfile")?;
+    }
 
-    let has_grpc = plugins.iter().any(|(plugin, _)| plugin.name() == "grpc");
     let mut rt_builder = tokio::runtime::Builder::new_multi_thread();
     rt_builder.enable_all();
     if has_grpc {
@@ -313,13 +330,11 @@ pub fn serve(settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<()> {
         thread.join().expect("observability caught its panic");
     }
     drop(engine);
+    let deadline = deadline.expect("the supervisor sets a deadline before drain");
     if let Some(otel) = otel {
-        let left = deadline
-            .expect("Action::Finish only occurs after Action::BeginDrain sets deadline")
-            .saturating_duration_since(Instant::now());
-        otel.shutdown(left);
+        otel.shutdown(deadline.saturating_duration_since(Instant::now()));
     }
-    rt.shutdown_background();
+    rt.shutdown_timeout(deadline.saturating_duration_since(Instant::now()));
     ensure!(!failed, "a server listener stopped");
     Ok(())
 }
