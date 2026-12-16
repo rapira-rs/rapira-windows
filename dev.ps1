@@ -127,6 +127,11 @@ if ($Task -eq 'stubs') {
         $env:PHP_DEVEL_DIR = $Devel
         $env:LIBCLANG_PATH = $llvmDirectory
         $env:CLANG_PATH = $clangPath
+        if ($osArchitecture -eq 'arm64') {
+            # AWS-LC uses clang-cl for the ARM64 assembly files.
+            Assert-File (Join-Path $llvmDirectory 'clang-cl.exe')
+            $env:PATH = "$llvmDirectory;$env:PATH"
+        }
     }
 }
 
