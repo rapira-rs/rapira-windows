@@ -9,13 +9,35 @@ Rapira is a PHP application server written in Rust for Windows. One server proce
 
 ## Install
 
-Install the [Microsoft Visual C++ Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist) for your architecture, then run the PowerShell installer:
+### WinGet
+
+WinGet installs Rapira with ZTS PHP 8.6 and the matching Visual C++ Redistributable for x64 or ARM64. You do not need a separate PHP installation.
+
+```powershell
+winget install --id Rapira.Rapira --exact --source winget
+```
+
+Open a new terminal. Run `rapira --version` to check the installation. Keep your application and configuration files outside the installation directory.
+
+Stop Rapira before you upgrade.
+
+```powershell
+winget upgrade --id Rapira.Rapira --exact --source winget
+```
+
+Open a new terminal after the upgrade. WinGet can leave entries for old versions on `PATH` after an upgrade or uninstall.
+
+### PowerShell and ZIP archives
+
+Use these methods if you need PHP 8.4 or 8.5 or if WinGet is unavailable. First, install the [Microsoft Visual C++ Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist) for your architecture.
+
+Run the PowerShell installer for the latest stable release with PHP 8.6.
 
 ```powershell
 irm https://rapira.rs/install.ps1 | iex
 ```
 
-The installer detects x64 or ARM64, downloads the latest stable PHP 8.6 bundle, verifies its SHA256 checksum, installs to `%LOCALAPPDATA%\Programs\Rapira`, and adds that directory to your user `PATH`. To install PHP 8.4, PHP 8.5, or another directory, download [install.ps1](install.ps1) and pass `-PhpVersion` or `-InstallDirectory`:
+The installer detects x64 or ARM64 and verifies the SHA-256 checksum. It installs Rapira in `%LOCALAPPDATA%\Programs\Rapira` and adds that directory to your user `PATH`. To select another PHP version or directory, download [install.ps1](install.ps1) and use `-PhpVersion` or `-InstallDirectory`.
 
 ```powershell
 & ([scriptblock]::Create((Get-Content -LiteralPath .\install.ps1 -Raw))) -PhpVersion 8.5 -InstallDirectory C:\tools\rapira
