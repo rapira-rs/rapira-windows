@@ -26,6 +26,11 @@ pub enum PhpIni {
     File(PathBuf),
 }
 
+enum Ini {
+    Server(PhpIni),
+    Cli(CliIniConfig),
+}
+
 static INI_ENTRIES: OnceLock<CString> = OnceLock::new();
 static INI_PATH_OVERRIDE: OnceLock<CString> = OnceLock::new();
 
@@ -247,13 +252,6 @@ impl Engine {
         pools: impl IntoIterator<Item = &'a PoolSettings>,
         php_ini: PhpIni,
     ) -> anyhow::Result<Self> {
-        static STARTED: AtomicBool = AtomicBool::new(false);
-        check_linked_php()?;
-        #[cfg(php84)]
-        ensure!(
-            rapira_bundle::vfs().is_none(),
-            "in-memory VFS requires PHP 8.5 or later; use --extract-dir or RAPIRA_EXTRACT_DIR"
-        );
         let mut workers = 0usize;
         for pool in pools {
             workers = workers
@@ -262,6 +260,25 @@ impl Engine {
         }
         let expected_threads = c_int::try_from(workers.saturating_add(1))
             .context("too many PHP worker threads for TSRM")?;
+        Self::start_inner(register, expected_threads, Ini::Server(php_ini))
+    }
+
+    pub(crate) fn start_cli(ini: CliIniConfig) -> anyhow::Result<Self> {
+        Self::start_inner(&[], 2, Ini::Cli(ini))
+    }
+
+    fn start_inner(
+        register: &'static [unsafe extern "C" fn()],
+        expected_threads: c_int,
+        ini: Ini,
+    ) -> anyhow::Result<Self> {
+        static STARTED: AtomicBool = AtomicBool::new(false);
+        check_linked_php()?;
+        #[cfg(php84)]
+        ensure!(
+            rapira_bundle::vfs().is_none(),
+            "in-memory VFS requires PHP 8.5 or later; use --extract-dir or RAPIRA_EXTRACT_DIR"
+        );
         ensure!(
             !STARTED.swap(true, Ordering::Relaxed),
             "the PHP engine can start only once per process"
@@ -269,43 +286,49 @@ impl Engine {
 
         let has_phprc = std::env::var_os("PHPRC").is_some_and(|v| !v.is_empty());
 
-        let mut module = module::build_sapi_module();
+        let cli = matches!(ini, Ini::Cli(_));
+        let mut module = module::build_sapi_module(cli)?;
         #[cfg(not(php84))]
         if rapira_bundle::vfs().is_some() {
             module.get_stat = Some(rapira_vfs_get_stat);
         }
 
         let mut ini_entries_buf = String::new();
-        match php_ini {
-            PhpIni::Default => {}
-            PhpIni::Isolated => {
-                if !has_phprc {
-                    module.php_ini_ignore = 1;
-                    push_bundled_extensions_ini(&mut ini_entries_buf, "");
-                }
+        let ini_path = match ini {
+            Ini::Cli(ini) => {
+                module.php_ini_ignore = c_int::from(ini.ignore_ini);
+                ini_entries_buf = crate::cli::build_cli_ini_entries(&ini.entries)?;
+                ini.path
             }
-            PhpIni::Inline(text) => {
-                if !has_phprc {
-                    module.php_ini_ignore = 1;
-                    push_bundled_extensions_ini(&mut ini_entries_buf, &text);
-                    ini_entries_buf.push_str(&text);
-                    if !ini_entries_buf.ends_with('\n') {
-                        ini_entries_buf.push('\n');
-                    }
-                }
+            Ini::Server(PhpIni::Default) => None,
+            Ini::Server(_) if has_phprc => None,
+            Ini::Server(PhpIni::Isolated) => {
+                module.php_ini_ignore = 1;
+                push_bundled_extensions_ini(&mut ini_entries_buf, "");
+                None
             }
-            PhpIni::File(path) => {
-                if !has_phprc {
-                    let clean_path = rapira_bundle::strip_verbatim(&path);
-                    let existing_ini = std::fs::read_to_string(&clean_path).unwrap_or_default();
-                    push_bundled_extensions_ini(&mut ini_entries_buf, &existing_ini);
-                    let c_path = CString::new(clean_path.to_string_lossy().as_bytes())
-                        .context("php.ini path contains NUL byte")?;
-                    let stored = INI_PATH_OVERRIDE.get_or_init(|| c_path);
-                    module.php_ini_ignore = 1;
-                    module.php_ini_path_override = stored.as_ptr().cast_mut();
+            Ini::Server(PhpIni::Inline(text)) => {
+                module.php_ini_ignore = 1;
+                push_bundled_extensions_ini(&mut ini_entries_buf, &text);
+                ini_entries_buf.push_str(&text);
+                if !ini_entries_buf.ends_with('\n') {
+                    ini_entries_buf.push('\n');
                 }
+                None
             }
+            Ini::Server(PhpIni::File(path)) => {
+                module.php_ini_ignore = 1;
+                let existing_ini = std::fs::read_to_string(&path).unwrap_or_default();
+                push_bundled_extensions_ini(&mut ini_entries_buf, &existing_ini);
+                Some(path)
+            }
+        };
+        if let Some(path) = ini_path {
+            let path = rapira_bundle::strip_verbatim(&path);
+            let path = CString::new(path.to_string_lossy().as_bytes())
+                .context("php.ini path contains NUL byte")?;
+            module.php_ini_path_override =
+                INI_PATH_OVERRIDE.get_or_init(|| path).as_ptr().cast_mut();
         }
 
         let ini_entries_ptr = if ini_entries_buf.is_empty() {
@@ -341,9 +364,11 @@ impl Engine {
         };
         ensure!(started, "php_module_startup failed");
         // SAFETY: MINIT completed and no PHP worker threads are running yet.
-        unsafe {
-            rapira_install_request_hooks();
-            rapira_set_opcache_restart_hook(Some(crate::worker::opcache_restart_scheduled));
+        if !cli {
+            unsafe {
+                rapira_install_request_hooks();
+                rapira_set_opcache_restart_hook(Some(crate::worker::opcache_restart_scheduled));
+            }
         }
         crate::env::install();
         crate::context::intern_server_strings();

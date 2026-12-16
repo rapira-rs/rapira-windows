@@ -1,6 +1,7 @@
 pub mod bindings;
 
 pub mod callbacks;
+mod cli;
 mod context;
 mod diagnostics;
 mod engine;
@@ -26,6 +27,7 @@ pub mod zend;
 use std::ffi::c_int;
 
 pub use bindings::*;
+pub use cli::{CliIniConfig, run_cli};
 pub use context::HttpIdentity;
 pub use engine::{Engine, PhpIni, linked_php_version};
 pub use types::{Addr, CgiExchange, CgiResponder, Request};

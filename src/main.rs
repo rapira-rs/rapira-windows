@@ -1,9 +1,11 @@
 use anyhow::{Context, bail, ensure};
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
 mod logging;
 mod pack;
+mod php;
 mod pidfile;
 mod server;
 mod settings;
@@ -33,6 +35,8 @@ enum Commands {
     Serve(ServeArgs),
     /// Pack a PHP application directory into a standalone executable.
     Pack(pack::PackArgs),
+    /// Run a PHP script with the embedded interpreter.
+    Php(php::PhpArgs),
 }
 
 #[derive(Args)]
@@ -42,9 +46,13 @@ struct ServeArgs {
     config: PathBuf,
 }
 
-fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<ExitCode> {
     let cli = Cli::parse();
     match cli.command {
+        Some(Commands::Php(args)) => {
+            ensure!(cli.extract_dir.is_none(), "--extract-dir cannot be combined with php");
+            return php::run(args).map(ExitCode::from);
+        }
         Some(Commands::Serve(args)) => {
             if cli.extract_dir.is_some() {
                 bail!(
@@ -97,7 +105,7 @@ fn main() -> anyhow::Result<()> {
                 };
                 let settings = settings::resolve(&config_path)?;
                 logging::init(&settings.log);
-                return server::serve(settings, php_ini);
+                return server::serve(settings, php_ini).map(|()| ExitCode::SUCCESS);
             }
             if cli.extract_dir.is_some() {
                 bail!("--extract-dir requires an embedded application bundle");
@@ -107,4 +115,5 @@ fn main() -> anyhow::Result<()> {
             Ok(())
         }
     }
+    .map(|()| ExitCode::SUCCESS)
 }

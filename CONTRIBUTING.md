@@ -7,7 +7,7 @@ This repository contains the Windows server, the PHP SAPI, and the HTTP and gRPC
 - Windows 10, Windows 11, or Windows Server on x64, or Windows 11 on ARM64
 - Native PowerShell 7
 - Visual Studio C++ Build Tools with the native x64 or ARM64 MSVC toolset and a Windows SDK
-- Native LLVM with `clang.exe` and `libclang.dll`
+- Native LLVM with `clang.exe`, `libclang.dll`, and `clang-cl.exe` on ARM64
 - Native CMake for ARM64 dependency builds
 - Rust stable; `rust-toolchain.toml` selects the stable channel
 - Network access to the official PHP 8.4, 8.5, or 8.6 release source
@@ -75,9 +75,9 @@ clangd reads the generated commands from the ignored `target/clangd` directory. 
 
 | Path | Contents |
 | --- | --- |
-| `src/` | CLI (`serve`, `pack`), configuration boot, logging, pidfile, console control, and interpreter pool startup |
+| `src/` | CLI (`serve`, `pack`, `php`), configuration boot, logging, pidfile, console control, and interpreter pool startup |
 | `crates/bundle` | Application archive encoding, PE64 executable trailer embedding, content-addressed extraction, and in-memory `/app` VFS |
-| `crates/sapi` | PHP SAPI, interpreter pools, per-thread states and counters, shared pool work queues, watchdog, C glue, bindings, request loops, and base PHP stubs |
+| `crates/sapi` | PHP SAPI, CLI script execution, interpreter pools, per-thread states and counters, shared pool work queues, watchdog, C glue, bindings, request loops, and base PHP stubs |
 | `crates/php_build` | Native PHP discovery, C compilation, and linking |
 | `crates/config` | Shared `[server]`, `[log]`, pool settings, listener addresses, and pipeline validation |
 | `crates/net` | Prepared TCP listeners and `WSAEventSelect` accept loop |

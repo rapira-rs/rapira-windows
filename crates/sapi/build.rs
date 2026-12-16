@@ -7,6 +7,7 @@ const ALLOWED_BINDINGS: &[&str] = include!("allowed_bindings.rs");
 
 const C_FILES: &[&str] = &[
     "wrapper.c",
+    "cli.c",
     "module.c",
     "rapira_classes.c",
     "rapira_dispatcher.c",

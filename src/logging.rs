@@ -6,6 +6,13 @@ use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Layer};
 
+pub fn init_cli() {
+    init(&LogSettings {
+        level: rapira_config::LogLevel::Warn,
+        ..LogSettings::default()
+    });
+}
+
 pub fn init(log: &LogSettings) {
     let filter = build_filter(std::env::var("RUST_LOG").ok().as_deref(), log);
     let tty: bool = io::stderr().is_terminal();

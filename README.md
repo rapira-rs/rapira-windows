@@ -44,10 +44,21 @@ rapira serve rapira.toml
 
 See the [quickstart guide](https://rapira.rs/docs/intro/quickstart) for complete examples and [examples](examples/) for sample configurations.
 
+## Run a PHP script
+
+Use `rapira php` to run a script once with the embedded ZTS interpreter. This command uses the CLI SAPI and returns the exit code of the script.
+
+```powershell
+rapira php -d memory_limit=256M script.php --verbose
+```
+
+Use `-c PATH` to select an INI file or directory. Use `-n` to ignore the INI files. Each `-d KEY=VALUE` sets one directive. The script receives the arguments after its name in `$argv`. Press Ctrl+C or Ctrl+Break to stop the script with exit code 130.
+
 ## Windows notes
 
 - **Listeners**: `http.listen`, `grpc.listen`, and `observability.listen` accept TCP addresses (`host:port` or `:port`). `unix:` addresses are not supported.
-- **Process control**: `CTRL_C_EVENT` or `CTRL_BREAK_EVENT` starts a graceful drain, and a second event exits immediately with code 130. POSIX reload and status signals (`SIGHUP`, `SIGUSR1`, `SIGUSR2`) and Windows Service Control Manager integration are not included; use [WinSW](https://github.com/winsw/winsw) to run Rapira as a Windows service.
+- **Server control**. Press Ctrl+C or Ctrl+Break to drain the server. A second event stops the process immediately with exit code 130. Use [WinSW](https://github.com/winsw/winsw) to run Rapira as a Windows service.
+- **PID file**. Set `server.pidfile` to a file that only Rapira uses. The server locks the file and clears a stale PID before PHP starts. It writes its PID after PHP starts and removes the file at exit.
 - **Standalone bundles**: `rapira pack` embeds the application into a PE64 `rapira.exe` (mounted read-only at `/app` on PHP 8.5+, or extracted with `--extract-dir`). Keep `php8ts.dll`, its runtime DLLs, and `ext\` alongside the packed executable or on `PATH`.
 
 ## Documentation

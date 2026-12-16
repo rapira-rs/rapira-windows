@@ -486,6 +486,22 @@ enum Entrypoint {
 }
 
 impl Spawn {
+    /// Run a CLI script in its own console process group with the test PHP runtime.
+    pub fn php() -> Command {
+        super::console::prepare();
+        let mut cmd = Command::new(rapira_bin());
+        apply_runtime_env(&mut cmd);
+        clear_otel_env(&mut cmd);
+        cmd.arg("php")
+            .creation_flags(CREATE_NEW_PROCESS_GROUP)
+            .env_remove("PHPRC")
+            .env_remove("PHP_INI_SCAN_DIR")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        cmd
+    }
+
     /// An `[http]` pool in `mode` over `fixture`. `Server::addr` is its listener.
     pub fn http(mode: Mode, fixture: impl Into<PathBuf>) -> Spawn {
         Spawn {
