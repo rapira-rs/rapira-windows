@@ -72,11 +72,11 @@ echo json_encode([
         String::from_utf8_lossy(&out.stderr)
     );
     let json: Value = serde_json::from_slice(&out.stdout).expect("valid JSON output from script");
-    let expected_cwd = canonical_path(&work).unwrap();
     let expected_target = canonical_path(&target).unwrap();
     assert_eq!(json["sapi"], "cli");
     assert_eq!(json["has_binary"], true);
-    assert_eq!(json["cwd"], expected_cwd.to_string_lossy().as_ref());
+    // getcwd() keeps the short Windows path passed at launch. __FILE__ resolves it.
+    assert_eq!(json["cwd"], work.to_string_lossy().as_ref());
     assert_eq!(json["mode"], "Classic");
     assert_eq!(json["argc"], 4);
     assert_eq!(
