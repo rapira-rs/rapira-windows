@@ -197,7 +197,7 @@ pub fn serve(settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<()> {
     );
 
     let mut engine = rapira_sapi::Engine::start(
-        &crate::PLUGIN_REGISTERS,
+        crate::PLUGIN_REGISTERS,
         plugins.iter().map(|(_, pool)| pool),
         php_ini,
     )?;
@@ -226,6 +226,8 @@ pub fn serve(settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<()> {
         engine.set_otel_sink(otel.sink());
     }
     let (stop, _) = watch::channel(false);
+    #[cfg(feature = "temporal")]
+    rapira_temporal::init(rt.handle().clone(), stop.subscribe());
     let grace = settings.server.drain_grace();
     let mut services = Vec::new();
     for (plugin, cfg) in plugins {

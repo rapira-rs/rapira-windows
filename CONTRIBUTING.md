@@ -32,6 +32,14 @@ The PHP helper verifies source hashes, native tools and output binaries, ZTS hea
 
 PHP 8.4 and 8.5 ARM64 dependencies have a separate cache below the temporary directory. Both versions use the same dependency profile. CI saves this cache before PHP compilation, so a PHP build failure retains the completed dependencies. The source manifest and dependency build scripts determine the cache key.
 
+## Optional Temporal bridge
+
+Use `-Temporal` with `build`, `clippy`, `test`, or `test_e2e` to enable the Cargo feature `temporal`. The server registers the `Temporal\Internal\Bridge` runtime and exceptions during PHP startup. The bridge uses the server IO runtime and receives the server stop signal. The default build and `rapira php` omit these classes.
+
+```powershell
+.\dev.ps1 -Devel $env:PHP_DEVEL_DIR -Runtime $env:PHP_RUNTIME -Task test_e2e -Temporal -TestFilter temporal
+```
+
 ## Tests
 
 Run the workspace unit tests and the binary-driven end-to-end tests:
@@ -87,6 +95,7 @@ clangd reads the generated commands from the ignored `target/clangd` directory. 
 | `crates/interceptors/auth` | gRPC bearer-token authentication with constant-time SHA-256 verification |
 | `crates/plugins/http` | HTTP/1.1 server, sharded `LocalSet` I/O, and `Rapira\Http` PHP API |
 | `crates/plugins/grpc` | Unary and server-streaming gRPC, gRPC-Web, Connect, and `Rapira\Grpc` PHP API |
+| `crates/plugins/temporal` | Optional Temporal runtime and exceptions for PHP server workers |
 | `crates/middleware/static_files` | Built-in `static` HTTP middleware |
 | `crates/middleware/compress` | Built-in `compress` HTTP middleware for gzip and zstd responses |
 | `crates/tests` | Binary-driven tests, clients, and fixtures |

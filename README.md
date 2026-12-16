@@ -54,6 +54,10 @@ rapira php -d memory_limit=256M script.php --verbose
 
 Use `-c PATH` to select an INI file or directory. Use `-n` to ignore the INI files. Each `-d KEY=VALUE` sets one directive. The script receives the arguments after its name in `$argv`. Press Ctrl+C or Ctrl+Break to stop the script with exit code 130.
 
+## Optional Temporal bridge
+
+Build with [`-Temporal`](CONTRIBUTING.md#optional-temporal-bridge) to use `Temporal\Internal\Bridge\Runtime`, `BridgeException`, `RpcException`, and `DeadlockError` in server workers. The bridge supplies the runtime and exceptions only. The default build and `rapira php` omit these classes.
+
 ## Windows notes
 
 - **Listeners**: `http.listen`, `grpc.listen`, and `observability.listen` accept TCP addresses (`host:port` or `:port`). `unix:` addresses are not supported.

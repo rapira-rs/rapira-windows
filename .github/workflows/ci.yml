@@ -137,6 +137,8 @@ jobs:
         run: ./ci/test-install.ps1 -Bundle "$env:RUNNER_TEMP\bundle" -E2e $env:INSTALL_E2E
       - name: Installer with PowerShell 7
         run: ./ci/test-install.ps1 -Bundle "$env:RUNNER_TEMP\bundle" -E2e $env:INSTALL_E2E
+      - name: Test the optional Temporal bridge
+        run: ./dev.ps1 -Task test_e2e -Temporal -TestFilter temporal -Devel $env:PHP_DEVEL_DIR -Runtime $env:PHP_RUNTIME
 
   coverage:
     needs: prepare

@@ -47,6 +47,7 @@ mod ported_tests;
 mod registry;
 mod static_files;
 mod streaming;
+mod temporal;
 mod timeout_tests;
 mod watchdog;
 mod windows_lifecycle;
