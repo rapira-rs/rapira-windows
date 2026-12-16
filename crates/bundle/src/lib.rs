@@ -18,7 +18,7 @@ pub use embed::{
     strip_verbatim,
 };
 pub use vfs::{
-    DirEntry, GLOB_BRACE, GLOB_MARK, GLOB_NOCHECK, GLOB_NOESCAPE, GLOB_NOSORT, GLOB_ONLYDIR,
+    DirEntry, GLOB_BRACE, GLOB_MARK, GLOB_NOCHECK, GLOB_NOSORT, GLOB_ONLYDIR, GlobItem, GlobLimits,
     GlobLookup, Vfs, VfsDirError, VfsLookup, VfsMeta, VfsNode, has_non_file_scheme, is_vfs_path,
     resolve_under_vfs,
 };
