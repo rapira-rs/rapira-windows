@@ -35,23 +35,31 @@ fn count_waker() -> (Arc<CountWaker>, Waker) {
     (counter, waker)
 }
 
-fn drain_body(mut body: ResponseBody) -> (Vec<Bytes>, bool, usize) {
-    let (_cnt, waker) = count_waker();
-    let mut cx = Context::from_waker(&waker);
-    let mut chunks = Vec::new();
-    let mut pendings = 0usize;
+#[derive(Default)]
+struct DrainedBody {
+    bytes: Vec<u8>,
+    aborted: bool,
+    pending_polls: usize,
+}
+
+fn drain_body(mut body: ResponseBody) -> DrainedBody {
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut result = DrainedBody::default();
     loop {
         match Pin::new(&mut body).poll_frame(&mut cx) {
             Poll::Ready(Some(Ok(frame))) => {
                 if let Ok(data) = frame.into_data() {
-                    chunks.push(data);
+                    result.bytes.extend_from_slice(&data);
                 }
             }
-            Poll::Ready(Some(Err(_))) => return (chunks, true, pendings),
-            Poll::Ready(None) => return (chunks, false, pendings),
+            Poll::Ready(Some(Err(_))) => {
+                result.aborted = true;
+                return result;
+            }
+            Poll::Ready(None) => return result,
             Poll::Pending => {
-                pendings += 1;
-                assert!(pendings <= 4, "body stalled in drain_body");
+                result.pending_polls += 1;
+                assert!(result.pending_polls <= 4, "body stalled in drain_body");
             }
         }
     }
@@ -233,35 +241,6 @@ fn response_slot_interleavings() {
 }
 
 #[test]
-fn response_slot_cancel_respects_mark_done() {
-    struct Case {
-        name: &'static str,
-        mark_done_first: bool,
-        want_cancelled: bool,
-    }
-    let cases = [
-        Case {
-            name: "cancel before mark_done sets cancelled",
-            mark_done_first: false,
-            want_cancelled: true,
-        },
-        Case {
-            name: "cancel after mark_done does not set cancelled",
-            mark_done_first: true,
-            want_cancelled: false,
-        },
-    ];
-    for case in cases {
-        let slot = ResponseSlot::new();
-        if case.mark_done_first {
-            slot.mark_done();
-        }
-        slot.cancel_if_incomplete();
-        assert_eq!(slot.is_cancelled(), case.want_cancelled, "{}", case.name);
-    }
-}
-
-#[test]
 fn response_slot_cross_thread_stress() {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     for i in 0..1000u16 {
@@ -391,8 +370,8 @@ async fn compressed_declared_under_run_aborts() {
             "{}",
             case.name
         );
-        let (_chunks, aborted, _pendings) = drain_body(resp.into_body());
-        assert_eq!(aborted, case.want_abort, "{}", case.name);
+        let body = drain_body(resp.into_body());
+        assert_eq!(body.aborted, case.want_abort, "{}", case.name);
     }
 }
 
@@ -599,33 +578,32 @@ async fn unified_normalizer_and_stream_invariants() {
         };
         let ext = Extensions::new();
 
+        let mut head = ResponseHead::new(case.status);
+        head.known_len = case.declared_len;
         let res = match case.kind {
-            SourceKind::ShortFull => {
-                let mut head = ResponseHead::new(case.status);
-                head.known_len = case.declared_len;
+            SourceKind::ShortFull | SourceKind::ShortStreamUnderRun => {
+                let response = if matches!(case.kind, SourceKind::ShortFull) {
+                    ShortResponse::full(head, Bytes::from_static(b"hello"))
+                } else {
+                    ShortResponse {
+                        head,
+                        body: Bytes::from_static(b"hel"),
+                        rest: Some(Box::new(VecStream(vec![Ok(Bytes::from_static(b"lo"))]))),
+                    }
+                };
                 build_short_response(
                     &chain,
-                    0,
                     case.is_head,
                     false,
-                    &ext,
-                    ShortResponse::full(head, Bytes::from_static(b"hello")),
+                    ShortCircuit {
+                        outer_depth: 0,
+                        response,
+                        extensions: ext,
+                    },
                 )
                 .await
             }
-            SourceKind::ShortStreamUnderRun => {
-                let mut head = ResponseHead::new(case.status);
-                head.known_len = case.declared_len;
-                let short = ShortResponse {
-                    head,
-                    body: Bytes::from_static(b"hel"),
-                    rest: Some(Box::new(VecStream(vec![Ok(Bytes::from_static(b"lo"))]))),
-                };
-                build_short_response(&chain, 0, case.is_head, false, &ext, short).await
-            }
             SourceKind::PhpComplete | SourceKind::PhpTruncated => {
-                let mut head = ResponseHead::new(case.status);
-                head.known_len = case.declared_len;
                 build_php_response(
                     &chain,
                     case.is_head,
@@ -645,8 +623,6 @@ async fn unified_normalizer_and_stream_invariants() {
                 tx.try_send(Chunk::Data(Bytes::from_static(b"hello")))
                     .unwrap();
                 tx.try_send(Chunk::End).unwrap();
-                let mut head = ResponseHead::new(case.status);
-                head.known_len = case.declared_len;
                 build_php_response(
                     &chain,
                     case.is_head,
@@ -677,13 +653,12 @@ async fn unified_normalizer_and_stream_invariants() {
             case.name
         );
 
-        let (chunks, aborted, pendings) = drain_body(resp.into_body());
-        let body: Vec<u8> = chunks.iter().flat_map(|c| c.iter().copied()).collect();
-        assert_eq!(body, case.want_body, "{}", case.name);
-        assert_eq!(aborted, case.want_abort, "{}", case.name);
+        let body = drain_body(resp.into_body());
+        assert_eq!(body.bytes, case.want_body, "{}", case.name);
+        assert_eq!(body.aborted, case.want_abort, "{}", case.name);
         if case.want_pending_before_abort {
             assert!(
-                pendings >= 1,
+                body.pending_polls >= 1,
                 "{}: expected flush yield before abort",
                 case.name
             );
@@ -740,7 +715,7 @@ async fn complete_response_encoding_offloads_large_bodies() {
     }
     let cases = [
         Case {
-            name: "body at inline threshold encodes on shard thread",
+            name: "body at inline threshold encodes on the current thread",
             size: INLINE_ENCODE_MAX,
             want_offloaded: false,
         },
@@ -751,7 +726,7 @@ async fn complete_response_encoding_offloads_large_bodies() {
         },
     ];
 
-    let shard_tid = std::thread::current().id();
+    let current_tid = std::thread::current().id();
     for case in cases {
         let seen = Arc::new(Mutex::new(None));
         let chain = MiddlewareChain::new(vec![Arc::new(ThreadRecordingMw {
@@ -772,12 +747,11 @@ async fn complete_response_encoding_offloads_large_bodies() {
         )
         .await
         .expect(case.name);
-        let (chunks, aborted, _) = drain_body(resp.into_body());
-        assert!(!aborted, "{}", case.name);
-        let got: Vec<u8> = chunks.iter().flat_map(|c| c.iter().copied()).collect();
-        assert_eq!(got, payload, "{}", case.name);
+        let body = drain_body(resp.into_body());
+        assert!(!body.aborted, "{}", case.name);
+        assert_eq!(body.bytes, payload, "{}", case.name);
         let ran_on = seen.lock().unwrap().expect("encoder ran");
-        assert_eq!(ran_on != shard_tid, case.want_offloaded, "{}", case.name);
+        assert_eq!(ran_on != current_tid, case.want_offloaded, "{}", case.name);
     }
 }
 

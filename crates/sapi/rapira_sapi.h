@@ -213,7 +213,8 @@ void rapira_dispatcher_release(void);
 void rapira_dispatcher_forget(void);
 
 // Rust callbacks.
-extern void rapira_rs_finish_response(void);
+extern void rapira_rs_finish_response(bool flush_failed);
+bool rapira_flush_failed(void);
 extern void rapira_rs_env_clear(void);
 char *rapira_sapi_getenv(const char *name, size_t name_len);
 void rapira_env_install(void);
@@ -297,7 +298,7 @@ rapira_prop_obj_or_null(zend_class_entry *ce, zend_object *obj,
     }
 }
 void rapira_unit_wire(zend_class_entry *ce);
-void rapira_register_post_reader(void);
+void rapira_install_request_hooks(void);
 
 #if PHP_VERSION_ID >= 80500
 void rapira_vfs_minit(void);

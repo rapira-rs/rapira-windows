@@ -235,17 +235,25 @@ PHP_RSHUTDOWN_FUNCTION(rapira) {
         zend_end_try();
     }
 #endif
-    // php_header runs header callbacks; bailout leaves RSHUTDOWN to seal the response later.
+    // php_header runs the header callback of the app. From php-8.4.28 and
+    // php-8.5.13, a bailout that leaves an RSHUTDOWN ends the process:
     // https://github.com/php/php-src/security/advisories/GHSA-g3vh-838c-65v7
-    zend_try { php_header(); }
-    zend_catch {
-        if (CG(unclean_shutdown)) {
-            rapira_reclaim_leaked_fibers();
+    // An output handler bailout leaves OG(running) set until
+    // php_output_deactivate. Skip php_header so it cannot commit a 200 head.
+    if (OG(running) != NULL) {
+        rapira_rs_finish_response(true);
+    } else {
+        zend_try { php_header(); }
+        zend_catch {
+            rapira_rs_finish_response(true);
+            if (CG(unclean_shutdown)) {
+                rapira_reclaim_leaked_fibers();
+            }
+            return FAILURE;
         }
-        return FAILURE;
+        zend_end_try();
+        rapira_rs_finish_response(false);
     }
-    zend_end_try();
-    rapira_rs_finish_response();
     rapira_dispatcher_release();
     if (CG(unclean_shutdown)) {
         rapira_reclaim_leaked_fibers();

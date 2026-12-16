@@ -121,9 +121,21 @@ pub(crate) fn forget_held(ptr: *const ()) {
     let _ = with_active(|w| w.forget_held(ptr));
 }
 
-/// Decrements unsettled count and refreshes worker execution progress when other units remain unsettled during script execution.
-pub(crate) fn on_unit_settled() {
-    let _ = with_active(|w| w.on_unit_settled());
+/// Result of a Dispatcher unit on the PHP worker.
+pub enum Outcome {
+    Success,
+    Failure,
+}
+
+impl Outcome {
+    /// Count the result and release one unit on the worker that received it.
+    pub fn record(self) {
+        let _ = with_active(|w| {
+            let errored = matches!(self, Self::Failure);
+            w.pool.record_worker(w.index, Event::Handled { errored });
+            w.on_unit_settled();
+        });
+    }
 }
 
 /// Per-worker state owning Cycle, Pull, quota, OPcache wait/reload, and in-flight Dispatcher Units.
@@ -326,9 +338,8 @@ impl Worker {
 
     /// Reads OPcache state once at app boot (requires an active PHP request).
     fn note_opcache_at_boot(&self) {
-        let (state, last_restart) = opcache_state();
         self.opcache_wait.set(None);
-        match opcache_boot(state, last_restart, self.previous_end.get()) {
+        match opcache_boot(opcache_state(), self.previous_end.get()) {
             OpcacheBoot::Run => {}
             OpcacheBoot::LeaveAtFirstPull => self.mark_end(End::Recycle),
             OpcacheBoot::Wait { seen } => {
@@ -340,11 +351,9 @@ impl Worker {
 
     /// True when the app booted with OPcache off and the pending restart ran (or the state read failed).
     fn opcache_restart_ran(&self) -> bool {
-        self.opcache_wait.get().is_some_and(|seen| {
-            let (state, last_restart) = opcache_state();
-            // A read fails here only at the memory limit, and the app instance must end then.
-            state < 0 || last_restart != seen
-        })
+        self.opcache_wait
+            .get()
+            .is_some_and(|seen| opcache_state().is_none_or(|state| state.last_restart != seen))
     }
 
     /// Marks the worker idle across the pull and active before returning to PHP.
@@ -483,21 +492,19 @@ impl Worker {
 
     /// Probes non-blockingly first while keeping the execution timer armed; disarms only before parking or stopping.
     #[inline]
-    fn pull_timed(&self, wait: Wait) -> Pull {
+    fn pull_timed(&self) -> Pull {
         let mut disarmed = false;
         let got = self.pull_with(|w| {
             let got = w.next_pull(Wait::Never);
-            if !matches!(got, Pull::NoUnit) || matches!(wait, Wait::Never) {
+            if !matches!(got, Pull::NoUnit) {
                 return got;
             }
             unsafe { rapira_receive_untimed() };
             disarmed = true;
-            w.next_pull(wait)
+            w.next_pull(Wait::Forever)
         });
-        match got {
-            Pull::Closed | Pull::Reload if !disarmed => unsafe { rapira_receive_untimed() },
-            Pull::NoUnit if disarmed => unsafe { rapira_receive_timed() },
-            _ => {}
+        if !disarmed && matches!(got, Pull::Closed | Pull::Reload) {
+            unsafe { rapira_receive_untimed() };
         }
         got
     }
@@ -539,8 +546,8 @@ impl Worker {
             unsafe { run_script(script().filename()) };
             self.in_script.set(false);
             // The boot of the next app instance compares `last_restart_time` with this value.
-            let (state, last_restart) = opcache_state();
-            self.previous_end.set((state >= 0).then_some(last_restart));
+            self.previous_end
+                .set(opcache_state().map(|state| state.last_restart));
         } else {
             error!(target: "rapira", "php_request_startup() failed");
         }
@@ -611,6 +618,10 @@ impl Worker {
 
     /// Worker-mode `handle_request()` core: tears down boot request on first call, pulls one CGI unit, runs handler, and counts quota.
     fn handle_request(&self, fci: *mut zend_fcall_info, fcc: *mut zend_fcall_info_cache) -> c_int {
+        // A shutdown function can call handle_request after the script returns.
+        if !self.in_script.get() {
+            return RAPIRA_HANDLE_STOP;
+        }
         if self.first_call.replace(false) {
             if unsafe { rapira_request_teardown() } == RAPIRA_BAILOUT as c_int {
                 error!(target: "rapira", "rapira_request_teardown() bailed on first call; recycling");
@@ -621,7 +632,7 @@ impl Worker {
             unsafe { rapira_stash_boot_shutdown_functions() };
         }
         log_and_clear_last_error();
-        let ctx = match self.pull_timed(Wait::Forever) {
+        let ctx = match self.pull_timed() {
             Pull::Unit(unit) => unit.into_cgi(),
             Pull::Closed | Pull::Reload | Pull::NoUnit | Pull::Interrupted => {
                 return RAPIRA_HANDLE_STOP;
@@ -639,27 +650,37 @@ impl Worker {
                 outcome = rapira_run_handler(fci, fcc);
             }
         }
-        unsafe {
+        // SAFETY: `bound` owns the active request's `CgiExchange` on this worker thread.
+        let failed_flush = unsafe {
             bound.with_mut(|c| {
+                let failed_flush = c.errored();
                 c.begin_teardown();
                 c.mark_errored(outcome != RAPIRA_OK as c_int);
-            });
-        }
+                failed_flush
+            })
+        };
         let teardown = unsafe { rapira_request_teardown() };
+        // SAFETY: `bound` stays valid until dropped below.
+        let exchange_errored = unsafe { bound.with_mut(|c| c.errored()) };
         drop(bound);
 
-        let recycle = [outcome, teardown].contains(&(RAPIRA_BAILOUT as c_int));
-        let errored = recycle || [outcome, teardown].contains(&(RAPIRA_THROW as c_int));
+        let bailed = [outcome, teardown].contains(&(RAPIRA_BAILOUT as c_int));
+        let errored =
+            exchange_errored || bailed || [outcome, teardown].contains(&(RAPIRA_THROW as c_int));
 
         log_and_clear_last_error();
         self.pool
             .record_worker(self.index, Event::Handled { errored });
         self.tick_quota();
-        if recycle {
-            self.mark_end(End::Recycle);
+        if !bailed && !failed_flush {
+            return RAPIRA_HANDLE_CONTINUE;
+        }
+        self.mark_end(End::Recycle);
+        // A failed flush has already unwound the handler. Only a bailout needs another longjmp.
+        if bailed {
             RAPIRA_HANDLE_RECYCLE
         } else {
-            RAPIRA_HANDLE_CONTINUE
+            RAPIRA_HANDLE_STOP
         }
     }
 
@@ -822,10 +843,19 @@ impl Worker {
     }
 }
 
-fn opcache_state() -> (c_int, zend_long) {
-    let mut last_restart: zend_long = 0;
-    let state = unsafe { rapira_opcache_state(&mut last_restart) };
-    (state, last_restart)
+struct OpcacheState {
+    flags: c_int,
+    last_restart: zend_long,
+}
+
+fn opcache_state() -> Option<OpcacheState> {
+    let mut last_restart = 0;
+    // SAFETY: The worker has an active PHP request. The C function writes to a local value.
+    let flags = unsafe { rapira_opcache_state(&mut last_restart) };
+    (flags >= 0).then_some(OpcacheState {
+        flags,
+        last_restart,
+    })
 }
 
 /// Starts the boot request with `argv` of `php entrypoint.php` and builds `$_SERVER`, matching CLI.
@@ -903,30 +933,32 @@ fn run_classic_unit(ctx: Box<CgiExchange>) -> bool {
         });
         rapira_request_shutdown();
         // RSHUTDOWN seals inside a zend_try; a bailout there leaves the seal to this call.
-        bound.with_mut(|c| c.end(exec_err));
-        exec_err
+        bound.with_mut(|c| {
+            c.end(exec_err);
+            c.errored()
+        })
     }
 }
 
 /// Decides how an app boot reacts to OPcache state and the previous instance's `last_restart_time`.
 /// An instance that boots while a restart is pending has OPcache off for its whole life, and the restart runs
 /// only when no app holds the usage lock (`ZEND_RINIT_FUNCTION(zend_accelerator)` in `ZendAccelerator.c`).
-fn opcache_boot(
-    state: c_int,
-    last_restart: zend_long,
-    previous_end: Option<zend_long>,
-) -> OpcacheBoot {
-    if state < 0 {
+fn opcache_boot(state: Option<OpcacheState>, previous_end: Option<zend_long>) -> OpcacheBoot {
+    let Some(OpcacheState {
+        flags,
+        last_restart,
+    }) = state
+    else {
         return OpcacheBoot::Run;
-    }
-    if state & OPCACHE_ON != 0 {
-        return if state & OPCACHE_PENDING != 0 {
+    };
+    if flags & OPCACHE_ON != 0 {
+        return if flags & OPCACHE_PENDING != 0 {
             OpcacheBoot::LeaveAtFirstPull
         } else {
             OpcacheBoot::Run
         };
     }
-    let restart = state & (OPCACHE_PENDING | OPCACHE_RESTARTING) != 0
+    let restart = flags & (OPCACHE_PENDING | OPCACHE_RESTARTING) != 0
         || previous_end.is_some_and(|end| end != last_restart);
     if restart {
         OpcacheBoot::Wait {
@@ -966,11 +998,11 @@ pub extern "C" fn rapira_rs_handle_request(
 /// # Safety
 /// Called from C (`rapira_finish_request`) on a worker thread inside an active request whose `CgiExchange` is bound in `SG(server_context)`.
 #[unsafe(no_mangle)]
-pub extern "C" fn rapira_rs_finish_response() {
+pub extern "C" fn rapira_rs_finish_response(flush_failed: bool) {
     guard((), || unsafe {
         if let Some(c) = ctx() {
-            // Shutdown functions, destructors, and teardown flush run after `mark_errored` is set.
-            c.finish_response(fatal_error_recorded());
+            // Shutdown functions, destructors, and the teardown flush can also report a fatal error.
+            c.finish_response(flush_failed || fatal_error_recorded());
         }
     });
 }
@@ -1013,10 +1045,15 @@ pub unsafe extern "C" fn rapira_rs_try_receive(rv: *mut zval) -> bool {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rapira_rs_dispatcher_counts(pending: *mut i64, active: *mut i64) {
     guard((), || unsafe {
-        let (p, a) =
-            with_active(|w| (w.pool.pending() as i64, w.active_count() as i64)).unwrap_or((0, 0));
-        *pending = p;
-        *active = a;
+        if with_active(|w| {
+            *pending = w.pool.pending() as i64;
+            *active = w.active_count() as i64;
+        })
+        .is_none()
+        {
+            *pending = 0;
+            *active = 0;
+        }
     })
 }
 

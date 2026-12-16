@@ -1,12 +1,11 @@
 use crate::context::{Permanent, ctx, with_ctx};
 use crate::diagnostics::syslog_to_level;
-use crate::types::{BodyCursor, RequestHeaders, ResponseHeaders};
+use crate::types::{BodyCursor, BodyView, CgiBody, Chunks, RequestHeaders, ResponseHeaders};
 use crate::*;
 use ::http::header::{AUTHORIZATION, COOKIE, HeaderName, HeaderValue};
 use core::slice;
 use std::ffi::{CStr, CString, c_void};
 use std::fmt::NumBuffer;
-use std::io::Read;
 use std::os::raw::{c_char, c_int};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::{null, null_mut};
@@ -120,35 +119,31 @@ pub(crate) fn joined_field<'a>(
 /// Formats `HTTP_<FIELD>` on the stack when it fits, or on the heap for longer names.
 /// https://www.rfc-editor.org/rfc/rfc3875#section-4.1.18
 /// https://www.rfc-editor.org/rfc/rfc9110#section-5.1
-fn with_cgi_header_name(field: &[u8], put: &mut impl FnMut(&[u8])) {
-    let encode = |b: u8| {
-        if b == b'-' || b == b'.' {
+fn cgi_header_name<'a>(field: &[u8], stack: &'a mut [u8; 128], long: &'a mut Vec<u8>) -> &'a [u8] {
+    let len = 5 + field.len();
+    let name = if len <= stack.len() {
+        &mut stack[..len]
+    } else {
+        long.resize(len, 0);
+        long.as_mut_slice()
+    };
+    name[..5].copy_from_slice(b"HTTP_");
+    for (dst, &b) in name[5..].iter_mut().zip(field) {
+        *dst = if b == b'-' || b == b'.' {
             b'_'
         } else {
             b.to_ascii_uppercase()
-        }
-    };
-    let total = 5 + field.len();
-    if total <= 128 {
-        let mut stack = [0u8; 128];
-        stack[..5].copy_from_slice(b"HTTP_");
-        for (dst, &b) in stack[5..total].iter_mut().zip(field) {
-            *dst = encode(b);
-        }
-        put(&stack[..total]);
-    } else {
-        let mut heap = Vec::with_capacity(total);
-        heap.extend_from_slice(b"HTTP_");
-        heap.extend(field.iter().map(|&b| encode(b)));
-        put(&heap);
+        };
     }
+    name
 }
 
-/// Owns request header storage across Zend calls and PHP bailouts.
+/// Owns header storage across calls into Zend, including a PHP bailout.
 pub struct CgiHeaders {
     pub(crate) raw: RequestHeaders,
     pub(crate) cookie: Option<CString>,
     joined: Vec<u8>,
+    long_name: Vec<u8>,
 }
 
 impl CgiHeaders {
@@ -160,32 +155,44 @@ impl CgiHeaders {
             raw,
             cookie,
             joined,
+            long_name: Vec::new(),
         }
     }
 
-    fn visit_unique(&mut self, mut visit: impl FnMut(&[u8], &[u8])) {
+    /// Visit each field once. Group repeated values without extra lookups.
+    fn visit_unique(&mut self, mut visit: impl FnMut(&[u8], &[u8], &mut Vec<u8>)) {
+        if self.raw.len() == self.raw.keys_len() {
+            for (name, value) in &self.raw {
+                visit(
+                    name.as_str().as_bytes(),
+                    value.as_bytes(),
+                    &mut self.long_name,
+                );
+            }
+            return;
+        }
         let joined = &mut self.joined;
-        let cookie = self.cookie.as_ref();
-        // http 1.5.0 groups values by identical HeaderName reference in first-insertion order.
-        // https://docs.rs/http/1.5.0/src/http/header/map.rs.html#2323-2356
+        let long_name = &mut self.long_name;
+        let cookie = self.cookie.as_deref().map(CStr::to_bytes);
+        // http 1.6.0 groups values by identical HeaderName reference in entry order.
+        // https://docs.rs/http/1.6.0/src/http/header/map.rs.html#2471-2503
         let mut fields = self.raw.iter().peekable();
         while let Some((name, first)) = fields.next() {
             let name_bytes = name.as_str().as_bytes();
             let mut rest = std::iter::from_fn(|| {
                 fields
-                    .next_if(|&(n, _)| std::ptr::eq(n, name))
+                    .next_if(|&(key, _)| std::ptr::eq(key, name))
                     .map(|(_, v)| v.as_bytes())
             });
             if name == COOKIE
                 && let Some(c) = cookie
-                && !c.as_bytes().is_empty()
             {
                 for _ in rest {}
-                visit(name_bytes, c.as_bytes());
+                visit(name_bytes, c, long_name);
                 continue;
             }
             let Some(second) = rest.next() else {
-                visit(name_bytes, first.as_bytes());
+                visit(name_bytes, first.as_bytes(), long_name);
                 continue;
             };
             if let Some(sep) = field_line_separator(name_bytes) {
@@ -197,28 +204,12 @@ impl CgiHeaders {
                     joined.extend_from_slice(sep);
                     joined.extend_from_slice(val);
                 }
-                visit(name_bytes, joined.as_slice());
+                visit(name_bytes, joined.as_slice(), long_name);
             } else {
                 for _ in rest {}
-                visit(name_bytes, first.as_bytes());
+                visit(name_bytes, first.as_bytes(), long_name);
             }
         }
-    }
-
-    /// Registers `HTTP_*` entries using pre-interned keys for common headers.
-    pub(crate) fn register_server(
-        &mut self,
-        s: &crate::context::ServerStrings,
-        mut put_interned: impl FnMut(Permanent, &[u8]),
-        mut put_raw: impl FnMut(&[u8], &[u8]),
-    ) {
-        self.visit_unique(|field, value| {
-            if let Some(perm) = s.http_header(field) {
-                put_interned(perm, value);
-            } else {
-                with_cgi_header_name(field, &mut |name| put_raw(name, value));
-            }
-        });
     }
 }
 
@@ -260,6 +251,10 @@ pub unsafe extern "C" fn send_headers(h: *mut sapi_headers_struct) -> c_int {
         let Some(ex) = (unsafe { ctx() }) else {
             return SAPI_HEADER_SENT_SUCCESSFULLY as c_int;
         };
+        // SAFETY: called on an active PHP thread inside a SAPI send_headers callback.
+        if unsafe { crate::rapira_flush_failed() } {
+            return SAPI_HEADER_SENT_SUCCESSFULLY as c_int;
+        }
         ex.send_headers(|| {
             let h = unsafe { &*h };
             let mut headers = ResponseHeaders::new();
@@ -274,51 +269,55 @@ pub unsafe extern "C" fn send_headers(h: *mut sapi_headers_struct) -> c_int {
 
 pub(crate) unsafe extern "C" fn read_post(buf: *mut c_char, count: usize) -> usize {
     with_ctx(0, |ctx| {
+        // SAFETY: PHP supplies a writable buffer for this read.
         let dst = unsafe { std::slice::from_raw_parts_mut(buf.cast::<u8>(), count) };
-        ctx.req_mut().body.read(dst).unwrap_or(0)
+        ctx.req_mut().body.read_post(dst)
     })
 }
 
-/// Opens a zero-copy seekable body cursor backed by the request byte chunks.
 #[unsafe(no_mangle)]
-pub extern "C" fn rapira_rs_body_open() -> *mut c_void {
-    with_ctx(null_mut(), |ctx| match ctx.req_mut().body.body_data() {
-        Some(data) => Box::into_raw(Box::new(BodyCursor::new(data))).cast(),
-        None => null_mut(),
-    })
+pub extern "C" fn rapira_rs_buffer_form() {
+    with_ctx((), |ctx| ctx.req_mut().body.buffer_form());
 }
 
-/// Opens a cursor at byte 0 sharing the chunks of an existing `BodyCursor`.
+/// A stream opened between Worker requests has an empty body.
 /// # Safety
-/// `cursor` must be a live pointer returned by `rapira_rs_body_open` or `rapira_rs_body_clone`.
+/// `no_buffer` points to a writable flag in the PHP stream opener.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rapira_rs_body_clone(cursor: *const c_void) -> *mut c_void {
+pub unsafe extern "C" fn rapira_rs_body_open(view: u8, no_buffer: *mut bool) -> *mut c_void {
     guard(null_mut(), || {
-        let src = unsafe { &*cursor.cast::<BodyCursor>() };
-        Box::into_raw(Box::new(src.clone_at_start())).cast()
+        let Some(view) = BodyView::from_ffi(view) else {
+            return null_mut();
+        };
+        // SAFETY: the PHP thread opens one cursor without a nested SAPI call.
+        let cursor = match unsafe { ctx() } {
+            Some(ctx) => ctx.req_mut().body.cursor(view),
+            None => CgiBody::from(Chunks::default()).cursor(BodyView::Raw),
+        };
+        // SAFETY: the C opener owns the flag until this call returns.
+        unsafe { *no_buffer = cursor.fixed_len().is_some() };
+        Box::into_raw(Box::new(cursor)).cast()
     })
 }
 
-/// Reads up to `count` bytes from `cursor` into `buf` and writes EOF state to `eof`.
+/// Reads up to `count` bytes from `cursor` into `buf`.
 /// # Safety
-/// `cursor` must be live, `buf` writable for `count` bytes, and `eof` writable.
+/// `cursor` must be live and `buf` writable for `count` bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rapira_rs_body_read(
     cursor: *mut c_void,
     buf: *mut c_char,
     count: usize,
-    eof: *mut bool,
 ) -> usize {
     guard(0, || {
+        // SAFETY: PHP owns this cursor and its read buffer for the call.
         let cur = unsafe { &mut *cursor.cast::<BodyCursor>() };
         let dst = unsafe { slice::from_raw_parts_mut(buf.cast::<u8>(), count) };
-        let (n, is_eof) = cur.read(dst);
-        unsafe { *eof = is_eof };
-        n
+        cur.read(dst)
     })
 }
 
-/// Seeks `cursor` using `php_stream_memory_seek` semantics. Returns 0 on success or -1 on error.
+/// Seeks `cursor`, matching `php_stream_memory_seek`. Returns 0 on success, -1 on failure.
 /// # Safety
 /// `cursor` must be live and `newoffs` writable.
 #[unsafe(no_mangle)]
@@ -343,15 +342,17 @@ pub unsafe extern "C" fn rapira_rs_body_seek(
     })
 }
 
-/// Returns the total byte length behind `cursor`.
+/// Returns the fixed size for `stat`, or zero for an empty or deferred input.
 /// # Safety
 /// `cursor` must be live.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rapira_rs_body_len(cursor: *const c_void) -> usize {
-    guard(0, || unsafe { (*cursor.cast::<BodyCursor>()).len() })
+    guard(0, || unsafe {
+        (*cursor.cast::<BodyCursor>()).fixed_len().unwrap_or(0)
+    })
 }
 
-/// Drops a `BodyCursor` created by `rapira_rs_body_open` or `rapira_rs_body_clone`.
+/// Drops a `BodyCursor` created by `rapira_rs_body_open`.
 /// # Safety
 /// `cursor` must be live and dropped at most once.
 #[unsafe(no_mangle)]
@@ -507,7 +508,7 @@ pub(crate) unsafe extern "C" fn register_server_variables(track_vars_array: *mut
             put(s.content_type, ct.to_bytes());
         }
 
-        let content_length = reqc.body.len();
+        let content_length = reqc.body.len;
         if content_length == 0 {
             put_interned(s.content_length, s.zero);
         } else {
@@ -516,11 +517,18 @@ pub(crate) unsafe extern "C" fn register_server_variables(track_vars_array: *mut
                 content_length.format_into(&mut NumBuffer::new()).as_bytes(),
             );
         }
-        reqc.headers.register_server(s, put, put_bytes);
+        reqc.headers.visit_unique(|field, value, long_name| {
+            if let Some(key) = s.http_header(field) {
+                put(key, value);
+            } else {
+                let mut stack = [0; 128];
+                let name = cgi_header_name(field, &mut stack, long_name);
+                put_bytes(name, value);
+            }
+        });
     })
 }
 
-/// Fills boot-request `$_SERVER` entries matching CLI order: environment first, then script paths.
 /// https://github.com/php/php-src/blob/php-8.5.11/sapi/cli/php_cli.c#L316-L347
 unsafe fn register_boot_variables(track_vars_array: *mut zval, put: impl Fn(&[u8], &[u8])) {
     unsafe {
@@ -713,69 +721,86 @@ mod tests {
         let headers = hdrs(&[
             ("x-forwarded-for", "1.2.3.4"),
             ("cookie", "a=1"),
+            ("referer", "https://first.example"),
             ("x-forwarded-for", "5.6.7.8"),
             ("cookie", "b=2"),
+            ("referer", "https://second.example"),
         ]);
         let mut got = Vec::new();
-        CgiHeaders::new(headers).visit_unique(|field, value| {
-            with_cgi_header_name(field, &mut |name| {
-                got.push((
-                    std::str::from_utf8(name).unwrap().to_owned(),
-                    String::from_utf8(value.to_vec()).unwrap(),
-                ));
-            });
+        CgiHeaders::new(headers).visit_unique(|field, value, long| {
+            let mut stack = [0; 128];
+            let name = cgi_header_name(field, &mut stack, long);
+            got.push((
+                std::str::from_utf8(name).unwrap().to_owned(),
+                String::from_utf8(value.to_vec()).unwrap(),
+            ));
         });
         let want = [
             ("HTTP_X_FORWARDED_FOR", "1.2.3.4, 5.6.7.8"),
             ("HTTP_COOKIE", "a=1; b=2"),
+            ("HTTP_REFERER", "https://first.example"),
         ]
         .map(|(n, v)| (n.to_owned(), v.to_owned()));
         assert_eq!(got, want);
     }
 
+    /// The HTTP plugin keeps only ASCII letters, digits and hyphens in field names. Of these, only a hyphen becomes an underscore.
     #[test]
     fn cgi_header_name_rewrites_only_dash_and_dot() {
         struct Case {
             name: &'static str,
-            raw: &'static [u8],
-            want: &'static [u8],
+            raw: Vec<u8>,
+            want: Vec<u8>,
         }
+        let max_stack = vec![b'a'; 123];
+        let min_heap = vec![b'b'; 124];
+        let longer_heap = vec![b'c'; 130];
         let cases = [
             Case {
                 name: "dash becomes underscore",
-                raw: b"x-foo",
-                want: b"HTTP_X_FOO",
+                raw: b"x-foo".to_vec(),
+                want: b"HTTP_X_FOO".to_vec(),
             },
             Case {
                 name: "underscore stays underscore",
-                raw: b"x_foo",
-                want: b"HTTP_X_FOO",
+                raw: b"x_foo".to_vec(),
+                want: b"HTTP_X_FOO".to_vec(),
             },
             Case {
                 name: "dot becomes underscore",
-                raw: b"x.foo",
-                want: b"HTTP_X_FOO",
+                raw: b"x.foo".to_vec(),
+                want: b"HTTP_X_FOO".to_vec(),
             },
             Case {
                 name: "tilde stays unchanged",
-                raw: b"x~foo",
-                want: b"HTTP_X~FOO",
+                raw: b"x~foo".to_vec(),
+                want: b"HTTP_X~FOO".to_vec(),
             },
             Case {
-                name: "longer name writes full string",
-                raw: b"accept-language",
-                want: b"HTTP_ACCEPT_LANGUAGE",
+                name: "123-byte field fits in the 128-byte stack buffer",
+                raw: max_stack,
+                want: [b"HTTP_".as_slice(), &[b'A'; 123]].concat(),
             },
             Case {
-                name: "shorter name after longer leaves no tail",
-                raw: b"accept",
-                want: b"HTTP_ACCEPT",
+                name: "130-byte field allocates in the long buffer",
+                raw: longer_heap,
+                want: [b"HTTP_".as_slice(), &[b'C'; 130]].concat(),
+            },
+            Case {
+                name: "124-byte field shrinks the long buffer without stale tail bytes",
+                raw: min_heap,
+                want: [b"HTTP_".as_slice(), &[b'B'; 124]].concat(),
             },
         ];
+        let mut long = Vec::new();
         for case in cases {
-            with_cgi_header_name(case.raw, &mut |name: &[u8]| {
-                assert_eq!(name, case.want, "{}", case.name);
-            });
+            let mut stack = [0; 128];
+            assert_eq!(
+                cgi_header_name(&case.raw, &mut stack, &mut long),
+                case.want.as_slice(),
+                "{}",
+                case.name
+            );
         }
     }
 }

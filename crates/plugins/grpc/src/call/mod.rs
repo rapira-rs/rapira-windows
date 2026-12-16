@@ -15,9 +15,8 @@ use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, STAN
 use bytes::Bytes;
 use connectrpc::http::header::{HeaderMap, HeaderName, HeaderValue};
 use connectrpc::{ConnectError, ErrorDetail, Protocol};
-use rapira_sapi::pool::{Event, record};
 use rapira_sapi::stream;
-use rapira_sapi::work::{BudgetLease, Held};
+use rapira_sapi::work::{BudgetLease, Held, Outcome};
 use tokio::sync::{mpsc, oneshot};
 
 #[derive(Clone, Copy)]
@@ -371,7 +370,7 @@ impl CallState {
         self.discarded = true;
         self.streaming = false;
         self.reply = None;
-        record(Event::Handled { errored: true });
+        Outcome::Failure.record();
     }
 
     /// Rejects a queued call whose worker failed to boot with `UNAVAILABLE`.
@@ -429,11 +428,11 @@ impl CallState {
 
     fn settle(&mut self, sent: bool) -> Verb {
         if sent {
-            record(Event::Handled { errored: false });
+            Outcome::Success.record();
             Verb::Ok
         } else {
             self.discarded = true;
-            record(Event::Handled { errored: true });
+            Outcome::Failure.record();
             Verb::Discarded
         }
     }

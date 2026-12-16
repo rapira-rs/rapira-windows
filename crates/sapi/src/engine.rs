@@ -342,7 +342,7 @@ impl Engine {
         ensure!(started, "php_module_startup failed");
         // SAFETY: MINIT completed and no PHP worker threads are running yet.
         unsafe {
-            rapira_register_post_reader();
+            rapira_install_request_hooks();
             rapira_set_opcache_restart_hook(Some(crate::worker::opcache_restart_scheduled));
         }
         crate::env::install();

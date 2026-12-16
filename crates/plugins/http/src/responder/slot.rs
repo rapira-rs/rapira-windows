@@ -1,4 +1,4 @@
-//! PHP-to-IO-shard response handoff: single-Arc lock-free oneshot slot, recycled large buffers, and `HttpResponder`.
+//! The response slot, pool of large buffers and `HttpResponder` connect PHP to the connection task.
 
 use std::cell::{RefCell, UnsafeCell};
 use std::fs::File;
@@ -44,7 +44,7 @@ impl Drop for PooledBuf {
             && let Ok(mut pool) = BUF_POOL.lock()
             && pool.len() < POOL_MAX_BUFS
         {
-            self.buf.clear();
+            // Keep initialized bytes so the next seek_read can overwrite them without first filling the buffer with zeros.
             pool.push(std::mem::take(&mut self.buf));
         }
     }
@@ -72,6 +72,7 @@ fn copy_response_bytes(src: &[u8]) -> Bytes {
         return Bytes::copy_from_slice(src);
     }
     let mut buf = take_pooled_buf(src.len());
+    buf.clear();
     buf.extend_from_slice(src);
     Bytes::from_owner(PooledBuf { buf })
 }
@@ -85,13 +86,9 @@ pub(super) fn take_pooled_buf(min_cap: usize) -> Vec<u8> {
     } else {
         None
     };
-    match popped {
-        Some(mut b) => {
-            b.reserve(min_cap);
-            b
-        }
-        None => Vec::with_capacity(min_cap),
-    }
+    let mut buf = popped.unwrap_or_default();
+    buf.reserve(min_cap.saturating_sub(buf.len()));
+    buf
 }
 
 const SLOT_EMPTY: u8 = 0;
@@ -100,11 +97,10 @@ const SLOT_WAKER_SET: u8 = 2;
 const SLOT_READY: u8 = 3;
 const SLOT_CLOSED: u8 = 4;
 
-/// Single-allocation lock-free oneshot and cancellation state shared between one IO shard request and one PHP worker.
+/// Single-allocation lock-free oneshot + cancellation state shared between one HTTP request and one PHP worker.
 pub(crate) struct ResponseSlot {
     slot_state: AtomicU8,
     cancelled: AtomicBool,
-    done: AtomicBool,
     waker: UnsafeCell<Option<Waker>>,
     payload: UnsafeCell<Option<Start>>,
 }
@@ -121,20 +117,18 @@ impl ResponseSlot {
         Arc::new(Self {
             slot_state: AtomicU8::new(SLOT_EMPTY),
             cancelled: AtomicBool::new(false),
-            done: AtomicBool::new(false),
             waker: UnsafeCell::new(None),
             payload: UnsafeCell::new(None),
         })
     }
 
-    /// Resets `slot` in place when the IO shard holds the sole `Arc` reference so the connection can reuse it.
+    /// Resets `slot` in place when the connection task holds the sole `Arc` reference so the connection can reuse it.
     pub(crate) fn try_reset(slot: &mut Arc<Self>) -> bool {
         let Some(inner) = Arc::get_mut(slot) else {
             return false;
         };
         *inner.slot_state.get_mut() = SLOT_EMPTY;
         *inner.cancelled.get_mut() = false;
-        *inner.done.get_mut() = false;
         *inner.waker.get_mut() = None;
         *inner.payload.get_mut() = None;
         true
@@ -183,7 +177,7 @@ impl ResponseSlot {
         }
     }
 
-    /// Sends the initial response `Start` once from the PHP thread and wakes the waiting IO shard task if parked.
+    /// Sends the initial response `Start` once from the PHP thread and wakes the waiting connection task.
     fn send(&self, start: Start) -> Result<(), ()> {
         // SAFETY: sole sender; receiver never reads `payload` until `SLOT_READY`.
         unsafe { *self.payload.get() = Some(start) };
@@ -201,7 +195,7 @@ impl ResponseSlot {
         let _ = self.transition_sender(SLOT_CLOSED);
     }
 
-    /// Polls for the initial `Start` message on the IO shard task.
+    /// Polls for the initial `Start` message on the connection task.
     pub(crate) fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<Result<Start, ()>> {
         let mut state = self.slot_state.load(Ordering::Acquire);
         loop {
@@ -284,15 +278,8 @@ impl ResponseSlot {
     }
 
     #[inline]
-    pub(crate) fn mark_done(&self) {
-        self.done.store(true, Ordering::Release);
-    }
-
-    #[inline]
-    pub(crate) fn cancel_if_incomplete(&self) {
-        if !self.done.load(Ordering::Acquire) {
-            self.cancelled.store(true, Ordering::Release);
-        }
+    pub(crate) fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
     }
 
     #[inline]
@@ -301,7 +288,7 @@ impl ResponseSlot {
     }
 }
 
-/// First message sent from a PHP worker to the IO shard over `ResponseSlot`.
+/// First message sent from a PHP worker to the connection task over `ResponseSlot`.
 pub(crate) enum Start {
     /// Complete single-shot response (no `mpsc` channel allocated).
     Complete {
@@ -495,9 +482,9 @@ impl CgiResponder for HttpResponder {
             Some(body.len() as u64)
         };
         let head = ResponseHead {
-            status: head.status,
             headers: head.headers,
             known_len,
+            ..ResponseHead::new(head.status)
         };
         let bytes = if bodiless {
             Bytes::new()
@@ -518,36 +505,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn copy_response_bytes_slabs_small_bodies_and_reclaims_storage() {
-        assert!(copy_response_bytes(&[]).is_empty());
-
-        let edge_max = vec![b'x'; SMALL_BODY_MAX];
-        let b1 = copy_response_bytes(&edge_max);
-        assert_eq!(b1.as_ref(), edge_max.as_slice());
-
-        // Advance near end of the 16 KiB slab while keeping b2 alive across slab rollover.
-        let fill = vec![b'a'; SMALL_BODY_SLAB_BYTES - SMALL_BODY_MAX - 8];
-        drop(copy_response_bytes(&fill));
-        let held = copy_response_bytes(b"kept-in-old-slab");
-        let overflow = copy_response_bytes(b"spills-to-fresh-slab");
-        assert_eq!(held.as_ref(), b"kept-in-old-slab");
-        assert_eq!(overflow.as_ref(), b"spills-to-fresh-slab");
-        drop(b1);
-        drop(held);
-        drop(overflow);
-
-        // Next wrap reclaims backing capacity when prior slices have dropped.
-        let chunk = vec![b'k'; SMALL_BODY_MAX];
-        for _ in 0..8 {
-            let sliced = copy_response_bytes(&chunk);
-            assert_eq!(sliced.len(), SMALL_BODY_MAX);
+    fn a_shorter_response_contains_only_its_own_bytes() {
+        for (byte, len) in [(b'a', 2 * POOL_MIN_BYTES), (b'b', POOL_MIN_BYTES)] {
+            let input = vec![byte; len];
+            assert_eq!(copy_response_bytes(&input).as_ref(), input);
         }
+    }
 
-        // Sizes just above SMALL_BODY_MAX stay valid outside the slab path.
-        let above_small = vec![b'm'; SMALL_BODY_MAX + 1];
-        assert_eq!(
-            copy_response_bytes(&above_small).as_ref(),
-            above_small.as_slice()
-        );
+    #[test]
+    fn small_responses_keep_their_bytes_across_slab_rollover() {
+        let count = SMALL_BODY_SLAB_BYTES / SMALL_BODY_MAX + 1;
+        let mut input = [0; SMALL_BODY_MAX];
+        let mut responses = Vec::new();
+        for i in 0..count {
+            input.fill(i as u8);
+            responses.push(copy_response_bytes(&input));
+        }
+        for (i, response) in responses.iter().enumerate() {
+            assert_eq!(response.as_ref(), &[i as u8; SMALL_BODY_MAX]);
+        }
     }
 }

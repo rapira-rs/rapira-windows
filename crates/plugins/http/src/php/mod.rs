@@ -11,9 +11,8 @@ use http::header::{HeaderName, HeaderValue};
 use rapira_http_middleware::ResponseHead;
 use rapira_sapi::callbacks::guard;
 use rapira_sapi::exchange::{build_address, ip_text};
-use rapira_sapi::pool::{Event, record};
 use rapira_sapi::types::Request;
-use rapira_sapi::work::{BudgetLease, Held, HeldPtr};
+use rapira_sapi::work::{BudgetLease, Held, HeldPtr, Outcome};
 use rapira_sapi::{
     HashTable, IS_ARRAY, IS_STRING, add_next_index_object, object_init_ex, rapira_array_init,
     rapira_ce_already_finalized_error, rapira_ce_work_discarded_exception, rapira_plugin, zend,
@@ -152,7 +151,7 @@ impl ExchangeState {
         multipart: Option<Box<MultipartBody>>,
         responder: HttpResponder,
     ) -> Self {
-        let bodiless = req.method == "HEAD";
+        let bodiless = req.method == http::Method::HEAD;
 
         Self {
             multipart: multipart.map_or(Multipart::None, Multipart::Parsed),

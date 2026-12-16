@@ -41,8 +41,7 @@ unsafe extern "C" {
     // Defer boot-registered shutdown functions until cycle teardown (module.c).
     pub(crate) fn rapira_stash_boot_shutdown_functions();
     pub(crate) fn rapira_request_activate() -> c_int;
-    // Install the post reader and activate hook after MINIT (module.c).
-    pub(crate) fn rapira_register_post_reader();
+    pub(crate) fn rapira_install_request_hooks();
     // Set the OPcache restart hook in PHP from C so MSVC links the import symbol directly.
     pub(crate) fn rapira_set_opcache_restart_hook(
         hook: Option<unsafe extern "C" fn(reason: c_int)>,
