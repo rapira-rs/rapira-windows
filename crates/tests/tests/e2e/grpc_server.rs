@@ -1382,9 +1382,10 @@ async fn built_in_streams_end_at_the_deadline_after_the_first_reply() -> anyhow:
 
 #[tokio::test]
 async fn drain_reports_an_open_reflection_call() -> anyhow::Result<()> {
+    // Leave 2 s after the drain grace for the plugin to report the timeout before forced exit.
     let srv = Spawn::grpc(wire_worker())
         .grpc_extra("reflection = true")
-        .toml("[server]\nstop_timeout_secs = 1")
+        .toml("[server]\nstop_timeout_secs = 4")
         .json_log()
         .spawn();
     let body = tokio::time::timeout(Duration::from_secs(5), reflection_stream(&srv)).await??;
