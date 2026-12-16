@@ -102,9 +102,8 @@ extern rapira_string_init_interned_fn rapira_zend_string_init_interned;
 #define RAPIRA_VERSION "0.0.0-dev"
 #endif
 
-// array_init_size, smart_str_free and zend_array_is_list need C wrappers for Rust.
+// array_init_size and zend_array_is_list need C wrappers for Rust.
 void rapira_array_init(zval *zv, uint32_t size);
-void rapira_smart_str_free(smart_str *s);
 bool rapira_array_is_list(HashTable *ht);
 // ZVAL_OBJ_COPY is a macro; the shim finds the enum case by name in ce and copies it into dst.
 void rapira_zval_enum_case(zval *dst, zend_class_entry *ce, const char *name);

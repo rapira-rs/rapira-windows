@@ -33,9 +33,7 @@
     "zend_throw_error", "zend_value_error", "zend_type_error", "zend_throw_exception",
     // instanceof_function is inline; only its slow path is exported.
     "instanceof_function_slow", "zend_zval_value_name", "IS_OBJECT",
-    "zend_read_property", "zend_get_exception_base", "zend_ce_throwable", "php_json_encode",
-    "smart_str", "PHP_JSON_PARTIAL_OUTPUT_ON_ERROR",
-    "add_assoc_stringl_ex", "zend_hash_index_update", "rapira_smart_str_free",
+    "zend_hash_index_update",
     "object_init_ex", "zend_update_property",
     // SG, EG, PG and CG use thread-local accessors in wrapper.c.
     "rapira_sg", "rapira_eg", "rapira_pg", "rapira_cg",

@@ -1,7 +1,5 @@
 #include "rapira_sapi.h"
 
-#include <Zend/zend_smart_str.h>
-
 ZEND_TSRMLS_CACHE_DEFINE()
 
 static void (*rapira_log_message)(const char *message, int priority);
@@ -62,8 +60,6 @@ php_core_globals *rapira_pg(void) {
 }
 
 void rapira_array_init(zval *zv, uint32_t size) { array_init_size(zv, size); }
-
-void rapira_smart_str_free(smart_str *s) { smart_str_free(s); }
 
 bool rapira_array_is_list(HashTable *ht) { return zend_array_is_list(ht); }
 

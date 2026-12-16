@@ -11,6 +11,7 @@ const C_FILES: &[&str] = &[
     "rapira_classes.c",
     "rapira_dispatcher.c",
     "rapira_env.c",
+    "rapira_log.c",
     "rapira_otel.c",
     "rapira_watchdog.c",
 ];
@@ -66,11 +67,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .parse_callbacks(Box::new(WindowsLinks))
         .blocklist_var("zend_string_init_interned")
         .raw_line("pub use self::rapira_zend_string_init_interned as zend_string_init_interned;")
-        .blocklist_var("zend_ce_throwable")
-        .raw_line(format!(
-            "#[link(name = {:?}, kind = \"dylib\")] unsafe extern \"C\" {{ pub static mut zend_ce_throwable: *mut zend_class_entry; }}",
-            php.lib_name
-        ))
         .blocklist_var("php_import_environment_variables")
         .raw_line(format!(
             "#[link(name = {:?}, kind = \"dylib\")] unsafe extern \"C\" {{ pub static mut php_import_environment_variables: Option<unsafe extern \"C\" fn(*mut zval)>; }}",
