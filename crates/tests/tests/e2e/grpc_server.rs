@@ -22,7 +22,7 @@ use tests::{fixture, server_log};
 
 use crate::harness::{
     Spawn, calls, exited, fixture_path, http_raw, listen, logged_remote, plugin_error,
-    send_ctrl_break, stop, wait_log_contains,
+    send_ctrl_break, stop, wait_log_contains, wait_serving,
 };
 
 /// Logs a `call` record for each call and answers as the request metadata asks.
@@ -1298,6 +1298,7 @@ async fn health_and_reflection_answer_from_the_plugin() {
 #[tokio::test]
 async fn shutdown_joins_the_server_and_drops_every_intake_clone() {
     let srv = Spawn::grpc(wire_worker()).json_log().spawn();
+    wait_serving(&srv, "grpc", 1);
     let srv = stop(srv).await;
     assert_eq!(plugin_error(&srv), None);
 
