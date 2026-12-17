@@ -47,10 +47,9 @@ while (true) {
         $zeta->set($binKey, $binVal)->await();
         $checks['bin_roundtrip'] = ($zeta->get($binKey)->await() === $binVal);
 
-        $zeta->setMany(['-' => 'dash', '42' => 'answer', 'first' => '1', 'second' => '2'])->await();
-        $gotMany = $zeta->getMany(['-', 'second', 'absent', '42', 'first'])->await();
+        $zeta->setMany(['-' => 'dash', '42' => 'answer', PHP_INT_MIN => 'min', 'first' => '1', 'second' => '2'])->await();
+        $gotMany = $zeta->getMany(['-', 'second', 'absent', '42', (string) PHP_INT_MIN, 'first'])->await();
         $checks['many_keys'] = array_keys($gotMany);
-        $checks['many_key_42_is_int'] = (array_keys($gotMany)[2] === 42);
         $checks['many_vals'] = array_values($gotMany);
         $checks['empty_get_many'] = $zeta->getMany([])->await();
         $checks['empty_set_many'] = $zeta->setMany([])->await();

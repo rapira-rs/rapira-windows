@@ -5,6 +5,7 @@ pub mod config;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char};
+use std::fmt::NumBuffer;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
@@ -503,18 +504,13 @@ unsafe fn read_key_list(ht: *mut HashTable, limits: StorageLimits) -> Result<Vec
 unsafe fn read_kv_map(ht: *mut HashTable, limits: StorageLimits) -> Result<Vec<KvEntry>, ArgError> {
     let mut pairs = Vec::with_capacity(unsafe { (*ht).nNumOfElements as usize });
     for item in unsafe { entries(ht) } {
+        let mut decimal = NumBuffer::new();
         let key = match item.key {
-            Key::Str(s) => {
-                let slice = unsafe { zstr_bytes(s) };
-                check_key_len(slice.len(), limits).map_err(ArgError::Value)?;
-                KvKey::copy_from_slice(slice)
-            }
-            Key::Index(h) => {
-                let s = (h as i64).to_string();
-                check_key_len(s.len(), limits).map_err(ArgError::Value)?;
-                KvKey::copy_from_slice(s.as_bytes())
-            }
+            Key::Str(s) => unsafe { zstr_bytes(s) },
+            Key::Index(h) => (h as i64).format_into(&mut decimal).as_bytes(),
         };
+        check_key_len(key.len(), limits).map_err(ArgError::Value)?;
+        let key = KvKey::copy_from_slice(key);
         if unsafe { zval_type(item.val) } != IS_STRING {
             return Err(ArgError::Type {
                 expected: c"must be an array of string values, %s given",

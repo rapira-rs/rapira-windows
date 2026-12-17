@@ -64,9 +64,14 @@ fn memory_kv_contract_and_shared_state_in_dispatcher_mode() -> anyhow::Result<()
     assert_eq!(json["empty_get"], "");
     assert_eq!(json["empty_has"], true);
     assert_eq!(json["bin_roundtrip"], true);
-    assert_eq!(json["many_keys"], json!(["-", "second", 42, "first"]));
-    assert_eq!(json["many_key_42_is_int"], true);
-    assert_eq!(json["many_vals"], json!(["dash", "2", "answer", "1"]));
+    assert_eq!(
+        json["many_keys"],
+        json!(["-", "second", 42, i64::MIN, "first"])
+    );
+    assert_eq!(
+        json["many_vals"],
+        json!(["dash", "2", "answer", "min", "1"])
+    );
     assert_eq!(json["empty_get_many"], json!([]));
     assert_eq!(json["empty_set_many"], Value::Null);
     assert_eq!(json["empty_del_many"], Value::Null);
@@ -427,7 +432,6 @@ fn redis_kv_end_to_end_when_configured() -> anyhow::Result<()> {
     assert_eq!(json["overlap"], json!(["v1", "v2", "", Value::Null]));
     assert_eq!(json["has"], json!([true, false]));
     assert_eq!(json["many_keys"], json!(["-", "b", 42, "a"]));
-    assert_eq!(json["many_42_int"], true);
     assert_eq!(json["many_vals"], json!(["dash", "B", "forty-two", "A"]));
     assert_eq!(json["ttl_set_many"], "x");
     assert_eq!(json["ttl_expired"], Value::Null);

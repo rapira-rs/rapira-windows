@@ -34,7 +34,6 @@ while (\Rapira\handle_request(static function () use ($client, $s1, $s2, $raw): 
     $s1->setMany(['-' => 'dash', '42' => 'forty-two', 'a' => 'A', 'b' => 'B'])->await();
     $many = $s1->getMany(['-', 'b', 'missing', '42', 'a'])->await();
     $res['many_keys'] = array_keys($many);
-    $res['many_42_int'] = (array_keys($many)[2] === 42);
     $res['many_vals'] = array_values($many);
 
     $s1->setMany(['t1' => 'x', 't2' => 'y'], 250_000)->await();
