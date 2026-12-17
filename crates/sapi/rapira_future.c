@@ -1,5 +1,4 @@
 #include "rapira_sapi.h"
-#include <Zend/zend_hrtime.h>
 
 zend_class_entry *rapira_ce_future;
 zend_class_entry *rapira_ce_internal_future;
@@ -66,27 +65,6 @@ ZEND_METHOD(Rapira_Internal_Future, await) {
     }
 
     rapira_future_obj *obj = rapira_future_from(Z_OBJ_P(ZEND_THIS));
-    if (EG(active_fiber) != NULL && timeout != 0 &&
-        obj->state == RAPIRA_FUTURE_PENDING) {
-        zend_hrtime_t start = timeout > 0 ? zend_hrtime() : 0;
-        // A different Fiber can collect the same result before PHP resumes us.
-        while (obj->state == RAPIRA_FUTURE_PENDING &&
-               !rapira_rs_future_is_complete(&obj->handle)) {
-            if (rapira_timed_out()) {
-                zend_timeout();
-            }
-            if (timeout > 0 &&
-                (zend_hrtime() - start) / 1000 >= (uint64_t)timeout) {
-                timeout = 0;
-                break;
-            }
-            zend_call_method_with_0_params(NULL, zend_ce_fiber, NULL, "suspend",
-                                           NULL);
-            if (EG(exception)) {
-                RETURN_THROWS();
-            }
-        }
-    }
     if (obj->state == RAPIRA_FUTURE_RESOLVED) {
         RETURN_COPY(&obj->memo);
     }

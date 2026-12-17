@@ -186,8 +186,7 @@ async fn pending_future_timeout_error_identity_and_unawaited_logging() -> anyhow
     let json: Value = serde_json::from_str(&slow.body)?;
     assert_eq!(json["not_complete_initially"], true);
     assert_eq!(json["await_zero_timed_out"], true);
-    assert_eq!(json["fiber_suspended"], true);
-    assert_eq!(json["fiber_got_same_error"], true);
+    assert_eq!(json["fiber_completed"], true);
     assert_eq!(json["complete_after_await"], true);
     assert_eq!(json["got_storage_exception"], true);
     assert_eq!(json["same_exception_instance"], true);

@@ -1,5 +1,5 @@
 /* This is a generated file, edit rapira.stub.php instead.
- * Stub hash: f9129de6dcc49cec1c34f42c9ae55dfeaaf87360 */
+ * Stub hash: f05044114112b95a832b0b8417e7963d352f6329 */
 
 #include "zend_enum.h"
 

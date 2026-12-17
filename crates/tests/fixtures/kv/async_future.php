@@ -25,21 +25,11 @@ while (\Rapira\handle_request(static function () use ($store): bool {
             }
         });
         $fiber->start();
-        $suspended = $fiber->isSuspended();
-
-        $firstEx = null;
-        try {
-            $f->await();
-        } catch (\Rapira\Kv\Exception\StorageException $e) {
-            $firstEx = $e;
-        }
-        if ($suspended) {
-            $fiber->resume();
-        }
+        $firstEx = $fiber->isTerminated() ? $fiber->getReturn() : null;
 
         $secondEx = null;
         try {
-            $f->await(0);
+            $f->await();
         } catch (\Rapira\Kv\Exception\StorageException $e) {
             $secondEx = $e;
         }
@@ -47,8 +37,7 @@ while (\Rapira\handle_request(static function () use ($store): bool {
         echo json_encode([
             'not_complete_initially' => $notComplete,
             'await_zero_timed_out' => $timedOutZero,
-            'fiber_suspended' => $suspended,
-            'fiber_got_same_error' => $fiber->getReturn() === $firstEx,
+            'fiber_completed' => $fiber->isTerminated(),
             'complete_after_await' => $f->isComplete(),
             'got_storage_exception' => ($firstEx instanceof \Rapira\Kv\Exception\StorageException),
             'same_exception_instance' => ($firstEx !== null && $firstEx === $secondEx),
@@ -66,8 +55,6 @@ while (\Rapira\handle_request(static function () use ($store): bool {
             }
         });
         $fiber->start();
-        usleep(20000);
-        $fiber->resume();
         echo $fiber->getReturn() . ',';
         try {
             $f->await();

@@ -48,6 +48,8 @@ In classic and worker modes, call `flush()` to send HTTP headers and output befo
 
 Server workers can share key-value storage in memory or through Redis or Valkey. For an in-memory cache, add the `[kv.cache]` table from [examples/rapira.toml](examples/rapira.toml) to your configuration. Get the cache with `\Rapira\Kv\get_client()->getStorage('cache')`. Each read or write returns a `Rapira\Future`. Call `await()` on the write before you read the same key.
 
+While a result is pending, `await()` blocks the worker thread even inside a PHP Fiber. Use `isComplete()` to check for a result without waiting.
+
 ## Run a PHP script
 
 Use `rapira php` to run a script once with the embedded ZTS interpreter. This command uses the CLI SAPI and returns the exit code of the script.

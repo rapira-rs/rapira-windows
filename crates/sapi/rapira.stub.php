@@ -83,7 +83,7 @@ namespace Rapira {
         public function isComplete(): bool;
 
         /**
-         * Returns the result when it arrives. The timeout applies only to this wait.
+         * Blocks the worker thread even inside a Fiber. The timeout applies only to this wait.
          *
          * @param int $timeout Wait in microseconds. Use -1 to wait indefinitely or 0 to poll.
          * @throws Exception\TimeoutException
