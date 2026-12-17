@@ -77,7 +77,9 @@ Static `If-Match` and `If-Range` checks use the tag of the selected full respons
 
 ## Response handling
 
-- Responses stream; nothing is buffered beyond one frame per request plus the PHP-side frame channel.
+- In classic and worker modes, the host buffers the response until the first `flush()`. This call sends the headers and all available output. Each subsequent `flush()` sends pending output. The host groups small writes into chunks of up to 64 KiB between calls.
+- Without a flush, the host sends the complete body and computes its length. For a stream, the host enforces a valid declared length. It discards excess bytes and logs one warning.
+- In dispatcher mode, the application controls streaming through `Rapira\Http\Exchange`.
 - The plugin owns the framing: PHP-supplied `Content-Length`/`Transfer-Encoding` and hop-by-hop fields are stripped (RFC 9110 §7.6.1, including fields named by a `Connection` value), a PHP-declared length becomes the `Content-Length`, and hyper authors chunked framing when there is none. https://www.rfc-editor.org/rfc/rfc9110#section-7.6.1
 - A truncated reply (worker death, or a body shorter than the declared length) drops the connection without a clean terminator, so the client can tell the response was cut short.
 - `sendFile` events stream the validated file slice in 256 KiB seeks off the blocking pool (`std::os::windows::fs::FileExt::seek_read`).

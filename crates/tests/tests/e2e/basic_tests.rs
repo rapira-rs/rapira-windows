@@ -929,6 +929,20 @@ fn finish_request_rejects_output_from_failed_handlers() -> anyhow::Result<()> {
             truncated: true,
             next: "ok counter=1",
         },
+        Case {
+            failure: "flushed",
+            status: 200,
+            body: "part",
+            truncated: true,
+            next: "ok counter=1",
+        },
+        Case {
+            failure: "flushed-implicit",
+            status: 200,
+            body: "part",
+            truncated: true,
+            next: "ok counter=3",
+        },
     ];
     for case in cases {
         let mut srv = Spawn::http(

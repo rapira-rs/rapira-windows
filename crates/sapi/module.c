@@ -16,17 +16,15 @@ bool rapira_flush_failed(void) {
 // php_handle_aborted_connection (main.c:2722) longjmps past Rust's
 // catch_unwind. In worker mode a bailout runs the boot again, so the abort ends
 // only the unit. The handler stops as on exit(), and the teardown drops the
-// output.
-extern size_t rapira_rs_ub_write(const char *str, size_t len, bool *aborted);
-size_t rapira_ub_write(const char *str, size_t len) {
-    if (rapira_flush_failed()) {
-        return len;
+// output. Skip client-abort handling when a timeout already fired so Zend
+// raises its timeout error instead of UnwindExit or PHP_CONNECTION_ABORTED.
+static void rapira_abort_connection(void) {
+    if (rapira_timed_out()) {
+        return;
     }
-    bool aborted = false;
-    size_t written = rapira_rs_ub_write(str, len, &aborted);
-    if (aborted && rapira_current_mode() != RAPIRA_MODE_WORKER) {
+    if (rapira_current_mode() != RAPIRA_MODE_WORKER) {
         php_handle_aborted_connection();
-    } else if (aborted) {
+    } else {
         PG(connection_status) = PHP_CONNECTION_ABORTED;
         php_output_set_status(PHP_OUTPUT_DISABLED);
         if (rapira_in_handler && !PG(ignore_user_abort) && !EG(exception) &&
@@ -34,7 +32,37 @@ size_t rapira_ub_write(const char *str, size_t len) {
             zend_throw_unwind_exit();
         }
     }
+}
+
+extern size_t rapira_rs_ub_write(const char *str, size_t len, bool *aborted);
+size_t rapira_ub_write(const char *str, size_t len) {
+    if (rapira_flush_failed()) {
+        return len;
+    }
+    bool aborted = false;
+    size_t written = rapira_rs_ub_write(str, len, &aborted);
+    if (aborted) {
+        rapira_abort_connection();
+    }
     return written;
+}
+
+// Runs sapi_send_headers() and client-abort handling in C so neither a
+// header_register_callback() bailout nor php_handle_aborted_connection() can
+// longjmp across a Rust catch_unwind frame.
+extern bool rapira_rs_flush(void);
+void rapira_flush(void *server_context) {
+    if (server_context == NULL || EG(exception) != NULL) {
+        return;
+    }
+    if (!SG(headers_sent)) {
+        if (sapi_send_headers() == FAILURE || EG(exception) != NULL) {
+            return;
+        }
+    }
+    if (!rapira_rs_flush()) {
+        rapira_abort_connection();
+    }
 }
 
 // Sets the flag on a bailout and closes the observer frames the longjmp skips.
@@ -692,9 +720,34 @@ bool rapira_process_init(int expected_threads) {
     return true;
 }
 
+// A shutdown warning can replace the last PHP error before the response ends.
+static void (*rapira_orig_error_cb)(int type, zend_string *error_filename,
+                                    const uint32_t error_lineno,
+                                    zend_string *message) = NULL;
+ZEND_TLS bool rapira_had_fatal = false;
+
+static void rapira_error_cb(int type, zend_string *error_filename,
+                            const uint32_t error_lineno, zend_string *message) {
+    if ((type & E_FATAL_ERRORS) != 0) {
+        rapira_had_fatal = true;
+    }
+    rapira_orig_error_cb(type, error_filename, error_lineno, message);
+}
+
+void rapira_clear_had_fatal(void) { rapira_had_fatal = false; }
+
+bool rapira_take_had_fatal(void) {
+    bool fatal = rapira_had_fatal;
+    rapira_had_fatal = false;
+    return fatal;
+}
+
 // Only the thread that started TSRM can shut it down.
 void rapira_process_shutdown(bool module_started) {
     rapira_watchdog_shutdown();
+    if (zend_error_cb == rapira_error_cb) {
+        zend_error_cb = rapira_orig_error_cb;
+    }
     if (module_started) {
         php_module_shutdown();
     }
@@ -1003,6 +1056,8 @@ static int rapira_activate(void) {
 }
 
 void rapira_install_request_hooks(void) {
+    rapira_orig_error_cb = zend_error_cb;
+    zend_error_cb = rapira_error_cb;
     worker_modules[0] =
         zend_hash_str_find_ptr(&module_registry, ZEND_STRL("filter"));
     worker_modules[1] =

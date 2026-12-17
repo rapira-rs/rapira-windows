@@ -213,6 +213,11 @@ impl CgiHeaders {
     }
 }
 
+#[inline]
+unsafe fn sapi_head_status() -> u16 {
+    head_status(unsafe { &(*rapira_sg()).sapi_headers })
+}
+
 /// # Safety
 /// `buf` must point at `len` readable bytes and `aborted` at a writable `bool`.
 #[unsafe(no_mangle)]
@@ -227,12 +232,13 @@ pub unsafe extern "C" fn rapira_rs_ub_write(
             tracing::info!(target: "php", "{}", String::from_utf8_lossy(data));
             return Some(len);
         };
-        match ex.write_body(data, || unsafe {
-            let headers = &raw const (*rapira_sg()).sapi_headers;
-            head_status(&*headers)
-        }) {
+        match ex.write_body(data, || unsafe { sapi_head_status() }) {
             Ok(written) => Some(written),
             Err(()) => {
+                // SAFETY: called on an active PHP thread; reads atomic EG(timed_out).
+                if unsafe { crate::rapira_timed_out() } {
+                    ex.mark_errored(true);
+                }
                 unsafe { *aborted = true };
                 Some(0)
             }
@@ -241,6 +247,25 @@ pub unsafe extern "C" fn rapira_rs_ub_write(
     .unwrap_or_else(|| {
         unsafe { *aborted = true };
         0
+    })
+}
+
+/// # Safety
+/// Called from C (`rapira_flush`) on an active PHP thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rapira_rs_flush() -> bool {
+    guard(false, || {
+        let Some(ex) = (unsafe { ctx() }) else {
+            return true;
+        };
+        if ex.flush(|| unsafe { sapi_head_status() }) {
+            return true;
+        }
+        // SAFETY: called on an active PHP thread; reads atomic EG(timed_out).
+        if unsafe { crate::rapira_timed_out() } {
+            ex.mark_errored(true);
+        }
+        false
     })
 }
 
@@ -254,6 +279,11 @@ pub unsafe extern "C" fn send_headers(h: *mut sapi_headers_struct) -> c_int {
         // SAFETY: called on an active PHP thread inside a SAPI send_headers callback.
         if unsafe { crate::rapira_flush_failed() } {
             return SAPI_HEADER_SENT_SUCCESSFULLY as c_int;
+        }
+        // If header_register_callback() threw before any reentrant flush/output committed headers,
+        // reject the send so sapi_send_headers() resets SG(headers_sent) and an uncaught throw yields 500 (main/SAPI.c).
+        if !ex.head_committed() && unsafe { !(*rapira_eg()).exception.is_null() } {
+            return SAPI_HEADER_SEND_FAILED as c_int;
         }
         ex.send_headers(|| {
             let h = unsafe { &*h };

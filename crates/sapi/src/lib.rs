@@ -58,7 +58,10 @@ unsafe extern "C" {
         rv: *mut zval,
         ce: *mut zend_class_entry,
     ) -> *mut std::ffi::c_void;
-    // C shim over rapira_rs_ub_write so client-abort bailouts do not unwind across Rust.
+    pub(crate) fn rapira_clear_had_fatal();
+    pub(crate) fn rapira_take_had_fatal() -> bool;
+    // Keep PHP header callbacks and client aborts in C so bailouts cannot cross Rust frames.
+    pub(crate) fn rapira_flush(server_context: *mut std::ffi::c_void);
     pub(crate) fn rapira_ub_write(str_: *const std::os::raw::c_char, len: usize) -> usize;
 
     pub(crate) fn rapira_run_handler(

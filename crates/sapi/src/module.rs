@@ -65,7 +65,7 @@ pub(crate) fn build_sapi_module(cli: bool) -> anyhow::Result<sapi_module_struct>
         activate: None,
         deactivate: None,
         ub_write: Some(rapira_ub_write),
-        flush: None,
+        flush: Some(rapira_flush),
         get_stat: None,
         getenv: Some(rapira_sapi_getenv),
         header_handler: None,
