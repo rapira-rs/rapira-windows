@@ -823,6 +823,8 @@ fn sapi_flush_streams_head_and_chunks_incrementally() {
 
     // Keep-alive reuse after a streamed response.
     assert_chunked_incremental(&srv, &mut c, "echo-then-flush", b"part1:", b"part2");
+    let mut c = Conn::open(srv.addr, T).expect("connect");
+    assert_chunked_incremental(&srv, &mut c, "shutdown-flush", b"last event", b"done");
 }
 
 /// `\flush()` locks headers, runs `header_register_callback()`, and streams with `ob_implicit_flush()` and `ob_flush()`.
@@ -868,6 +870,10 @@ fn sapi_flush_locks_headers_callbacks_and_ob_modes() {
         "throwing header callback must yield 500"
     );
     assert_eq!(resp.body_string(), "");
+
+    let resp = drain_resp(submit(srv.addr, req("/?probe=header-callback-caught")).expect("submit"));
+    assert_eq!(resp.status(), 503);
+    assert_eq!(resp.body_string(), "replacement");
 
     let resp =
         drain_resp(submit(srv.addr, req("/?probe=header-callback-reentrant")).expect("submit"));
@@ -960,14 +966,19 @@ fn sapi_flush_honors_and_enforces_declared_content_length() {
             );
         }
     }
-    drop(c);
+    c.send(b"GET / HTTP/1.1\r\nHost: e2e\r\nConnection: close\r\n\r\n")
+        .expect("reuse after a zero length");
+    let next = c.read_remaining(T).expect("next response");
+    assert!(next.starts_with(b"HTTP/1.1 200 "), "{next:?}");
 
-    // The host closes the connection if PHP sends too few bytes.
-    let resp = drain_resp(submit(srv.addr, req("/?probe=cl-underrun")).expect("submit"));
-    assert_eq!(resp.status(), 200);
-    assert_eq!(resp.content_length, Some(10));
-    assert_eq!(resp.body_string(), "0123");
-    assert!(resp.truncated, "underrun must abort");
+    // Error messages and shutdown output cannot complete a partial download.
+    for probe in ["cl-underrun", "cl-shutdown-error", "cl-fatal"] {
+        let resp = drain_resp(submit(srv.addr, req(&format!("/?probe={probe}"))).expect("submit"));
+        assert_eq!(resp.status(), 200, "{probe}");
+        assert_eq!(resp.content_length, Some(10), "{probe}");
+        assert_eq!(resp.body_string(), "0123", "{probe}");
+        assert!(resp.truncated, "{probe}");
+    }
 
     // Conflicting duplicates and invalid Content-Length fall back to chunked framing.
     for probe in FALLBACK_PROBES {
@@ -1186,21 +1197,39 @@ fn sapi_flush_bodiless_http10_and_compression() {
     assert_eq!(c.read_remaining(T).expect("rest"), b"part2");
 
     // Compression middleware sync-flushes streamed gzip and zstd chunks immediately.
-    let expected = format!(
-        "{}{}",
-        "hello world ".repeat(200),
-        "second chunk ".repeat(200)
-    );
+    let first = "hello world ".repeat(200);
+    let expected = format!("{first}{}", "second chunk ".repeat(200));
     for encoding in ENCODINGS {
         let mut r = req("/?probe=compress");
         r.headers_mut()
             .insert(ACCEPT_ENCODING, HeaderValue::from_static(encoding));
         let mut rx = submit(srv.addr, r).expect("submit");
         let mut resp = Resp::default();
-        while let Some(frame) = rx.blocking_recv() {
-            if resp.body.is_empty() && matches!(&frame, Frame::Chunk(b) if !b.is_empty()) {
-                acknowledge_flush(&srv);
+        let mut prefix = vec![0; first.len()];
+        poll(T, || {
+            while let Ok(frame) = rx.try_recv() {
+                assert!(
+                    !resp.fold(frame),
+                    "{encoding} ended before the first message"
+                );
+                let bytes = resp.body.as_slice();
+                let result = if *encoding == "gzip" {
+                    flate2::read::GzDecoder::new(bytes).read_exact(&mut prefix)
+                } else {
+                    zstd::stream::read::Decoder::new(bytes)
+                        .expect("zstd decoder")
+                        .read_exact(&mut prefix)
+                };
+                if result.is_ok() {
+                    return Some(());
+                }
             }
+            None
+        })
+        .unwrap_or_else(|| panic!("{encoding} did not flush the first message"));
+        assert_eq!(prefix, first.as_bytes(), "{encoding}");
+        acknowledge_flush(&srv);
+        while let Some(frame) = rx.blocking_recv() {
             if resp.fold(frame) {
                 break;
             }

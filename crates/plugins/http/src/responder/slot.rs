@@ -510,7 +510,6 @@ impl CgiResponder for HttpResponder {
             ..ResponseHead::new(head.status)
         };
         if bodiless || declared_cl.is_some_and(|cl| (body.len() as u64) >= cl) {
-            self.bodiless |= bodiless;
             let bytes = if bodiless {
                 Bytes::new()
             } else {

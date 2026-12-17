@@ -250,6 +250,11 @@ pub unsafe extern "C" fn rapira_rs_ub_write(
     })
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn rapira_rs_abort_stream() {
+    with_ctx((), CgiExchange::abort_open_stream);
+}
+
 /// # Safety
 /// Called from C (`rapira_flush`) on an active PHP thread.
 #[unsafe(no_mangle)]
@@ -280,10 +285,11 @@ pub unsafe extern "C" fn send_headers(h: *mut sapi_headers_struct) -> c_int {
         if unsafe { crate::rapira_flush_failed() } {
             return SAPI_HEADER_SENT_SUCCESSFULLY as c_int;
         }
-        // If header_register_callback() threw before any reentrant flush/output committed headers,
-        // reject the send so sapi_send_headers() resets SG(headers_sent) and an uncaught throw yields 500 (main/SAPI.c).
+        // Keep headers open for a catch block. Returning failure here disables all
+        // later output in php_output_header() (main/output.c).
         if !ex.head_committed() && unsafe { !(*rapira_eg()).exception.is_null() } {
-            return SAPI_HEADER_SEND_FAILED as c_int;
+            unsafe { (*rapira_sg()).headers_sent = Default::default() };
+            return SAPI_HEADER_SENT_SUCCESSFULLY as c_int;
         }
         ex.send_headers(|| {
             let h = unsafe { &*h };

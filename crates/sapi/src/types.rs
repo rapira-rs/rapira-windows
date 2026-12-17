@@ -747,7 +747,7 @@ impl CgiExchange {
 
     /// Flushes the response head and any buffered bytes onto the wire. Returns `false` if the client cancelled or the write failed.
     pub(crate) fn flush(&mut self, fallback_status: impl FnOnce() -> u16) -> bool {
-        if self.tearing_down || self.responder.is_none() {
+        if self.errored || self.responder.is_none() {
             return true;
         }
         if self.is_cancelled() {
@@ -794,6 +794,12 @@ impl CgiExchange {
 
     fn is_bodiless_head(&self, status: u16) -> bool {
         status < 200 || matches!(status, 204 | 304) || self.req.method.as_ref() == c"HEAD"
+    }
+
+    pub(crate) fn abort_open_stream(&mut self) {
+        if matches!(self.stream, StreamState::Streaming(_)) {
+            self.abort_streaming();
+        }
     }
 
     fn abort_streaming(&mut self) {
@@ -884,7 +890,7 @@ impl CgiExchange {
         Ok(data.len())
     }
 
-    /// Marks the exchange as tearing down so teardown writes stay buffered instead of starting a stream.
+    /// Keep a buffered response intact when PHP drains its output buffers.
     pub(crate) fn begin_teardown(&mut self) {
         self.tearing_down = true;
     }

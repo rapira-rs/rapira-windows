@@ -9,6 +9,9 @@ ZEND_TLS bool rapira_in_handler = false;
 // Discard the original buffer and headers that PHP sends when an output handler throws.
 ZEND_TLS bool rapira_finishing = false;
 
+// A shutdown warning can replace the last PHP error before the response ends.
+ZEND_TLS bool rapira_had_fatal = false;
+
 bool rapira_flush_failed(void) {
     return rapira_finishing && EG(exception) != NULL;
 }
@@ -36,7 +39,8 @@ static void rapira_abort_connection(void) {
 
 extern size_t rapira_rs_ub_write(const char *str, size_t len, bool *aborted);
 size_t rapira_ub_write(const char *str, size_t len) {
-    if (rapira_flush_failed()) {
+    // Discard the write that triggered a failed header callback.
+    if (EG(exception) != NULL && (rapira_finishing || !SG(headers_sent))) {
         return len;
     }
     bool aborted = false;
@@ -52,7 +56,10 @@ size_t rapira_ub_write(const char *str, size_t len) {
 // longjmp across a Rust catch_unwind frame.
 extern bool rapira_rs_flush(void);
 void rapira_flush(void *server_context) {
-    if (server_context == NULL || EG(exception) != NULL) {
+    // During automatic buffer cleanup, classic mode has no PHP frame and
+    // worker mode sets rapira_finishing. Shutdown callbacks have a PHP frame.
+    if (server_context == NULL || EG(exception) != NULL || rapira_had_fatal ||
+        rapira_finishing || EG(current_execute_data) == NULL) {
         return;
     }
     if (!SG(headers_sent)) {
@@ -720,16 +727,17 @@ bool rapira_process_init(int expected_threads) {
     return true;
 }
 
-// A shutdown warning can replace the last PHP error before the response ends.
 static void (*rapira_orig_error_cb)(int type, zend_string *error_filename,
                                     const uint32_t error_lineno,
                                     zend_string *message) = NULL;
-ZEND_TLS bool rapira_had_fatal = false;
+extern void rapira_rs_abort_stream(void);
 
 static void rapira_error_cb(int type, zend_string *error_filename,
                             const uint32_t error_lineno, zend_string *message) {
     if ((type & E_FATAL_ERRORS) != 0) {
         rapira_had_fatal = true;
+        // Keep fatal errors and shutdown output out of an open stream.
+        rapira_rs_abort_stream();
     }
     rapira_orig_error_cb(type, error_filename, error_lineno, message);
 }

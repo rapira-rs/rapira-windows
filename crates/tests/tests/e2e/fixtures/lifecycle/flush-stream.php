@@ -69,6 +69,18 @@ $handler = static function (): void {
             echo 'unreachable';
             return;
 
+        case 'header-callback-caught':
+            header_register_callback(static function (): void {
+                throw new RuntimeException('header callback failed');
+            });
+            try {
+                echo 'original';
+            } catch (RuntimeException) {
+                http_response_code(503);
+                echo 'replacement';
+            }
+            return;
+
         case 'header-callback-reentrant':
             header_register_callback(static function (): void {
                 echo 'cb:';
@@ -115,6 +127,20 @@ $handler = static function (): void {
             echo '0123';
             flush();
             return;
+
+        case 'cl-fatal':
+        case 'cl-shutdown-error':
+            header('Content-Length: 10');
+            echo '0123';
+            flush();
+            if ($probe === 'cl-fatal') {
+                ini_set('display_errors', '1');
+                throw new Error('fatal after flush');
+            }
+            register_shutdown_function(static function (): void {
+                echo 'broken';
+            });
+            throw new RuntimeException('failed before shutdown');
 
         case 'cl-overrun':
             header('Content-Type: application/octet-stream');
@@ -185,6 +211,16 @@ $handler = static function (): void {
             flush();
             register_shutdown_function(static function (): void {
                 throw new RuntimeException('shutdown boom after flush');
+            });
+            return;
+
+        case 'shutdown-flush':
+            flush();
+            register_shutdown_function(static function (): void {
+                echo 'last event';
+                flush();
+                waitForClient();
+                echo 'done';
             });
             return;
 
