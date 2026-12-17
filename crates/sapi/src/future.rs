@@ -6,18 +6,17 @@ use std::mem::MaybeUninit;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tokio::runtime::Handle;
 use tokio::sync::{Notify, watch};
+use tokio::time::Instant;
 use tokio_util::task::TaskTracker;
 
 use crate::callbacks::guard;
 use crate::{
     RAPIRA_FUTURE_AWAIT_INTERRUPTED, RAPIRA_FUTURE_AWAIT_REJECTED, RAPIRA_FUTURE_AWAIT_RESOLVED,
-    RAPIRA_FUTURE_AWAIT_TIMEOUT, RAPIRA_TIMER_EXPIRED, RAPIRA_TIMER_PAUSED, rapira_timed_out,
-    rapira_timer, rapira_timer_pause, rapira_timer_remaining_ns, rapira_timer_resume,
-    rapira_timer_resume_ns, zend_class_entry, zval,
+    RAPIRA_FUTURE_AWAIT_TIMEOUT, rapira_eg, rapira_timed_out, zend_class_entry, zval,
 };
 
 /// A Rust result that can be materialized into a PHP `zval` on `Future::await()`.
@@ -95,11 +94,16 @@ enum ParkOutcome {
     Interrupted,
 }
 
+struct Completion<T> {
+    at: Instant,
+    outcome: Result<T, FutureError>,
+}
+
 /// Shared settlement cell owned by both the spawned Tokio task and the PHP `Future` object.
 /// Whichever drops last runs `Drop`: if an error was never awaited, it logs to the host log.
 struct FutureSlot<T> {
     consumed: AtomicBool,
-    outcome: OnceLock<Result<T, FutureError>>,
+    completion: OnceLock<Completion<T>>,
     notify: Notify,
 }
 
@@ -107,26 +111,31 @@ impl<T> FutureSlot<T> {
     fn new() -> Self {
         Self {
             consumed: AtomicBool::new(false),
-            outcome: OnceLock::new(),
+            completion: OnceLock::new(),
             notify: Notify::new(),
         }
     }
 
     fn complete(&self, outcome: Result<T, FutureError>) {
         let outcome = outcome.map_err(FutureError::sanitize);
-        let _ = self.outcome.set(outcome);
+        let _ = self.completion.set(Completion {
+            at: Instant::now(),
+            outcome,
+        });
         self.notify.notify_waiters();
     }
 
     fn is_complete(&self) -> bool {
-        self.outcome.get().is_some()
+        self.completion.get().is_some()
     }
 }
 
 impl<T> Drop for FutureSlot<T> {
     fn drop(&mut self) {
         if !*self.consumed.get_mut()
-            && let Some(Err(err)) = self.outcome.get()
+            && let Some(Completion {
+                outcome: Err(err), ..
+            }) = self.completion.get()
         {
             tracing::error!(
                 target: "rapira",
@@ -173,12 +182,12 @@ impl<T: FutureOutput> ErasedFuture for FutureSlot<T> {
     }
 
     unsafe fn write_into_zval(&self, memo: *mut zval, ex_ce: *mut *mut zend_class_entry) -> c_int {
-        let Some(outcome) = self.outcome.get() else {
+        let Some(completion) = self.completion.get() else {
             return -1;
         };
         // Mark awaited before Zend allocation so an OOM bailout does not emit a spurious unawaited log.
         self.consumed.store(true, Ordering::Relaxed);
-        match outcome {
+        match &completion.outcome {
             Ok(val) => {
                 // SAFETY: caller guarantees active PHP thread and writable `memo`.
                 unsafe { val.write_zval(memo) };
@@ -275,14 +284,11 @@ where
 
 async fn wait_parked<T>(
     slot: &FutureSlot<T>,
-    until: Option<tokio::time::Instant>,
+    until: Option<Instant>,
     mut interrupt: Option<watch::Receiver<bool>>,
 ) -> ParkOutcome {
     // Subscribe before checking the result so notify_waiters cannot race the check.
     let notified = slot.notify.notified();
-    if slot.is_complete() {
-        return ParkOutcome::Ready;
-    }
     let wake = async {
         match &mut interrupt {
             Some(rx) => {
@@ -297,22 +303,23 @@ async fn wait_parked<T>(
             None => pending().await,
         }
     };
-    tokio::select! {
-        biased;
-        () = wake => ParkOutcome::Interrupted,
-        () = notified => ParkOutcome::Ready,
-        () = deadline => {
-            if slot.is_complete() {
-                ParkOutcome::Ready
-            } else {
-                ParkOutcome::Timeout
-            }
+    if !slot.is_complete() {
+        tokio::select! {
+            biased;
+            () = wake => return ParkOutcome::Interrupted,
+            () = notified => {},
+            () = deadline => {},
         }
+    }
+
+    // Both events can be ready when the worker resumes. A late result stays available for the next wait.
+    match slot.completion.get() {
+        Some(done) if until.is_none_or(|limit| done.at <= limit) => ParkOutcome::Ready,
+        _ => ParkOutcome::Timeout,
     }
 }
 
-/// Parks the PHP worker thread while waiting for a pending `FutureSlot`, pausing PHP's execution
-/// timer, clamping to remaining wall-clock budget, and honoring watchdog interrupts.
+/// Keeps the Windows execution timer active so PHP retains the exact deadline set by `set_time_limit()`.
 fn wait_interruptible<T>(slot: &FutureSlot<T>, timeout_us: i64) -> ParkOutcome {
     if slot.is_complete() {
         return ParkOutcome::Ready;
@@ -320,60 +327,25 @@ fn wait_interruptible<T>(slot: &FutureSlot<T>, timeout_us: i64) -> ParkOutcome {
     if timeout_us == 0 {
         return ParkOutcome::Timeout;
     }
-    // SAFETY: reads the atomic `EG(timed_out)` flag on this active PHP thread.
-    if unsafe { rapira_timed_out() } {
-        return ParkOutcome::Interrupted;
-    }
-
-    let mut saved = MaybeUninit::<rapira_timer>::uninit();
-    // SAFETY: called on an active PHP worker thread.
-    let pause = unsafe { rapira_timer_pause(saved.as_mut_ptr()) };
-    if pause == RAPIRA_TIMER_EXPIRED as c_int {
-        return ParkOutcome::Interrupted;
-    }
-    let paused = pause == RAPIRA_TIMER_PAUSED as c_int;
-    let wall_budget = paused.then(|| {
-        // SAFETY: `rapira_timer_pause` initialized `saved` on this thread.
-        Duration::from_nanos(unsafe { rapira_timer_remaining_ns(saved.as_ptr()) })
-    });
-
-    // SAFETY: re-check after pausing timer to close the pause window race.
-    if unsafe { rapira_timed_out() } {
-        if paused {
-            // SAFETY: `saved` was initialized by `rapira_timer_pause`.
-            unsafe { rapira_timer_resume(saved.as_ptr()) };
+    let until = (timeout_us > 0).then(|| Instant::now() + Duration::from_micros(timeout_us as u64));
+    // SAFETY: The PHP worker owns these executor globals.
+    let timed = unsafe { (*rapira_eg()).timeout_seconds > 0 };
+    // The Windows timer sets an atomic flag without waking the worker.
+    // https://github.com/php/php-src/blob/php-8.6.0/Zend/zend_execute_API.c#L1609-L1622
+    let php_timeout = async {
+        // SAFETY: Handle::block_on polls this future on the PHP worker thread.
+        while !unsafe { rapira_timed_out() } {
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        return ParkOutcome::Interrupted;
-    }
-
-    let park_start = Instant::now();
-    let budget_deadline = wall_budget.map(|b| park_start + b);
-    let user_deadline =
-        (timeout_us > 0).then(|| park_start + Duration::from_micros(timeout_us as u64));
-    let deadline = match (user_deadline, budget_deadline) {
-        (Some(u), Some(b)) => Some(u.min(b)),
-        (u, b) => u.or(b),
     };
 
-    let got = Handle::current().block_on(wait_parked(
-        slot,
-        deadline.map(Into::into),
-        crate::watchdog::wake(),
-    ));
-
-    if got == ParkOutcome::Interrupted
-        || (got == ParkOutcome::Timeout && budget_deadline.is_some_and(|b| Instant::now() >= b))
-    {
-        return ParkOutcome::Interrupted;
-    }
-
-    if let Some(budget) = wall_budget {
-        let remaining = budget.saturating_sub(park_start.elapsed());
-        // SAFETY: The Windows timer has a millisecond resolution. A submillisecond budget signals a timeout.
-        unsafe { rapira_timer_resume_ns(remaining.as_nanos().max(1) as u64) };
-    }
-
-    got
+    Handle::current().block_on(async {
+        tokio::select! {
+            biased;
+            result = wait_parked(slot, until, crate::watchdog::wake()) => result,
+            () = php_timeout, if timed => ParkOutcome::Interrupted,
+        }
+    })
 }
 
 /// # Safety
@@ -401,7 +373,12 @@ pub unsafe extern "C" fn rapira_rs_future_await(
         let Some(ptr) = (*handle).0 else {
             return -1;
         };
-        match ptr.as_ref().wait(timeout_us) {
+        let result = ptr.as_ref().wait(timeout_us);
+        // Leave the handle available to PHP shutdown functions when the execution timer expires.
+        if rapira_timed_out() {
+            return RAPIRA_FUTURE_AWAIT_INTERRUPTED as c_int;
+        }
+        match result {
             ParkOutcome::Interrupted => RAPIRA_FUTURE_AWAIT_INTERRUPTED as c_int,
             ParkOutcome::Timeout => RAPIRA_FUTURE_AWAIT_TIMEOUT as c_int,
             ParkOutcome::Ready => {
@@ -441,6 +418,45 @@ mod tests {
             message: "a\0b\0c".to_owned(),
         };
         assert_eq!(err.sanitize().message, "a\u{FFFD}b\u{FFFD}c");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_delayed_poll_uses_the_completion_time_for_the_wait_deadline() {
+        use std::task::{Context, Waker};
+        use tokio::time::advance;
+
+        struct Case {
+            name: &'static str,
+            elapsed_us: u64,
+            want: ParkOutcome,
+        }
+        let cases = [
+            Case {
+                name: "result before the deadline",
+                elapsed_us: 50,
+                want: ParkOutcome::Ready,
+            },
+            Case {
+                name: "result after the deadline",
+                elapsed_us: 500,
+                want: ParkOutcome::Timeout,
+            },
+        ];
+        for case in cases {
+            let slot = FutureSlot::new();
+            let until = Instant::now() + Duration::from_micros(100);
+            let mut wait = std::pin::pin!(wait_parked(&slot, Some(until), None));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(wait.as_mut().poll(&mut cx).is_pending(), "{}", case.name);
+            advance(Duration::from_micros(case.elapsed_us)).await;
+            slot.complete(Ok(7));
+            // The worker resumes after both the result and the deadline.
+            advance(Duration::from_millis(2)).await;
+            assert_eq!(wait.await, case.want, "{}", case.name);
+            if case.want == ParkOutcome::Timeout {
+                assert_eq!(wait_interruptible(&slot, 0), ParkOutcome::Ready);
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -503,7 +519,7 @@ mod tests {
             let wake = watch::Sender::new(case.interrupted);
             let until = case
                 .deadline_ms
-                .map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms));
+                .map(|ms| Instant::now() + Duration::from_millis(ms));
             let got = wait_parked(&slot, until, Some(wake.subscribe())).await;
             assert_eq!(got, case.want, "{}", case.name);
         }

@@ -82,7 +82,10 @@ ZEND_METHOD(Rapira_Internal_Future, await) {
     zend_class_entry *ex_ce = NULL;
     int status = rapira_rs_future_await(&obj->handle, (int64_t)timeout,
                                         &obj->memo, &ex_ce);
-    if (status == RAPIRA_FUTURE_AWAIT_INTERRUPTED || rapira_timed_out()) {
+    // Rust checks the timer before it releases the handle. Store the result
+    // before the VM checks for interrupts at the end of this call.
+    // https://github.com/php/php-src/blob/php-8.6.0/Zend/zend_vm_def.h#L4435-L4436
+    if (status == RAPIRA_FUTURE_AWAIT_INTERRUPTED) {
         zend_timeout();
     }
 

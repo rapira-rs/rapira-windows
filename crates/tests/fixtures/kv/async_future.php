@@ -6,6 +6,39 @@ $store = \Rapira\Kv\get_client()->getStorage('mock');
 
 while (\Rapira\handle_request(static function () use ($store): bool {
     $uri = $_SERVER['REQUEST_URI'] ?? '/';
+    if ($uri === '/renew') {
+        usleep(800_000);
+        set_time_limit(1);
+        echo $store->get('delayed')->await();
+        return true;
+    }
+
+    if ($uri === '/expire') {
+        $store->get('delayed')->await();
+        $end = microtime(true) + 0.8;
+        while (microtime(true) < $end) {
+        }
+        echo 'finished';
+        return true;
+    }
+
+    if ($uri === '/watchdog') {
+        $store->get('hang')->await();
+        echo 'finished';
+        return true;
+    }
+
+    if ($uri === '/success') {
+        $f = $store->get('delayed');
+        try {
+            $f->await(10_000);
+            echo 'unexpected';
+        } catch (\Rapira\Exception\TimeoutException) {
+            echo $f->await(), $f->await(0);
+        }
+        return true;
+    }
+
     if ($uri === '/slow-error') {
         $f = $store->get('slow-err');
         $notComplete = !$f->isComplete();
@@ -39,7 +72,7 @@ while (\Rapira\handle_request(static function () use ($store): bool {
             'await_zero_timed_out' => $timedOutZero,
             'fiber_completed' => $fiber->isTerminated(),
             'complete_after_await' => $f->isComplete(),
-            'got_storage_exception' => ($firstEx instanceof \Rapira\Kv\Exception\StorageException),
+            'backend_failure' => str_contains($firstEx?->getMessage() ?? '', 'simulated backend failure'),
             'same_exception_instance' => ($firstEx !== null && $firstEx === $secondEx),
         ], JSON_THROW_ON_ERROR);
         return true;

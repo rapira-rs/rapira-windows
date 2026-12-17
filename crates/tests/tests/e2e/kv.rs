@@ -155,6 +155,10 @@ async fn reply_to_redis_commands(stream: TcpStream) {
         let reply: &[u8] = match args.first().map(String::as_str) {
             Some("PING") => b"+PONG\r\n",
             Some("GET") => match args.get(1).map(String::as_str) {
+                Some("delayed") => {
+                    tokio::time::sleep(Duration::from_millis(450)).await;
+                    b"$80\r\n01234567890123456789012345678901234567890123456789012345678901234567890123456789\r\n"
+                }
                 Some("slow-err") => {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     b"-ERR simulated backend failure\r\n"
@@ -188,7 +192,7 @@ async fn pending_future_timeout_error_identity_and_unawaited_logging() -> anyhow
     assert_eq!(json["await_zero_timed_out"], true);
     assert_eq!(json["fiber_completed"], true);
     assert_eq!(json["complete_after_await"], true);
-    assert_eq!(json["got_storage_exception"], true);
+    assert_eq!(json["backend_failure"], true);
     assert_eq!(json["same_exception_instance"], true);
 
     let unawaited = drain_async(submit_async(srv.addr, req("/unawaited-error")).await?).await;
@@ -211,6 +215,62 @@ async fn pending_future_timeout_error_identity_and_unawaited_logging() -> anyhow
     assert_eq!(timeout.body, "wait-timeout,storage-timeout:yes");
 
     srv.stop();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn pending_future_keeps_the_result_after_a_wait_timeout() -> anyhow::Result<()> {
+    let addr = redis_peer().await?;
+    let srv = Spawn::http(Mode::Worker, fixture("kv/async_future.php"))
+        .toml(&format!(
+            "[kv.mock]\ndriver = \"redis\"\nurl = \"redis://{addr}\"\n"
+        ))
+        .spawn();
+    let reply = drain_async(submit_async(srv.addr, req("/success")).await?).await;
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.body, "0123456789".repeat(16));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn pending_future_preserves_php_execution_deadlines() -> anyhow::Result<()> {
+    let addr = redis_peer().await?;
+    let srv = Spawn::http(Mode::Worker, fixture("kv/async_future.php"))
+        .php_ini(&std::fs::read_to_string(fixture(
+            "ini/timeout_tests/timeout.php.ini",
+        ))?)
+        .toml(&format!(
+            "[kv.mock]\ndriver = \"redis\"\nurl = \"redis://{addr}\"\n"
+        ))
+        .spawn();
+    let renewed = drain_async(submit_async(srv.addr, req("/renew")).await?).await;
+    assert_eq!(renewed.body, "0123456789".repeat(8));
+    let expired = drain_async(submit_async(srv.addr, req("/expire")).await?).await;
+    assert!(
+        expired.body.contains("Maximum execution time"),
+        "{expired:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn watchdog_interrupts_a_pending_future_and_the_next_request_succeeds() -> anyhow::Result<()>
+{
+    let addr = redis_peer().await?;
+    let srv = Spawn::http(Mode::Worker, fixture("kv/async_future.php"))
+        .http_pool("request_terminate_timeout_secs = 1")
+        .php_ini("display_errors = Off\nmax_execution_time = 0\nmax_input_time = -1")
+        .toml(&format!(
+            "[server]\nstop_timeout_secs = 2\n\
+             [kv.mock]\ndriver = \"redis\"\nurl = \"redis://{addr}\"\ntimeout_ms = 10000\n"
+        ))
+        .spawn();
+    let response = submit_async(srv.addr, req("/watchdog")).await?;
+    let interrupted = tokio::time::timeout(Duration::from_secs(6), drain_async(response)).await?;
+    assert_eq!(interrupted.status, 500, "{interrupted:?}");
+    let next = drain_async(submit_async(srv.addr, req("/")).await?).await;
+    assert_eq!(next.status, 200);
+    assert_eq!(next.body, "ok");
     Ok(())
 }
 
