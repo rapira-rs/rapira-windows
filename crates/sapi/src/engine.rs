@@ -236,6 +236,19 @@ impl Workers {
     }
 }
 
+/// Plugin MINIT/RSHUTDOWN/forget hooks passed to `Engine::start`.
+pub type PluginHooks = crate::rapira_plugin_hooks;
+
+impl PluginHooks {
+    pub const fn classes(register_classes: unsafe extern "C" fn()) -> Self {
+        Self {
+            register_classes: Some(register_classes),
+            rshutdown: None,
+            forget: None,
+        }
+    }
+}
+
 /// Owns PHP SAPI startup, spawned worker threads, and module teardown on the boot thread.
 pub struct Engine {
     pub(crate) workers: Arc<Workers>,
@@ -248,7 +261,7 @@ pub struct Engine {
 impl Engine {
     /// Initializes TSRM and PHP for all pools and invokes plugin class registration during MINIT.
     pub fn start<'a>(
-        register: &'static [unsafe extern "C" fn()],
+        plugins: &'static [PluginHooks],
         pools: impl IntoIterator<Item = &'a PoolSettings>,
         php_ini: PhpIni,
     ) -> anyhow::Result<Self> {
@@ -260,7 +273,7 @@ impl Engine {
         }
         let expected_threads = c_int::try_from(workers.saturating_add(1))
             .context("too many PHP worker threads for TSRM")?;
-        Self::start_inner(register, expected_threads, Ini::Server(php_ini))
+        Self::start_inner(plugins, expected_threads, Ini::Server(php_ini))
     }
 
     pub(crate) fn start_cli(ini: CliIniConfig) -> anyhow::Result<Self> {
@@ -268,7 +281,7 @@ impl Engine {
     }
 
     fn start_inner(
-        register: &'static [unsafe extern "C" fn()],
+        plugins: &'static [PluginHooks],
         expected_threads: c_int,
         ini: Ini,
     ) -> anyhow::Result<Self> {
@@ -341,8 +354,8 @@ impl Engine {
 
         // SAFETY: Runs on the boot thread once; plugin callbacks remain valid for process life.
         let started = unsafe {
-            rapira_plugin_registers = register.as_ptr().cast();
-            rapira_plugin_register_count = register.len();
+            rapira_plugins = plugins.as_ptr();
+            rapira_plugin_count = plugins.len();
             ensure!(
                 rapira_process_init(expected_threads),
                 "PHP thread startup failed"

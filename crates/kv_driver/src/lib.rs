@@ -58,6 +58,12 @@ impl<const N: usize> InlineBytes<N> {
         }
     }
 
+    /// Returns true when the bytes live inline without a heap allocation.
+    #[inline]
+    pub fn is_inline(&self) -> bool {
+        matches!(self.0, InlineBytesRepr::Inline { .. })
+    }
+
     #[inline]
     pub fn as_slice(&self) -> &[u8] {
         match &self.0 {

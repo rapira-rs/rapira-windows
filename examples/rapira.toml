@@ -34,7 +34,7 @@ listen = "127.0.0.1:8000"    # host:port or ":port" for all interfaces
 # gzip_level = 4             # 1..=9
 # zstd_level = 3             # 1..=19
 
-# The worker pool behind the http listener. Each plugin owns its pool under [<plugin>.pool].
+# HTTP and gRPC each have a fixed pool of PHP interpreter threads.
 [http.pool]
 entrypoint = "dispatcher-sync.php" # relative paths resolve against this file's directory
 mode = "dispatcher"           # "classic" | "worker" | "dispatcher" (the default)
@@ -70,6 +70,17 @@ workers = 16                  # PHP interpreter threads; defaults to the CPU cou
 # The bearer-token check. Requires "auth" in grpc.interceptors. grpc.health.v1.Health needs no token.
 # [grpc.auth]
 # tokens_file = "grpc-tokens.txt" # relative to this file's directory; one token per line
+
+# All workers in this process share each named KV storage.
+# [kv.cache]
+# driver = "memory"
+# memory_limit_mb = 64
+
+# The server connects to Redis or Valkey at startup. The prefix limits clear() to these keys.
+# [kv.sessions]
+# driver = "redis"
+# url = "redis://127.0.0.1:6379"
+# prefix = "rapira:sessions:"
 
 # The observability thread serves GET /metrics, /livez, and /readyz.
 # [observability]

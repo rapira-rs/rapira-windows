@@ -75,6 +75,23 @@ namespace Rapira {
     }
 
     /**
+     * An operation the host has started and PHP collects later.
+     */
+    interface Future
+    {
+        /** Whether the outcome has arrived. Never waits. */
+        public function isComplete(): bool;
+
+        /**
+         * Returns the result when it arrives. The timeout applies only to this wait.
+         *
+         * @param int $timeout Wait in microseconds. Use -1 to wait indefinitely or 0 to poll.
+         * @throws Exception\TimeoutException
+         */
+        public function await(int $timeout = -1): mixed;
+    }
+
+    /**
      * An IP endpoint. The other arm of the address union is UnixAddress.
      *
      * @strict-properties
@@ -178,6 +195,28 @@ namespace Rapira {
      * @throws \TypeError An entry of $classes is not a string.
      */
     function get_objects(array $classes = []): \WeakMap {}
+}
+
+namespace Rapira\Internal {
+    /**
+     * The extension's implementation of \Rapira\Future. Host-created.
+     *
+     * @strict-properties
+     * @not-serializable
+     */
+    final class Future implements \Rapira\Future
+    {
+        /**
+         * Host-created.
+         *
+         * @implementation-alias rapira_sapi_host_created
+         */
+        private function __construct() {}
+
+        public function isComplete(): bool {}
+
+        public function await(int $timeout = -1): mixed {}
+    }
 }
 
 namespace Rapira\OpenTelemetry {

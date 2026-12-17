@@ -10,6 +10,7 @@ const C_FILES: &[&str] = &[
     "cli.c",
     "module.c",
     "rapira_classes.c",
+    "rapira_future.c",
     "rapira_dispatcher.c",
     "rapira_env.c",
     "rapira_log.c",

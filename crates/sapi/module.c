@@ -1179,6 +1179,11 @@ int rapira_request_shutdown(void) {
     rapira_cwd_entered = false;
     rapira_rs_env_clear();
     rapira_dispatcher_forget();
+    for (size_t i = 0; i < rapira_plugin_count; i++) {
+        if (rapira_plugins[i].forget != NULL) {
+            rapira_plugins[i].forget();
+        }
+    }
 #if PHP_VERSION_ID >= 80500
     ZVAL_UNDEF(&EG(last_fatal_error_backtrace));
 #endif

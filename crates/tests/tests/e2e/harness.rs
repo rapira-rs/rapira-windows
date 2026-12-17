@@ -645,7 +645,8 @@ impl Spawn {
         }
     }
 
-    fn start_server(&self) -> Server {
+    /// Start the server without waiting for the listeners.
+    pub(super) fn start_server(&self) -> Server {
         let dir = scratch_dir().into_path();
         let config = dir.join("rapira.toml");
         std::fs::write(&config, self.stage(&dir)).expect("write config");

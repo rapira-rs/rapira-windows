@@ -8,6 +8,7 @@ mod engine;
 mod env;
 pub mod exchange;
 pub mod exit;
+pub mod future;
 mod log;
 mod module;
 mod otel;
@@ -29,7 +30,7 @@ use std::ffi::c_int;
 pub use bindings::*;
 pub use cli::{CliIniConfig, run_cli};
 pub use context::HttpIdentity;
-pub use engine::{Engine, PhpIni, linked_php_version};
+pub use engine::{Engine, PhpIni, PluginHooks, linked_php_version};
 pub use types::{Addr, CgiExchange, CgiResponder, Request};
 
 // Hardcode Zend status codes because bindgen names differ across PHP versions.

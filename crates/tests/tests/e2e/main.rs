@@ -24,6 +24,7 @@ mod http_values;
 mod imap_tests;
 mod ini;
 mod installation;
+mod kv;
 mod lifecycle;
 mod listeners;
 mod logging;

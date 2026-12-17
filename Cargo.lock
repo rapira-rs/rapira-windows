@@ -2516,6 +2516,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "rapira_kv"
+version = "0.11.0"
+dependencies = [
+ "anyhow",
+ "rapira_kv_driver",
+ "rapira_kv_memory",
+ "rapira_php_build",
+ "rapira_sapi",
+ "serde",
+ "tokio",
+ "toml",
+ "tracing",
+]
+
+[[package]]
 name = "rapira_kv_driver"
 version = "0.11.0"
 dependencies = [
@@ -2623,6 +2638,7 @@ dependencies = [
  "rapira_otel",
  "rapira_php_build",
  "tokio",
+ "tokio-util",
  "tracing",
  "windows-sys 0.101.0",
 ]
@@ -2671,6 +2687,10 @@ dependencies = [
  "rapira_config",
  "rapira_grpc",
  "rapira_http",
+ "rapira_kv",
+ "rapira_kv_driver",
+ "rapira_kv_memory",
+ "rapira_kv_redis",
  "rapira_observability",
  "rapira_otel",
  "rapira_sapi",
@@ -3559,6 +3579,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "libc",
  "pin-project-lite",
  "tokio",
