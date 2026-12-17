@@ -241,21 +241,51 @@ fn redis_startup_fails_within_connect_timeout_ms() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn redis_startup_rejects_an_unauthenticated_connection() -> anyhow::Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let mut reader = BufReader::new(stream);
+            while read_command(&mut reader).await.is_some() {
+                if reader
+                    .get_mut()
+                    .write_all(b"-NOAUTH Authentication required.\r\n")
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
+    });
+    let mut srv = Spawn::http(Mode::Worker, fixture("kv/async_future.php"))
+        .toml(&format!(
+            "[kv.mock]\ndriver = \"redis\"\nurl = \"redis://{addr}\"\n"
+        ))
+        .start_server();
+    let status = srv.wait_exit(Duration::from_secs(5));
+    assert_exit_code(status, 1, &srv);
+    let log = std::fs::read_to_string(srv.log_file())?;
+    assert!(log.contains("NOAUTH"), "{log}");
+    Ok(())
+}
+
 #[tokio::test]
-async fn second_ctrl_break_stops_a_stalled_redis_startup() -> anyhow::Result<()> {
+async fn ctrl_break_cancels_a_stalled_redis_startup() -> anyhow::Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let mut srv = Spawn::http(Mode::Worker, fixture("kv/async_future.php"))
         .toml(&format!(
-            "[kv.mock]\ndriver = \"redis\"\nurl = \"redis://{addr}\"\nconnect_timeout_ms = 30000\n"
+            "[server]\nstop_timeout_secs = 2\n\
+             [kv.mock]\ndriver = \"redis\"\nurl = \"redis://{addr}\"\nconnect_timeout_ms = 30000\n"
         ))
         .start_server();
     let (_stream, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept()).await??;
     send_ctrl_break(srv.pid());
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    send_ctrl_break(srv.pid());
     let status = srv.wait_exit(Duration::from_secs(5));
-    assert_exit_code(status, 130, &srv);
+    assert_exit_code(status, 0, &srv);
     Ok(())
 }
 

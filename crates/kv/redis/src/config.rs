@@ -38,12 +38,7 @@ pub struct Section {
 #[derive(Clone)]
 pub enum Topology {
     Standalone(ConnectionInfo),
-    Cluster {
-        nodes: Vec<ConnectionInfo>,
-        username: Option<String>,
-        password: Option<String>,
-        resp3: bool,
-    },
+    Cluster(Vec<ConnectionInfo>),
     Sentinel {
         sentinels: Vec<ConnectionInfo>,
         service_name: String,
@@ -59,18 +54,7 @@ impl fmt::Debug for Topology {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Standalone(info) => f.debug_tuple("Standalone").field(info).finish(),
-            Self::Cluster {
-                nodes,
-                username,
-                password,
-                resp3,
-            } => f
-                .debug_struct("Cluster")
-                .field("nodes", nodes)
-                .field("username", username)
-                .field("password", &password.as_ref().map(|_| "<redacted>"))
-                .field("resp3", resp3)
-                .finish(),
+            Self::Cluster(nodes) => f.debug_tuple("Cluster").field(nodes).finish(),
             Self::Sentinel {
                 sentinels,
                 service_name,
@@ -140,30 +124,23 @@ fn sentinel_tls_mode(table: &str, sentinels: &[ConnectionInfo]) -> Result<Option
     Ok(first)
 }
 
-fn apply_redis_overrides(
-    mut info: ConnectionInfo,
-    username: Option<&str>,
-    password: Option<&str>,
-    db: Option<i64>,
-    resp3: Option<bool>,
-) -> ConnectionInfo {
+fn apply_redis_overrides(info: ConnectionInfo, section: &Section) -> ConnectionInfo {
     let mut redis = info.redis_settings().clone();
-    if let Some(u) = username {
+    if let Some(u) = &section.username {
         redis = redis.set_username(u);
     }
-    if let Some(p) = password {
+    if let Some(p) = &section.password {
         redis = redis.set_password(p);
     }
-    if let Some(db) = db {
+    if let Some(db) = section.db {
         redis = redis.set_db(db);
     }
-    match resp3 {
+    match section.resp3 {
         Some(true) => redis = redis.set_protocol(ProtocolVersion::RESP3),
         Some(false) => redis = redis.set_protocol(ProtocolVersion::RESP2),
         None => {}
     }
-    info = info.set_redis_settings(redis);
-    info
+    info.set_redis_settings(redis)
 }
 
 pub fn resolve(storage_name: &str, section: Section) -> Result<Settings> {
@@ -203,21 +180,14 @@ pub fn resolve(storage_name: &str, section: Section) -> Result<Settings> {
     );
     let max_value_len = value_limit_mb * MIB;
 
-    let topology = if let Some(url) = section.url {
+    let topology = if let Some(url) = &section.url {
         ensure!(
             section.service_name.is_none(),
             "{table}.service_name applies to sentinel mode only"
         );
-        let info = parse_url(&table, "url", &url)?;
-        let info = apply_redis_overrides(
-            info,
-            section.username.as_deref(),
-            section.password.as_deref(),
-            section.db,
-            section.resp3,
-        );
-        Topology::Standalone(info)
-    } else if let Some(cluster) = section.cluster {
+        let info = parse_url(&table, "url", url)?;
+        Topology::Standalone(apply_redis_overrides(info, &section))
+    } else if let Some(cluster) = &section.cluster {
         ensure!(
             section.service_name.is_none(),
             "{table}.service_name applies to sentinel mode only"
@@ -229,14 +199,10 @@ pub fn resolve(storage_name: &str, section: Section) -> Result<Settings> {
         ensure!(!cluster.is_empty(), "{table}.cluster must not be empty");
         let mut nodes = Vec::with_capacity(cluster.len());
         for (idx, raw) in cluster.iter().enumerate() {
-            nodes.push(parse_url(&table, &format!("cluster[{idx}]"), raw)?);
+            let info = parse_url(&table, &format!("cluster[{idx}]"), raw)?;
+            nodes.push(apply_redis_overrides(info, &section));
         }
-        Topology::Cluster {
-            nodes,
-            username: section.username,
-            password: section.password,
-            resp3: section.resp3.unwrap_or(false),
-        }
+        Topology::Cluster(nodes)
     } else {
         let sentinel = section.sentinel.expect("checked mode_count == 1");
         ensure!(!sentinel.is_empty(), "{table}.sentinel must not be empty");
@@ -277,147 +243,244 @@ mod tests {
     use super::*;
 
     #[test]
-    fn redis_config_validates_topologies_and_limits() {
+    fn cluster_protocol_overrides_apply_to_every_seed() {
         struct Case {
-            name: &'static str,
             toml: &'static str,
-            want_err: Option<&'static str>,
-            want_limits: Option<StorageLimits>,
+            want: ProtocolVersion,
         }
         let cases = [
             Case {
-                name: "standalone url with defaults",
-                toml: "url = \"redis://127.0.0.1:6379/1\"\nprefix = \"sess:\"\n",
-                want_err: None,
-                want_limits: Some(StorageLimits {
-                    max_key_len: DEFAULT_KEY_LIMIT_BYTES,
-                    max_value_len: REDIS_VALUE_LIMIT_MB * MIB,
-                }),
+                toml: "cluster = [\"redis://a/?protocol=resp3\", \"redis://b\"]\nresp3 = false",
+                want: ProtocolVersion::RESP2,
             },
             Case {
-                name: "explicit key and value limits",
-                toml: "url = \"redis://127.0.0.1:6379\"\nkey_limit_bytes = 256\nvalue_limit_mb = 4\n",
-                want_err: None,
-                want_limits: Some(StorageLimits {
-                    max_key_len: 256,
-                    max_value_len: 4 * MIB,
-                }),
+                toml: "cluster = [\"redis://a\", \"redis://b/?protocol=resp3\"]\nresp3 = true",
+                want: ProtocolVersion::RESP3,
             },
             Case {
-                name: "tls url with resp3 and overrides",
-                toml: "url = \"rediss://cache.example.com:6379\"\nusername = \"app\"\npassword = \"pw\"\ndb = 2\nresp3 = true\ntimeout_ms = 2000\n",
-                want_err: None,
-                want_limits: None,
-            },
-            Case {
-                name: "Windows rejects Unix sockets",
-                toml: "url = \"redis+unix:///run/redis.sock\"\n",
-                want_err: Some("invalid kv.sessions.url"),
-                want_limits: None,
-            },
-            Case {
-                name: "cluster mode",
-                toml: "cluster = [\"redis://127.0.0.1:7001\", \"redis://127.0.0.1:7002\"]\nprefix = \"cat:\"\n",
-                want_err: None,
-                want_limits: None,
-            },
-            Case {
-                name: "sentinel mode",
-                toml: "sentinel = [\"redis://127.0.0.1:26379\"]\nservice_name = \"mymaster\"\ndb = 3\n",
-                want_err: None,
-                want_limits: None,
-            },
-            Case {
-                name: "sentinel tls mode",
-                toml: "sentinel = [\"rediss://s1:26379\", \"rediss://s2:26379\"]\nservice_name = \"mymaster\"\n",
-                want_err: None,
-                want_limits: None,
-            },
-            Case {
-                name: "sentinel rejects mixed tls and plain urls",
-                toml: "sentinel = [\"rediss://s1:26379\", \"redis://s2:26379\"]\nservice_name = \"mymaster\"\n",
-                want_err: Some("kv.sessions.sentinel URLs must use the same TLS mode"),
-                want_limits: None,
-            },
-            Case {
-                name: "sentinel rejects mixed secure and insecure tls urls",
-                toml: "sentinel = [\"rediss://s1:26379\", \"rediss://s2:26379/#insecure\"]\nservice_name = \"mymaster\"\n",
-                want_err: Some("kv.sessions.sentinel URLs must use the same TLS mode"),
-                want_limits: None,
-            },
-            Case {
-                name: "missing topology",
-                toml: "prefix = \"a:\"\n",
-                want_err: Some("kv.sessions requires one of `url`, `cluster`, or `sentinel`"),
-                want_limits: None,
-            },
-            Case {
-                name: "conflicting topologies",
-                toml: "url = \"redis://127.0.0.1:6379\"\ncluster = [\"redis://127.0.0.1:7001\"]\n",
-                want_err: Some(
-                    "kv.sessions must configure only one of `url`, `cluster`, or `sentinel`",
-                ),
-                want_limits: None,
-            },
-            Case {
-                name: "cluster rejects db",
-                toml: "cluster = [\"redis://127.0.0.1:7001\"]\ndb = 1\n",
-                want_err: Some("kv.sessions.db is not supported in cluster mode"),
-                want_limits: None,
-            },
-            Case {
-                name: "sentinel requires service_name",
-                toml: "sentinel = [\"redis://127.0.0.1:26379\"]\n",
-                want_err: Some("kv.sessions.service_name is required in sentinel mode"),
-                want_limits: None,
-            },
-            Case {
-                name: "standalone rejects service_name",
-                toml: "url = \"redis://127.0.0.1:6379\"\nservice_name = \"mymaster\"\n",
-                want_err: Some("kv.sessions.service_name applies to sentinel mode only"),
-                want_limits: None,
-            },
-            Case {
-                name: "negative db rejected",
-                toml: "url = \"redis://127.0.0.1:6379\"\ndb = -1\n",
-                want_err: Some("kv.sessions.db must be greater than or equal to 0"),
-                want_limits: None,
-            },
-            Case {
-                name: "value_limit_mb above 512 rejected",
-                toml: "url = \"redis://127.0.0.1:6379\"\nvalue_limit_mb = 513\n",
-                want_err: Some("kv.sessions.value_limit_mb 513 exceeds Redis string limit (512)"),
-                want_limits: None,
-            },
-            Case {
-                name: "unknown key rejected",
-                toml: "url = \"redis://127.0.0.1:6379\"\nbogus = 1\n",
-                want_err: Some("unknown field `bogus`"),
-                want_limits: None,
+                toml: "cluster = [\"redis://a/?protocol=resp3\"]",
+                want: ProtocolVersion::RESP3,
             },
         ];
-
         for case in cases {
-            let res = toml::from_str::<Section>(case.toml)
-                .map_err(anyhow::Error::from)
-                .and_then(|s| resolve("sessions", s));
-            match (res, case.want_err) {
-                (Ok(got), None) => {
-                    if let Some(want) = case.want_limits {
-                        assert_eq!(got.limits, want, "{}", case.name);
-                    }
-                }
-                (Err(err), Some(want)) => {
-                    let text = format!("{err:#}");
-                    assert!(text.contains(want), "{}: {text}", case.name);
-                }
-                (got, want) => panic!("{}: got {got:?}, want {want:?}", case.name),
-            }
+            let settings = resolve("sessions", toml::from_str(case.toml).unwrap()).unwrap();
+            let Topology::Cluster(nodes) = settings.topology else {
+                panic!("expected cluster topology");
+            };
+            assert!(
+                nodes
+                    .iter()
+                    .all(|n| n.redis_settings().protocol() == case.want),
+                "{}",
+                case.toml
+            );
+            redis::cluster::ClusterClientBuilder::new(nodes)
+                .build()
+                .unwrap();
         }
     }
 
     #[test]
-    fn sentinel_derives_tls_mode_and_resp3_false_overrides_url() {
+    fn standalone_resolves_defaults_and_overrides() {
+        struct Case {
+            name: &'static str,
+            toml: &'static str,
+            prefix: &'static [u8],
+            timeout_ms: u64,
+            connect_timeout_ms: u64,
+            limits: StorageLimits,
+            db: i64,
+            protocol: ProtocolVersion,
+            tls: bool,
+        }
+        let cases = [
+            Case {
+                name: "keep the database and protocol from the URL",
+                toml: "url = \"valkey://cache/1?protocol=resp3\"\nprefix = \"sess:\"",
+                prefix: b"sess:",
+                timeout_ms: 5000,
+                connect_timeout_ms: 2000,
+                limits: StorageLimits {
+                    max_key_len: 512 * 1024,
+                    max_value_len: 512 * MIB,
+                },
+                db: 1,
+                protocol: ProtocolVersion::RESP3,
+                tls: false,
+            },
+            Case {
+                name: "override the URL and accept the timeout bounds",
+                toml: "url = \"valkeys://cache/1?protocol=resp3\"\ndb = 2\nresp3 = false\n\
+                       timeout_ms = 86400000\nconnect_timeout_ms = 1\nkey_limit_bytes = 256\nvalue_limit_mb = 4",
+                prefix: b"",
+                timeout_ms: 86_400_000,
+                connect_timeout_ms: 1,
+                limits: StorageLimits {
+                    max_key_len: 256,
+                    max_value_len: 4 * MIB,
+                },
+                db: 2,
+                protocol: ProtocolVersion::RESP2,
+                tls: true,
+            },
+            Case {
+                name: "enable RESP3 on a TLS connection",
+                toml: "url = \"rediss://cache\"\nresp3 = true\ntimeout_ms = 1\nconnect_timeout_ms = 86400000",
+                prefix: b"",
+                timeout_ms: 1,
+                connect_timeout_ms: 86_400_000,
+                limits: StorageLimits {
+                    max_key_len: 512 * 1024,
+                    max_value_len: 512 * MIB,
+                },
+                db: 0,
+                protocol: ProtocolVersion::RESP3,
+                tls: true,
+            },
+        ];
+
+        for case in cases {
+            let got = resolve("sessions", toml::from_str(case.toml).unwrap()).expect(case.name);
+            let Topology::Standalone(info) = got.topology else {
+                panic!("{}: expected standalone topology", case.name);
+            };
+            assert_eq!(got.prefix, case.prefix, "{}", case.name);
+            assert_eq!(
+                got.timeout,
+                Duration::from_millis(case.timeout_ms),
+                "{}",
+                case.name
+            );
+            assert_eq!(
+                got.connect_timeout,
+                Duration::from_millis(case.connect_timeout_ms),
+                "{}",
+                case.name
+            );
+            assert_eq!(got.limits, case.limits, "{}", case.name);
+            assert_eq!(info.redis_settings().db(), case.db, "{}", case.name);
+            assert_eq!(
+                info.redis_settings().protocol(),
+                case.protocol,
+                "{}",
+                case.name
+            );
+            assert_eq!(
+                matches!(info.addr(), ConnectionAddr::TcpTls { .. }),
+                case.tls,
+                "{}",
+                case.name
+            );
+        }
+    }
+
+    #[test]
+    fn redis_config_rejects_invalid_topologies_and_limits() {
+        struct Case {
+            name: &'static str,
+            toml: &'static str,
+            want_err: &'static str,
+        }
+        let cases = [
+            Case {
+                name: "zero operation timeout",
+                toml: "url = \"redis://cache\"\ntimeout_ms = 0",
+                want_err: "expected a nonzero u64",
+            },
+            Case {
+                name: "zero connection timeout",
+                toml: "url = \"redis://cache\"\nconnect_timeout_ms = 0",
+                want_err: "expected a nonzero u64",
+            },
+            Case {
+                name: "operation timeout over one day",
+                toml: "url = \"redis://cache\"\ntimeout_ms = 86400001",
+                want_err: "kv.sessions.timeout_ms 86400001 is too large",
+            },
+            Case {
+                name: "connection timeout over one day",
+                toml: "url = \"redis://cache\"\nconnect_timeout_ms = 86400001",
+                want_err: "kv.sessions.connect_timeout_ms 86400001 is too large",
+            },
+            Case {
+                name: "empty cluster",
+                toml: "cluster = []",
+                want_err: "kv.sessions.cluster must not be empty",
+            },
+            Case {
+                name: "empty sentinel",
+                toml: "sentinel = []",
+                want_err: "kv.sessions.sentinel must not be empty",
+            },
+            Case {
+                name: "Windows rejects Unix sockets",
+                toml: "url = \"redis+unix:///run/redis.sock\"\n",
+                want_err: "invalid kv.sessions.url",
+            },
+            Case {
+                name: "sentinel rejects mixed tls and plain urls",
+                toml: "sentinel = [\"rediss://s1:26379\", \"redis://s2:26379\"]\nservice_name = \"mymaster\"\n",
+                want_err: "kv.sessions.sentinel URLs must use the same TLS mode",
+            },
+            Case {
+                name: "sentinel rejects mixed secure and insecure tls urls",
+                toml: "sentinel = [\"rediss://s1:26379\", \"rediss://s2:26379/#insecure\"]\nservice_name = \"mymaster\"\n",
+                want_err: "kv.sessions.sentinel URLs must use the same TLS mode",
+            },
+            Case {
+                name: "missing topology",
+                toml: "prefix = \"a:\"\n",
+                want_err: "kv.sessions requires one of `url`, `cluster`, or `sentinel`",
+            },
+            Case {
+                name: "conflicting topologies",
+                toml: "url = \"redis://127.0.0.1:6379\"\ncluster = [\"redis://127.0.0.1:7001\"]\n",
+                want_err: "kv.sessions must configure only one of `url`, `cluster`, or `sentinel`",
+            },
+            Case {
+                name: "cluster rejects db",
+                toml: "cluster = [\"redis://127.0.0.1:7001\"]\ndb = 1\n",
+                want_err: "kv.sessions.db is not supported in cluster mode",
+            },
+            Case {
+                name: "sentinel requires service_name",
+                toml: "sentinel = [\"redis://127.0.0.1:26379\"]\n",
+                want_err: "kv.sessions.service_name is required in sentinel mode",
+            },
+            Case {
+                name: "standalone rejects service_name",
+                toml: "url = \"redis://127.0.0.1:6379\"\nservice_name = \"mymaster\"\n",
+                want_err: "kv.sessions.service_name applies to sentinel mode only",
+            },
+            Case {
+                name: "negative db rejected",
+                toml: "url = \"redis://127.0.0.1:6379\"\ndb = -1\n",
+                want_err: "kv.sessions.db must be greater than or equal to 0",
+            },
+            Case {
+                name: "value_limit_mb above 512 rejected",
+                toml: "url = \"redis://127.0.0.1:6379\"\nvalue_limit_mb = 513\n",
+                want_err: "kv.sessions.value_limit_mb 513 exceeds Redis string limit (512)",
+            },
+            Case {
+                name: "unknown key rejected",
+                toml: "url = \"redis://127.0.0.1:6379\"\nbogus = 1\n",
+                want_err: "unknown field `bogus`",
+            },
+        ];
+
+        for case in cases {
+            let err = toml::from_str::<Section>(case.toml)
+                .map_err(anyhow::Error::from)
+                .and_then(|s| resolve("sessions", s))
+                .expect_err(case.name);
+            let text = format!("{err:#}");
+            assert!(text.contains(case.want_err), "{}: {text}", case.name);
+        }
+    }
+
+    #[test]
+    fn sentinel_derives_tls_mode_from_urls() {
         let secure: Section = toml::from_str(
             "sentinel = [\"rediss://s1:26379\", \"rediss://s2:26379\"]\nservice_name = \"m\"\n",
         )
@@ -450,46 +513,39 @@ mod tests {
             plain_settings.topology,
             Topology::Sentinel { tls_mode: None, .. }
         ));
-
-        let resp2_override: Section =
-            toml::from_str("url = \"redis://127.0.0.1:6379/?protocol=resp3\"\nresp3 = false\n")
-                .unwrap();
-        let resp2_settings = resolve("sessions", resp2_override).unwrap();
-        match resp2_settings.topology {
-            Topology::Standalone(info) => {
-                assert_eq!(info.redis_settings().protocol(), ProtocolVersion::RESP2);
-            }
-            other => panic!("expected standalone topology, got {other:?}"),
-        }
     }
 
     #[test]
     fn redis_errors_and_debug_never_expose_passwords() {
         let secret = "super-secret-kv-pass";
+        struct Case {
+            toml: String,
+            want_err: &'static str,
+        }
         let bad_cases = [
-            (
-                format!("url = \"redis://app:{secret}@127.0.0.1:6379/notadb\"\n"),
-                "invalid kv.sessions.url",
-            ),
-            (
-                format!(
+            Case {
+                toml: format!("url = \"redis://app:{secret}@127.0.0.1:6379/notadb\"\n"),
+                want_err: "invalid kv.sessions.url",
+            },
+            Case {
+                toml: format!(
                     "cluster = [\"redis://127.0.0.1:7001\", \"redis://app:{secret}@127.0.0.1:7002/bad\"]\n"
                 ),
-                "invalid kv.sessions.cluster[1]",
-            ),
-            (
-                format!(
+                want_err: "invalid kv.sessions.cluster[1]",
+            },
+            Case {
+                toml: format!(
                     "sentinel = [\"redis://127.0.0.1:26379\", \"redis://app:{secret}@127.0.0.1:26380/bad\"]\nservice_name = \"m\"\n"
                 ),
-                "invalid kv.sessions.sentinel[1]",
-            ),
+                want_err: "invalid kv.sessions.sentinel[1]",
+            },
         ];
-        for (raw, want) in bad_cases {
-            let section: Section = toml::from_str(&raw).unwrap();
+        for case in bad_cases {
+            let section: Section = toml::from_str(&case.toml).unwrap();
             let err = resolve("sessions", section).unwrap_err();
             let display = format!("{err:#}");
             let debug = format!("{err:?}");
-            assert!(display.contains(want), "display: {display}");
+            assert!(display.contains(case.want_err), "display: {display}");
             assert!(
                 !display.contains(secret),
                 "leaked secret in display: {display}"

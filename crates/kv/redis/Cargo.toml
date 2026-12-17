@@ -15,6 +15,6 @@ futures-util = { workspace = true, features = ["alloc"] }
 rapira_kv_driver = { workspace = true }
 redis = { workspace = true }
 serde = { workspace = true }
-tokio = { workspace = true, features = ["rt", "sync", "time"] }
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 toml = { workspace = true }
 tracing = { workspace = true }

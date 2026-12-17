@@ -29,6 +29,7 @@ enum Action {
 
 struct Supervisor {
     phase: Phase,
+    startup_stop: Option<watch::Sender<bool>>,
     failed: bool,
     plugins_done: bool,
     obs_done: bool,
@@ -39,6 +40,7 @@ impl Supervisor {
     fn new(has_observability: bool) -> Self {
         Self {
             phase: Phase::Running,
+            startup_stop: None,
             failed: false,
             plugins_done: false,
             obs_done: !has_observability,
@@ -93,6 +95,9 @@ mod console {
                         rapira_sapi::exit::exit(130);
                     }
                     state.phase = Phase::StopRequested;
+                    if let Some(stop) = state.startup_stop.take() {
+                        stop.send_replace(true);
+                    }
                     wake.1.notify_one();
                 }
                 1
@@ -154,7 +159,10 @@ pub fn serve(settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<()> {
         plugins.push((Box::new(rapira_grpc::Server::from_settings(grpc)?), pool));
     }
 
-    let wake: Wake = Arc::new((Mutex::new(Supervisor::new(obs.is_some())), Condvar::new()));
+    let stop = watch::Sender::new(false);
+    let mut supervisor = Supervisor::new(obs.is_some());
+    supervisor.startup_stop = Some(stop.clone());
+    let wake: Wake = Arc::new((Mutex::new(supervisor), Condvar::new()));
     let _console = console::Watcher::install(Arc::clone(&wake))
         .context("installing console control handler")?;
 
@@ -206,16 +214,21 @@ pub fn serve(settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<()> {
     if let Some(otel) = &otel {
         engine.set_otel_sink(otel.sink());
     }
-    let (stop, _) = watch::channel(false);
     #[cfg(feature = "temporal")]
     rapira_temporal::init(rt.handle().clone(), stop.subscribe());
-    let kv = or_exit(
-        settings
-            .kv
-            .map(|cfg| rapira_kv::KvHost::start(cfg, rt.handle(), stop.subscribe()))
-            .transpose()
-            .context("starting KV plugin"),
-    );
+    let kv = settings
+        .kv
+        .map(|cfg| rapira_kv::KvHost::start(cfg, rt.handle(), stop.subscribe()))
+        .transpose();
+    // After startup the supervisor sends the stop notification when all listeners have subscribed.
+    wake.0.lock().unwrap().startup_stop = None;
+    if *stop.borrow() {
+        info!(target: "rapira", "stopping server during startup");
+        drop(engine);
+        rt.shutdown_timeout(settings.server.stop_timeout);
+        return Ok(());
+    }
+    let kv = or_exit(kv.context("starting KV plugin"));
     let grace = settings.server.drain_grace();
     let mut services = Vec::new();
     for (plugin, cfg) in plugins {

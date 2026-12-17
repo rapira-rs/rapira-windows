@@ -6,7 +6,6 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
@@ -15,14 +14,16 @@ use rapira_kv_driver::{
     KV_KEY_INLINE_CAP, KvBytes, KvDriver, KvDriverFactory, KvEntry, KvError, KvKey, KvStep,
     PreparedStorage, StorageLimits,
 };
-use redis::aio::{ConnectionLike, ConnectionManager, ConnectionManagerConfig};
+use redis::aio::{
+    ConnectionLike, ConnectionManager, ConnectionManagerConfig, MultiplexedConnection,
+};
 use redis::cluster::ClusterClientBuilder;
 use redis::cluster_async::ClusterConnection;
 use redis::cluster_routing::{MultipleNodeRoutingInfo, RoutingInfo, SingleNodeRoutingInfo, Slot};
 use redis::sentinel::{SentinelClient, SentinelNodeConnectionInfo, SentinelServerType};
 use redis::{
-    Client, Cmd, ErrorKind, ProtocolVersion, RedisConnectionInfo, RedisError, RedisResult,
-    ServerErrorKind, Value,
+    AsyncConnectionConfig, Client, Cmd, ErrorKind, ProtocolVersion, RedisConnectionInfo,
+    RedisError, RedisResult, ServerErrorKind, Value,
 };
 use tokio::runtime::Handle;
 use tokio::sync::{Mutex, RwLock, watch};
@@ -72,21 +73,21 @@ impl PreparedStorage for PreparedRedis {
     fn start(
         self: Box<Self>,
         io: &Handle,
-        _stop: watch::Receiver<bool>,
+        mut stop: watch::Receiver<bool>,
     ) -> Result<Arc<dyn KvDriver>> {
         let storage_name = self.storage_name;
         let settings = self.settings;
         let connect_timeout = settings.connect_timeout;
         let backend = io
             .block_on(async {
-                match tokio::time::timeout(connect_timeout, connect_backend(&settings, io.clone()))
-                    .await
-                {
-                    Ok(res) => res,
-                    Err(_) => Err(anyhow!(
+                tokio::select! {
+                    biased;
+                    _ = stop.wait_for(|&v| v) => Err(anyhow!("server stopped")),
+                    _ = tokio::time::sleep(connect_timeout) => Err(anyhow!(
                         "connect timed out after {}ms",
                         connect_timeout.as_millis()
                     )),
+                    result = connect_backend(&settings, io.clone()) => result,
                 }
             })
             .with_context(|| format!("connecting Redis KV storage \"{storage_name}\""))?;
@@ -106,38 +107,25 @@ impl PreparedStorage for PreparedRedis {
     }
 }
 
-struct SentinelState {
-    manager: ConnectionManager,
-    generation: u64,
-}
-
+// A fixed-address connection manager could reconnect to a former primary after failover.
+// https://redis.io/docs/latest/develop/reference/sentinel-clients/#handle-reconnections
+#[derive(Clone)]
 struct SentinelLease {
-    manager: ConnectionManager,
+    connection: MultiplexedConnection,
     generation: u64,
 }
 
 struct SentinelRefresh {
     client: SentinelClient,
+    config: AsyncConnectionConfig,
+    connect_timeout: Duration,
     last_attempt: Option<Instant>,
-}
-
-struct RefreshActiveGuard {
-    active: Arc<AtomicBool>,
-}
-
-impl Drop for RefreshActiveGuard {
-    fn drop(&mut self) {
-        self.active.store(false, Ordering::Release);
-    }
 }
 
 #[derive(Clone)]
 struct SentinelConn {
-    state: Arc<RwLock<SentinelState>>,
+    state: Arc<RwLock<SentinelLease>>,
     refresh: Arc<Mutex<SentinelRefresh>>,
-    refreshing: Arc<AtomicBool>,
-    config: ConnectionManagerConfig,
-    connect_timeout: Duration,
     io: Handle,
 }
 
@@ -163,11 +151,7 @@ fn should_skip_sentinel_refresh(
 
 impl SentinelConn {
     async fn get(&self) -> SentinelLease {
-        let state = self.state.read().await;
-        SentinelLease {
-            manager: state.manager.clone(),
-            generation: state.generation,
-        }
+        self.state.read().await.clone()
     }
 
     async fn generation(&self) -> u64 {
@@ -182,48 +166,36 @@ impl SentinelConn {
 
     /// Spawns at most one background primary lookup outside the caller's command timeout.
     fn trigger_refresh(&self, failed_gen: u64) {
-        if self
-            .refreshing
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
+        let Ok(mut refresh) = Arc::clone(&self.refresh).try_lock_owned() else {
             return;
-        }
-        let this = self.clone();
+        };
+        let state = Arc::clone(&self.state);
         self.io.spawn(async move {
-            let _guard = RefreshActiveGuard {
-                active: Arc::clone(&this.refreshing),
-            };
-            this.refresh_primary(failed_gen).await;
+            refresh.refresh_primary(&state, failed_gen).await;
         });
     }
+}
 
-    async fn refresh_primary(&self, failed_gen: u64) {
-        let mut refresh = self.refresh.lock().await;
-        let current_gen = self.state.read().await.generation;
+impl SentinelRefresh {
+    async fn refresh_primary(&mut self, state: &RwLock<SentinelLease>, failed_gen: u64) {
+        let current_gen = state.read().await.generation;
         let now = Instant::now();
-        if should_skip_sentinel_refresh(current_gen, failed_gen, refresh.last_attempt, now) {
+        if should_skip_sentinel_refresh(current_gen, failed_gen, self.last_attempt, now) {
             return;
         }
-        refresh.last_attempt = Some(now);
+        self.last_attempt = Some(now);
 
         let timeout = self.connect_timeout;
-        let result = tokio::time::timeout(timeout, async {
-            let client = refresh
-                .client
-                .async_get_client()
-                .await
-                .context("resolving Redis primary from Sentinel")?;
-            ConnectionManager::new_with_config(client, self.config.clone())
-                .await
-                .context("connecting to Redis Sentinel primary")
-        })
+        let result = tokio::time::timeout(
+            timeout,
+            self.client.get_async_connection_with_config(&self.config),
+        )
         .await;
 
         match result {
             Ok(Ok(fresh)) => {
-                let mut state = self.state.write().await;
-                state.manager = fresh;
+                let mut state = state.write().await;
+                state.connection = fresh;
                 state.generation = state.generation.wrapping_add(1);
             }
             Ok(Err(e)) => {
@@ -247,40 +219,30 @@ enum RedisBackend {
     Cluster(ClusterConnection),
 }
 
-fn manager_config(settings: &Settings) -> ConnectionManagerConfig {
-    ConnectionManagerConfig::new()
-        .set_connection_timeout(Some(settings.connect_timeout))
-        .set_response_timeout(Some(settings.timeout))
-}
-
 async fn connect_backend(settings: &Settings, io: Handle) -> Result<RedisBackend> {
     match &settings.topology {
         Topology::Standalone(info) => {
             let client = Client::open(info.clone()).context("building Redis client")?;
-            let mgr = ConnectionManager::new_with_config(client, manager_config(settings))
+            let config = ConnectionManagerConfig::new()
+                .set_connection_timeout(Some(settings.connect_timeout))
+                .set_response_timeout(Some(settings.timeout));
+            let mut mgr = ConnectionManager::new_with_config(client, config)
                 .await
                 .context("opening Redis connection")?;
+            // RESP2 setup can ignore NOAUTH on CLIENT SETINFO. An authenticated user can lack PING permission.
+            if let Err(err) = redis::cmd("PING").query_async::<()>(&mut mgr).await
+                && err.kind() != ErrorKind::Server(ServerErrorKind::NoPerm)
+            {
+                return Err(err).context("checking Redis connection");
+            }
             Ok(RedisBackend::Standalone(mgr))
         }
-        Topology::Cluster {
-            nodes,
-            username,
-            password,
-            resp3,
-        } => {
-            let mut builder = ClusterClientBuilder::new(nodes.clone())
+        Topology::Cluster(nodes) => {
+            let client = ClusterClientBuilder::new(nodes.clone())
                 .connection_timeout(settings.connect_timeout)
-                .response_timeout(settings.timeout);
-            if let Some(u) = username {
-                builder = builder.username(u);
-            }
-            if let Some(p) = password {
-                builder = builder.password(p);
-            }
-            if *resp3 {
-                builder = builder.use_protocol(ProtocolVersion::RESP3);
-            }
-            let client = builder.build().context("building Redis Cluster client")?;
+                .response_timeout(settings.timeout)
+                .build()
+                .context("building Redis Cluster client")?;
             let conn = client
                 .get_async_connection()
                 .await
@@ -318,26 +280,24 @@ async fn connect_backend(settings: &Settings, io: Handle) -> Result<RedisBackend
                 SentinelServerType::Master,
             )
             .context("building Redis Sentinel client")?;
-            let client = sentinel
-                .async_get_client()
-                .await
-                .context("resolving Redis primary from Sentinel")?;
-            let cfg = manager_config(settings);
-            let mgr = ConnectionManager::new_with_config(client, cfg.clone())
+            let config = AsyncConnectionConfig::new()
+                .set_connection_timeout(Some(settings.connect_timeout))
+                .set_response_timeout(Some(settings.timeout));
+            let connection = sentinel
+                .get_async_connection_with_config(&config)
                 .await
                 .context("connecting to Redis Sentinel primary")?;
             Ok(RedisBackend::Sentinel(SentinelConn {
-                state: Arc::new(RwLock::new(SentinelState {
-                    manager: mgr,
+                state: Arc::new(RwLock::new(SentinelLease {
+                    connection,
                     generation: 0,
                 })),
                 refresh: Arc::new(Mutex::new(SentinelRefresh {
                     client: sentinel,
+                    config,
+                    connect_timeout: settings.connect_timeout,
                     last_attempt: None,
                 })),
-                refreshing: Arc::new(AtomicBool::new(false)),
-                config: cfg,
-                connect_timeout: settings.connect_timeout,
                 io,
             }))
         }
@@ -483,7 +443,7 @@ where
         }
         RedisBackend::Sentinel(s) => {
             let mut lease = s.get().await;
-            match cmd.query_async(&mut lease.manager).await {
+            match cmd.query_async(&mut lease.connection).await {
                 Ok(val) => Ok(val),
                 Err(err) => {
                     s.maybe_refresh(lease.generation, &err);
@@ -509,7 +469,7 @@ where
         }
         RedisBackend::Sentinel(s) => {
             let mut lease = s.get().await;
-            match pipe.query_async(&mut lease.manager).await {
+            match pipe.query_async(&mut lease.connection).await {
                 Ok(val) => Ok(val),
                 Err(err) => {
                     s.maybe_refresh(lease.generation, &err);
@@ -1048,10 +1008,10 @@ impl KvDriver for RedisDriver {
                     let res = if prefix.is_empty() {
                         redis::cmd("FLUSHDB")
                             .arg("ASYNC")
-                            .query_async::<()>(&mut lease.manager)
+                            .query_async::<()>(&mut lease.connection)
                             .await
                     } else {
-                        clear_standalone_with_prefix(&mut lease.manager, &prefix).await
+                        clear_standalone_with_prefix(&mut lease.connection, &prefix).await
                     };
                     if let Err(err) = res {
                         s.maybe_refresh(lease.generation, &err);
