@@ -33,9 +33,7 @@ fn instant_to_ns(epoch: Instant, now: Instant) -> u64 {
 
 #[inline]
 fn deadline_ns(epoch: Instant, now: Instant, ttl: Duration) -> u64 {
-    instant_to_ns(epoch, now)
-        .saturating_add(duration_to_ns(ttl))
-        .max(1)
+    instant_to_ns(epoch, now).saturating_add(duration_to_ns(ttl))
 }
 
 #[derive(Clone)]
@@ -184,7 +182,8 @@ impl MemoryDriver {
     pub fn new(settings: Settings) -> Self {
         let options = OptionsBuilder::new()
             .shards(settings.shards)
-            .estimated_items_capacity((settings.shards * 16).max(1024))
+            // quick_cache reduces the shard count below 32 estimated entries per shard.
+            .estimated_items_capacity((settings.shards * 32).max(1024))
             .weight_capacity(settings.memory_limit_bytes)
             .build()
             .expect("validated memory KV options");
@@ -201,54 +200,28 @@ impl MemoryDriver {
         }
     }
 
+    fn live_value(&self, key: &[u8], entry: MemoryEntry, now: &mut Option<u64>) -> Option<KvBytes> {
+        if entry.expires_at_ns == 0 {
+            return Some(entry.value);
+        }
+        let t = *now.get_or_insert_with(|| instant_to_ns(self.epoch, Instant::now()));
+        if entry.expires_at_ns > t {
+            return Some(entry.value);
+        }
+        // A writer can renew or replace the entry after the read lock is released.
+        let mut renewed = None;
+        self.cache.remove_if(key, |current| {
+            if current.is_expired(t) {
+                return true;
+            }
+            renewed = Some(current.value.clone());
+            false
+        });
+        renewed
+    }
+
     fn get_checked(&self, key: &[u8], now: &mut Option<u64>) -> Option<KvBytes> {
-        let entry = self.cache.get(key)?;
-        if entry.expires_at_ns != 0 {
-            let t = *now.get_or_insert_with(|| instant_to_ns(self.epoch, Instant::now()));
-            if entry.expires_at_ns <= t {
-                self.cache.remove_if(key, |v| v.is_expired(t));
-                return None;
-            }
-        }
-        Some(entry.value)
-    }
-
-    fn has_checked(&self, key: &[u8], now: &mut Option<u64>) -> bool {
-        let Some(entry) = self.cache.peek(key) else {
-            return false;
-        };
-        if entry.expires_at_ns != 0 {
-            let t = *now.get_or_insert_with(|| instant_to_ns(self.epoch, Instant::now()));
-            if entry.expires_at_ns <= t {
-                self.cache.remove_if(key, |v| v.is_expired(t));
-                return false;
-            }
-        }
-        true
-    }
-
-    fn set_ttl_checked(&self, key: &[u8], ttl: Option<Duration>, now: &mut Option<u64>) -> bool {
-        let lookup = KvKey::copy_from_slice(key);
-        matches!(
-            self.cache.entry(&lookup, None, |_k, entry| {
-                if entry.expires_at_ns != 0 {
-                    let t = *now.get_or_insert_with(|| instant_to_ns(self.epoch, Instant::now()));
-                    if entry.expires_at_ns <= t {
-                        return EntryAction::Remove;
-                    }
-                }
-                entry.expires_at_ns = match ttl {
-                    Some(d) => {
-                        let t =
-                            *now.get_or_insert_with(|| instant_to_ns(self.epoch, Instant::now()));
-                        t.saturating_add(duration_to_ns(d)).max(1)
-                    }
-                    None => 0,
-                };
-                EntryAction::Retain(())
-            }),
-            EntryResult::Retained(())
-        )
+        self.live_value(key, self.cache.get(key)?, now)
     }
 }
 
@@ -274,8 +247,11 @@ impl KvDriver for MemoryDriver {
     }
 
     fn has(&self, key: &[u8]) -> KvStep<bool> {
-        let mut now = None;
-        KvStep::Ready(Ok(self.has_checked(key, &mut now)))
+        let found = self
+            .cache
+            .peek(key)
+            .and_then(|entry| self.live_value(key, entry, &mut None));
+        KvStep::Ready(Ok(found.is_some()))
     }
 
     fn set(&self, key: &[u8], value: &[u8], ttl: Option<Duration>) -> KvStep<()> {
@@ -317,8 +293,16 @@ impl KvDriver for MemoryDriver {
     }
 
     fn set_ttl(&self, key: &[u8], ttl: Option<Duration>) -> KvStep<bool> {
-        let mut now = None;
-        KvStep::Ready(Ok(self.set_ttl_checked(key, ttl, &mut now)))
+        let lookup = KvKey::copy_from_slice(key);
+        let result = self.cache.entry(&lookup, None, |_k, entry| {
+            let now = instant_to_ns(self.epoch, Instant::now());
+            if entry.is_expired(now) {
+                return EntryAction::Remove;
+            }
+            entry.expires_at_ns = ttl.map_or(0, |d| now.saturating_add(duration_to_ns(d)));
+            EntryAction::Retain(())
+        });
+        KvStep::Ready(Ok(matches!(result, EntryResult::Retained(()))))
     }
 
     fn clear(&self) -> KvStep<()> {
@@ -422,55 +406,53 @@ mod tests {
     }
 
     #[test]
-    fn ttl_expiry_and_set_ttl_transitions() {
+    fn a_read_keeps_a_value_renewed_before_its_old_deadline() {
         let drv = driver_with_mb(4);
+        let key = b"session".as_slice();
+        unwrap_ready(drv.set(key, b"payload", Some(Duration::from_secs(60))));
+        // The reader releases the shard lock before it checks the clock.
+        let snapshot = drv.cache.get(key).unwrap();
+        let mut now = Some(snapshot.expires_at_ns);
+        assert!(unwrap_ready(drv.set_ttl(key, None)));
+        assert_eq!(
+            drv.live_value(key, snapshot, &mut now),
+            Some(KvBytes::copy_from_slice(b"payload"))
+        );
+    }
+
+    #[test]
+    fn ttl_expiry_and_set_ttl_transitions() {
+        let mut drv = driver_with_mb(4);
         let key = b"session";
-        let t0 = instant_to_ns(drv.epoch, Instant::now());
-        let sec = |s: u64| t0 + s * 1_000_000_000;
-
-        assert!(!drv.set_ttl_checked(key, Some(Duration::from_secs(10)), &mut Some(t0)));
-
-        drv.cache.insert(
-            KvKey::copy_from_slice(key),
-            MemoryEntry {
-                value: KvBytes::copy_from_slice(b"payload"),
-                expires_at_ns: sec(5),
-            },
-        );
+        let minute = Duration::from_secs(60);
+        let longest = Duration::from_micros(i64::MAX as u64);
+        assert!(!unwrap_ready(drv.set_ttl(key, Some(minute))));
+        unwrap_ready(drv.set(key, b"payload", Some(minute)));
+        assert!(unwrap_ready(drv.set_ttl(key, Some(longest))));
+        let item = KvEntry {
+            key: KvKey::copy_from_slice(b"batch"),
+            value: KvBytes::copy_from_slice(b"value"),
+        };
+        unwrap_ready(drv.set_many(vec![item.clone()], Some(minute)));
         assert_eq!(
-            drv.get_checked(key, &mut Some(sec(4))),
+            unwrap_ready(drv.get_many(vec![item.key.clone()])),
+            vec![item.clone()]
+        );
+
+        // Move the origin back to advance the driver clock without sleeping.
+        drv.epoch -= minute;
+        assert!(unwrap_ready(drv.get_many(vec![item.key])).is_empty());
+        assert_eq!(
+            unwrap_ready(drv.get(key)),
             Some(KvBytes::copy_from_slice(b"payload"))
         );
-        // Extending TTL preserves value without rewriting it.
-        assert!(drv.set_ttl_checked(key, Some(Duration::from_secs(30)), &mut Some(sec(4))));
-        assert_eq!(
-            drv.get_checked(key, &mut Some(sec(10))),
-            Some(KvBytes::copy_from_slice(b"payload"))
-        );
-        // Clearing TTL (None) makes key persistent.
-        assert!(drv.set_ttl_checked(key, None, &mut Some(sec(10))));
-        assert_eq!(
-            drv.get_checked(key, &mut Some(sec(1_000))),
-            Some(KvBytes::copy_from_slice(b"payload"))
-        );
-        // Setting finite TTL on persistent key and letting it expire.
-        assert!(drv.set_ttl_checked(key, Some(Duration::from_secs(2)), &mut Some(sec(1_000))));
-        // Call set_ttl_checked first on the fresh expired entry before any get/has lazily evicts it.
-        assert!(!drv.set_ttl_checked(key, Some(Duration::from_secs(10)), &mut Some(sec(1_002))));
-        assert!(!drv.has_checked(key, &mut Some(sec(1_002))));
-        assert_eq!(drv.get_checked(key, &mut Some(sec(1_002))), None);
-
-        // Separate fresh expired entry verifies has_checked evicts on expiry boundary too.
-        let expired_for_has = b"expired-has";
-        drv.cache.insert(
-            KvKey::copy_from_slice(expired_for_has),
-            MemoryEntry {
-                value: KvBytes::copy_from_slice(b"v"),
-                expires_at_ns: sec(1),
-            },
-        );
-        assert!(!drv.has_checked(expired_for_has, &mut Some(sec(1))));
-        assert_eq!(drv.get_checked(expired_for_has, &mut Some(sec(1))), None);
+        assert!(unwrap_ready(drv.set_ttl(key, None)));
+        assert!(unwrap_ready(drv.has(key)));
+        assert!(unwrap_ready(drv.set_ttl(key, Some(minute))));
+        drv.epoch -= minute;
+        assert!(!unwrap_ready(drv.set_ttl(key, Some(minute))));
+        assert!(!unwrap_ready(drv.has(key)));
+        assert_eq!(unwrap_ready(drv.get(key)), None);
     }
 
     #[test]
