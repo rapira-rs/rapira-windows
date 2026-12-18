@@ -5,6 +5,16 @@ require_once '/app/src/helper.php';
 set_include_path('/app/src');
 require_once 'inc.php';
 
+final class MissingStatWrapper
+{
+    public $context;
+
+    public function url_stat(string $path, int $flags): false
+    {
+        return false;
+    }
+}
+
 final class RapiraObdProbeWrapper
 {
     public static string $target = '';
@@ -75,7 +85,25 @@ while (true) {
         $rootObdSet = ini_get('open_basedir') === '/';
         $rootAllowsVfs = $rootObdSet && is_array(@scandir('/app/public')) && file_exists('/app/worker.php');
 
+        chdir($tmpDir . '/config');
+        chdir('/app/public');
         ini_set('open_basedir', '/app/public' . PATH_SEPARATOR . $tmpDir);
+        try {
+            $rooted = preg_replace('/^[A-Za-z]:/', '', $tmpDir);
+            $hostStat = [
+                file_exists($tmpDir),
+                is_dir($tmpDir),
+                (new SplFileInfo($tmpDir))->isDir(),
+                is_dir($rooted . '/config/..'),
+            ];
+        } catch (RuntimeException $e) {
+            $hostStat = $e->getMessage();
+        }
+        try {
+            $localUrl = (new SplFileInfo('file://localhost/app/public/asset.txt'))->openFile('r', true)->getRealPath();
+        } catch (RuntimeException $e) {
+            $localUrl = $e->getMessage();
+        }
         chdir('/app/public');
         $relIsFile = @is_file('asset.txt');
         $relFilesize = @filesize('asset.txt');
@@ -100,6 +128,17 @@ while (true) {
         } catch (Throwable) {
             $relSplFileObj = '';
         }
+        try {
+            $relOpenFile = trim((new SplFileInfo('asset.txt'))->openFile()->fgets());
+        } catch (RuntimeException $e) {
+            $relOpenFile = $e->getMessage();
+        }
+        try {
+            (new SplFileInfo('../config/settings.ini'))->isReadable();
+            $blockedReadable = false;
+        } catch (RuntimeException $e) {
+            $blockedReadable = str_contains($e->getMessage(), 'open_basedir restriction in effect. File(../config/settings.ini)');
+        }
         $relLinkinfo = @linkinfo('asset.txt');
         $relLinkinfoOk = is_int($relLinkinfo) && $relLinkinfo > 0;
         error_clear_last();
@@ -112,6 +151,12 @@ while (true) {
             $blockedSplFileObj = false;
         } catch (RuntimeException $e) {
             $blockedSplFileObj = str_contains($e->getMessage(), 'open_basedir');
+        }
+        try {
+            (new SplFileInfo('file://localhost/app/config/settings.ini'))->openFile();
+            $blockedUrl = false;
+        } catch (RuntimeException $e) {
+            $blockedUrl = str_contains($e->getMessage(), 'File(/app/config/settings.ini)');
         }
 
         // Custom wrapper in include_path with use_include_path=true must not see open_basedir disabled.
@@ -139,6 +184,7 @@ while (true) {
         $blockedScandir = $publicObdSet && @scandir('/app/config') === false;
         $allowedScandir = $publicObdSet && is_array(@scandir('/app/public'));
         $blockedGlob = $publicObdSet && @glob('/app/config/*') === false;
+        $blockedFallback = glob('/app/{config/missing,public/asset.txt}', GLOB_BRACE | GLOB_NOCHECK | GLOB_ONLYDIR);
         $allowedGlob = glob('/app/public/*.txt');
         $blockedGlobIter = (new GlobIterator('/app/config/*'))->count();
         $allowedGlobIter = (new GlobIterator('/app/public/*.txt'))->count();
@@ -221,9 +267,19 @@ while (true) {
         $fileWrapperCalled = RapiraObdProbeWrapper::$called;
         $fileWrapperLeaked = RapiraObdProbeWrapper::$leaked;
 
+        clearstatcache();
+        stream_wrapper_unregister('file');
+        stream_wrapper_register('file', MissingStatWrapper::class);
+        try {
+            $wrapperReadable = (new SplFileInfo('/app/public/asset.txt'))->isReadable();
+        } finally {
+            stream_wrapper_restore('file');
+        }
+
         $ex->writeHead(200, ['content-type' => ['application/json']]);
         $ex->writeBody(json_encode([
             'root_allows_vfs' => $rootAllowsVfs,
+            'host_stat' => $hostStat,
             'rel_is_file' => $relIsFile,
             'rel_filesize' => $relFilesize,
             'rel_is_dir' => $relIsDir,
@@ -232,16 +288,22 @@ while (true) {
             'rel_spl_is_file' => $relSplIsFile,
             'rel_spl_size' => $relSplSize,
             'rel_spl_fileobj' => $relSplFileObj,
+            'rel_open_file' => $relOpenFile,
+            'local_url' => $localUrl,
+            'blocked_readable' => $blockedReadable,
             'rel_linkinfo_ok' => $relLinkinfoOk,
             'blocked_is_file' => $blockedIsFile,
             'blocked_copy_src' => $blockedCopySrc,
             'blocked_linkinfo' => $blockedLinkinfo,
             'blocked_spl_fileobj' => $blockedSplFileObj,
+            'blocked_url' => $blockedUrl,
             'inc_wrapper_called' => $incWrapperCalled,
             'inc_wrapper_leaked' => $incWrapperLeaked,
+            'wrapper_readable' => $wrapperReadable,
             'blocked_scandir' => $blockedScandir,
             'allowed_scandir' => $allowedScandir,
             'blocked_glob' => $blockedGlob,
+            'blocked_fallback' => $blockedFallback,
             'allowed_glob' => $allowedGlob,
             'blocked_glob_iter' => $blockedGlobIter,
             'allowed_glob_iter' => $allowedGlobIter,
@@ -312,15 +374,20 @@ while (true) {
     // USE_PATH fopen from VFS CWD falls back to host include_path entries.
     $hostIncFile = $tmpDir . '/host-inc.txt';
     file_put_contents($hostIncFile, 'host-inc-ok');
+    $hostGlobDir = str_replace('\\', '/', $tmpDir);
+    $mixedGlob = glob('{/app/src/helper.ph[[:alnum:]],' . $hostGlobDir . '/host-*.txt,/app/src/inc.php,/app/missing,' . $hostGlobDir . '/missing}', GLOB_BRACE | GLOB_NOCHECK | GLOB_NOSORT);
     set_include_path('.' . PATH_SEPARATOR . $tmpDir);
     $incFh = fopen('host-inc.txt', 'rb', true);
     $hostIncRead = is_resource($incFh) ? stream_get_contents($incFh) : false;
     if (is_resource($incFh)) { fclose($incFh); }
+    $hostSplRead = (new SplFileInfo('host-inc.txt'))->openFile('r+', true)->fgets();
     set_include_path($prevIncPath);
     unlink($hostIncFile);
 
     // GlobIterator checks.
-    $git = new GlobIterator('/app/config/packages/*.yaml');
+    $git = new GlobIterator('/[a]pp/config/packages/*.yaml');
+    $suffix = 'config/p*/missing.ini';
+    $longGlob = '/app' . str_repeat('/', PHP_MAXPATHLEN - strlen($suffix) - 6) . $suffix;
     $globIterItems = [];
     foreach ($git as $fi) {
         $realpath = $fi->getRealPath();
@@ -349,7 +416,129 @@ while (true) {
     $emptySplRealpath = (new SplFileInfo(''))->getRealPath();
     $iniObj = new SplFileObject('/app/config/settings.ini', 'r');
     $firstIniLine = trim((string) $iniObj->fgets());
+    $display = static fn(SplFileObject $f) => [
+        'pathname' => $f->getPathname(),
+        'path' => $f->getPath(),
+        'filename' => $f->getFilename(),
+        'realpath' => $f->getRealPath(),
+    ];
+    $relative = './downloads/sub/link.bin';
+    $opened = (new SplFileInfo($relative))->openFile();
+    $included = new SplFileObject('./src/helper.php', 'r', true);
+    $url = 'file:///app/src/helper.php';
+    $urlPaths = [
+        'realpath' => (new SplFileObject($url))->getRealPath(),
+        'included_path' => (new SplFileObject($url, 'r', true))->getPath(),
+        'local' => realpath('file://localhost/app/public/asset.txt'),
+        'stream' => [is_dir('php://temp/../usr'), realpath('php://temp/../usr'),
+            (new SplFileInfo('php://temp/../usr'))->getRealPath()],
+    ];
+    try {
+        $missingSize = (new SplFileInfo('file://localhost/app/missing'))->getSize();
+    } catch (RuntimeException $e) {
+        $missingSize = $e->getMessage();
+    }
+    $warnings = [];
+    $wrapperError = null;
+    $statError = null;
+    stream_wrapper_register('extra', MissingStatWrapper::class);
+    set_error_handler(static function (int $level, string $message) use (&$warnings): bool {
+        $warnings[] = $message;
+        return true;
+    });
+    try {
+        (new SplFileInfo('nosuch://x'))->openFile('r', true);
+    } catch (RuntimeException $e) {
+        $wrapperError = $e::class;
+    }
+    try {
+        (new SplFileInfo('nosuch://x'))->getSize();
+    } catch (RuntimeException $e) {
+        $statError = $e::class;
+    } finally {
+        restore_error_handler();
+        stream_wrapper_unregister('extra');
+    }
+    chdir('/app/config');
+    $afterChdir = [
+        'realpath' => $opened->getRealPath(),
+        'included_path' => $included->getPath(),
+        'included_realpath' => $included->getRealPath(),
+    ];
+    chdir('/app');
+    try {
+        (new SplFileInfo('config'))->openFile('r+');
+        $directoryError = null;
+    } catch (Throwable $e) {
+        $directoryError = get_class($e);
+    }
+    try {
+        (new SplFileInfo('config'))->openFile('r', true);
+        $directoryBeforeInclude = null;
+    } catch (Throwable $e) {
+        $directoryBeforeInclude = get_class($e);
+    }
+    chdir($tmpDir);
+    try {
+        new SplFileObject('config', 'r', true);
+        $hostDirectoryBeforeInclude = null;
+    } catch (Throwable $e) {
+        $hostDirectoryBeforeInclude = get_class($e);
+    }
+    chdir('/app/public');
+    $previous = get_include_path();
+    chdir('/app/downloads');
+    set_include_path('.' . PATH_SEPARATOR . $tmpDir . '/config');
+    $hostAfterDot = (new SplFileInfo('asset.txt'))->openFile('r', true)->fgets();
+    chdir($tmpDir . '/config');
+    chdir('/app');
+    set_include_path('..' . PATH_SEPARATOR . '/app/public');
+    $parentSearch = [
+        (new SplFileObject('asset.txt', 'r', true))->fgets(),
+        (new SplFileInfo('asset.txt'))->openFile('r', true)->fgets(),
+    ];
+    chdir('/app/downloads');
+    $archiveRead = null;
+    if (extension_loaded('phar')) {
+        $archive = new PharData($tmpDir . '/include.tar');
+        $archive['asset.txt'] = 'archive entry';
+        set_include_path('phar://' . $archive->getPath() . PATH_SEPARATOR . '/app/public');
+        $archiveRead = (new SplFileInfo('asset.txt'))->openFile('r', true)->fgets();
+    }
+    set_include_path('/app/src' . PATH_SEPARATOR . '/app/public');
+    $separatePaths = [
+        'helper' => stream_resolve_include_path('helper.php'),
+        'asset' => stream_resolve_include_path('asset.txt'),
+    ];
+    set_include_path('/app');
+    $before = get_resources('stream');
+    $dir = new SplFileObject('config', 'r', true);
+    $streams = array_diff_key(get_resources('stream'), $before);
+    $dirUri = stream_get_meta_data(current($streams))['uri'];
+    error_clear_last();
+    $dirRead = [
+        'eof_before' => $dir->eof(),
+        'data' => @$dir->fread(1),
+        'eof_after' => $dir->eof(),
+        'notice' => error_get_last()['message'] ?? '',
+    ];
+    unset($streams, $before, $dir);
+    set_include_path($previous);
+    $literalPaths = [@readlink('file://localhost/app/downloads/sub/link.bin'), @chdir('file://localhost/app/config')];
+    $deepGlob = glob('{/app/public/asset.txt,/app/' . str_repeat('./', 257) . 'public/asset.txt}', GLOB_BRACE);
+    $parents = '/app/' . str_repeat('downloads/sub/link/../../', 9) . str_repeat('{,,,,,,,}', 4);
+    chdir($tmpDir . '/config');
+    chdir('/app');
+    // SPL with use_include_path=true and ../ must not leak stale host cwd ($tmpDir/config -> $tmpDir/asset.txt).
+    $splParentNoHostLeak = false;
+    try {
+        new SplFileObject('../asset.txt', 'r', true);
+    } catch (RuntimeException) {
+        $splParentNoHostLeak = true;
+    }
 
+    $trailing = new GlobIterator('/app/config/packages/');
+    $trailingStat = [$trailing->getRealPath(), $trailing->isDir(), $trailing->getRealPath()];
     // Verify SPL DirectoryIterator path helper does not leak zend_string on entry checks.
     gc_collect_cycles();
     $memBefore = memory_get_usage(false);
@@ -418,13 +607,12 @@ while (true) {
         return $ok === false && str_contains($msg, 'Read-only file system');
     };
     $roTouch = $roBuiltin(static fn (): bool => @touch('/app/worker.php'));
-    $roTouchAtimeOnly = $roBuiltin(static function (): bool {
-        try {
-            return @touch('/app/worker.php', null, 123);
-        } catch (Throwable) {
-            return true;
-        }
-    });
+    try {
+        touch('/app/worker.php', null, 123);
+        $invalidTouch = false;
+    } catch (ValueError $e) {
+        $invalidTouch = str_contains($e->getMessage(), 'cannot be null when argument #3');
+    }
     $roChmod = $roBuiltin(static fn (): bool => @chmod('/app/worker.php', 0644));
     $roChown = $roBuiltin(static fn (): bool => @chown('/app/worker.php', 0));
     $roLchown = !function_exists('lchown')
@@ -463,7 +651,30 @@ while (true) {
         'link_contents' => file_get_contents('/app/downloads/sub/link.bin'),
         'parse_ini' => parse_ini_file('/app/config/settings.ini'),
         'scandir' => scandir('/app/config/packages'),
-        'glob_brace' => glob('/app/config/packages/*.{yaml,yml}', GLOB_BRACE),
+        'glob_brace' => glob('/app/config/packages/*.{yml,none,yaml}', GLOB_BRACE | GLOB_NOCHECK),
+        'glob_mixed' => $mixedGlob,
+        'glob_mount' => glob('/{[a]pp,app}/public/asset.txt', GLOB_BRACE | GLOB_NOCHECK),
+        'literal_paths' => $literalPaths,
+        'spl_parent_no_host_leak' => $splParentNoHostLeak,
+        'glob_depth' => $deepGlob,
+        'glob_bytes' => glob("/app/src/{caf\xc3?.php,helper.php,caf?\xa9.php}", GLOB_BRACE),
+        'glob_parent_limit' => glob($parents . 'src/helper.php', GLOB_BRACE),
+        'glob_relative_parents' => glob('src/../' . substr($parents, 5) . 'src/helper.php', GLOB_BRACE),
+        'glob_invalid_class' => glob('/app/src/helper.ph[[:alnum:]][[:bogus:]]'),
+        'glob_brace_dot' => glob('{/app/public/asset.txt/.,/app/public/asset.txt}', GLOB_BRACE),
+        'glob_parent' => glob('/[a]pp/public/../../app/config/packages/*.yaml'),
+        'glob_stream' => scandir('glob:///[a]pp/config/packages/*.yml'),
+        'glob_root_parent' => glob('/../app/public/asset.txt'),
+        'glob_dot_parent' => glob('/app/config/{.*,.?*}', GLOB_BRACE),
+        'glob_mount_parent' => glob('/app/.?'),
+        'glob_brace_parent' => glob('{/app/downloads/sub/link/../*.ini,/app/config/settings.ini}', GLOB_BRACE | GLOB_NOCHECK),
+        'glob_absolute_parent' => glob('/app/downloads/sub/link/../*.ini'),
+        'glob_expansion_limit' => glob($longGlob, GLOB_MARK | GLOB_NOCHECK),
+        'glob_dir_stream' => scandir('glob:///app/config/packages/'),
+        'glob_dir_realpath' => $trailingStat,
+        'glob_mark_limit' => glob('/app' . str_repeat('/', PHP_MAXPATHLEN - 11) . 'config', GLOB_MARK),
+        'glob_invalid' => @glob('/app/*', -1),
+        'glob_long' => @glob('/app/' . str_repeat('x', PHP_MAXPATHLEN - 5)),
         'glob_iter_count' => $git->count(),
         'glob_iter_items' => $globIterItems,
         'rec_paths' => $recPaths,
@@ -473,6 +684,21 @@ while (true) {
         'spl_link_target' => $linkInfo->getLinkTarget(),
         'empty_spl_realpath' => $emptySplRealpath,
         'spl_file_line' => $firstIniLine,
+        'spl_ctor' => $display(new SplFileObject($relative)),
+        'spl_open' => $display((new SplFileInfo($relative))->openFile()),
+        'spl_after_chdir' => $afterChdir,
+        'spl_dir_error' => $directoryError,
+        'spl_dir_before_include' => $directoryBeforeInclude,
+        'spl_host_dir_before_include' => $hostDirectoryBeforeInclude,
+        'spl_host_after_dot' => $hostAfterDot,
+        'spl_parent_search' => $parentSearch,
+        'spl_archive' => $archiveRead,
+        'separate_paths' => $separatePaths,
+        'spl_dir_uri' => $dirUri,
+        'spl_dir_read' => $dirRead,
+        'spl_url_paths' => $urlPaths,
+        'spl_unknown_wrapper' => ['warnings' => $warnings, 'open' => $wrapperError, 'stat' => $statError],
+        'spl_missing_size' => $missingSize,
         'spl_dir_leak' => $splDirLeak,
         'lock_supported' => $lockSupported,
         'lock_sh' => $lockSh,
@@ -487,7 +713,7 @@ while (true) {
         'ro_mkdir' => @mkdir('/app/newdir') === false,
         'ro_rename' => @rename('/app/worker.php', '/app/other.php') === false,
         'ro_touch' => $roTouch,
-        'ro_touch_atime_only' => $roTouchAtimeOnly,
+        'invalid_touch' => $invalidTouch,
         'ro_chmod' => $roChmod,
         'ro_chown' => $roChown,
         'ro_lchown' => $roLchown,
@@ -517,6 +743,7 @@ while (true) {
         'seek_cur_after_neg' => $seekCurAfterNeg,
         'host_cwd_include_leaked' => $hostCwdIncludeLeaked,
         'host_inc_read' => $hostIncRead,
+        'host_spl_read' => $hostSplRead,
         'precision' => ini_get('precision'),
         'opcache_validate_timestamps' => ini_get('opcache.validate_timestamps'),
         'chdir_inc_1' => $chdirInc1,

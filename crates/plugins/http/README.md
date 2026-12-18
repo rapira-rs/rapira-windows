@@ -11,7 +11,9 @@ The http plugin of the `rapira` binary. It terminates HTTP/1.1 on the configured
 - `worker_init()` returns the function that binds the server name, server port, and `sendFile()` root on each PHP thread before its first entrypoint.
 - The crate exports `rapira_http_register_classes`. MINIT calls it after the base classes to register the `Rapira\Http` classes.
 - `Server::from_settings` removes spool directories of dead server processes and binds the TCP listener before PHP starts.
-- `serve()` accepts connections through `PreparedListener::run` and distributes raw TCP sockets round-robin to dedicated single-threaded `LocalSet` IO shards (`rapira-io-{i}`). Each shard registers each socket on its own Tokio IOCP runtime. Each request goes through head admission and the middleware chain in `intake`. `PendingIntake` reads the body (offloading multipart spooling to the blocking pool) and submits the unit to the pool: a `CgiExchange` in classic and worker modes, or an `ExchangeState` in dispatcher mode. Any available worker can serve it, including a later request on the same connection. PHP writes response handoffs (`Start::{Complete, Stream, Error}` and `Chunk::{Data, File, End}`), which the shard writes to the socket as they arrive.
+- `serve()` sends each new TCP connection to the next HTTP IO thread. The server starts up to 16 IO threads. Each thread registers its sockets on its own Tokio IOCP runtime. The server reports an unexpected thread exit before it waits for the other threads.
+
+The middleware and PHP share the request headers and peer addresses. `PendingIntake` reads the body and sends multipart batches to the blocking pool. The HTTP plugin submits a `CgiExchange` in classic and worker modes or an `ExchangeState` in dispatcher mode. Any available worker can serve the next request on a connection.
 
 `ExchangeState` in `src/php/mod.rs` is the dispatcher-mode unit. It implements `rapira_sapi::work::Held`:
 
@@ -34,8 +36,8 @@ The HTTP pool shares 1,024 intake slots and a 64 MiB budget for pending request 
 - `rapira_exchange.c`: the method shells of `Exchange`.
 - `src/lib.rs`: `Config`, `Server`, and its `Plugin` impl.
 - `src/config.rs`: `Section` (the `[http]` table), `Settings`, `resolve` with the boot checks, and `Server::from_settings`.
-- `src/serve.rs`: the accept loop, dedicated single-threaded `LocalSet` IO shards running `hyper` 1.x, and the drain.
-- `src/io/`: the per-connection `ShardIo`, `ConnPhase`, `RequestScope`, `TrackBody`, keepalive/write timeouts, and flush completion (`mod.rs`, `tests.rs`).
+- `src/serve.rs` starts the HTTP IO threads and drains connections on shutdown.
+- `src/io/` tracks requests until the last response bytes leave the write buffer. `TimedIo` applies the keepalive and write timeouts.
 - `src/intake/`: head admission checks (`Host`, field names, declared length), Phase-1 middleware execution, request body reading, SAPI `Request` construction, and multipart offload (`mod.rs`, `tests.rs`).
 - `src/responder/`: the response normalizer (`mod.rs`), lock-free `ResponseSlot`, large-buffer pool, and `HttpResponder` (`slot.rs`), unified `ResponseBody`/`StreamBody`, `sendFile` reads, and `BodyEncoder` framing (`body.rs`), plus unit tests (`tests.rs`).
 - `src/multipart.rs`: the streaming multipart parser and the spool dirs of dispatcher mode.
@@ -46,20 +48,24 @@ The HTTP pool shares 1,024 intake slots and a 64 MiB budget for pending request 
 
 `[http].middleware` lists the middleware names in chain order, the first listed outermost. `Config.middleware` holds `Vec<Arc<dyn Middleware>>` from `rapira_http_middleware`.
 
-Each middleware implements `Middleware` and declares its active lifecycle stages via `phases()` (`Phases::REQUEST`, `Phases::RESPONSE_HEAD`, or both). `on_request(&self, req: &mut RequestCtx)` runs outer to inner on the IO shard and returns `RequestStep::Next`, `RequestStep::Respond(ShortResponse)`, or `RequestStep::Async(...)`. `on_response_head(&self, is_head, extensions, head: &mut ResponseHead)` runs inner to outer before wire framing (only for middlewares strictly outside a short-circuiting stage) and can return a `Box<dyn BodyEncoder>` to transform response body bytes. `RequestCtx` provides `method`, `uri`, `version`, `headers`, `peer`, and per-request `extensions`.
+`on_request` runs in the configured order. It returns `RequestStep::Next` or `RequestStep::Async`. If middleware returns a response, only the previous stages can change it. `on_response_head` runs in reverse order. One stage can supply a `BodyEncoder` to transform the response bytes.
 
 The admission checks run before the chain. A request that fails them does not reach the middleware.
 
 `rapira_static_files::StaticFiles` is the `static` middleware. It serves files from `[http.static].root`. A miss goes to the next middleware, and to PHP when `static` is the last middleware. A permission error or a bad file name is also a miss. Any other read failure answers 500. That request does not reach PHP.
 
-`StaticFiles` holds served files in memory. All HTTP connections share one cache of up to 16 MiB. It stores files of at most 256 KiB. An entry stays fresh for one second. A permission change does not stop the cache from serving a file. To stop it, delete the file or replace it. A server restart empties the cache.
+All connections share a 16 MiB cache for files of up to 256 KiB. Each entry stays fresh for one second. The next request checks the volume serial number, file index, size, modification time and change time.
+
+The cache uses a SHA-256 digest of the bytes as a strong `ETag`. A bundle file uses the bundle digest and file index. The server omits the tag for disk streams and files without a valid HTTP modification date. A `HEAD` request ignores `Range`. A `GET` request with an unknown range unit receives the full file.
 
 `rapira_compress::Compress` is the `compress` middleware. It negotiates `zstd` or `gzip` from `Accept-Encoding` and encodes eligible responses inline. Place `"compress"` before `"static"` in `http.middleware` (for example `middleware = ["compress", "static"]`) to compress static file responses as well as PHP responses. `[http.compress]` is optional when `"compress"` is listed and uses default settings when omitted.
+
+Static `If-Match` and `If-Range` checks use the tag of the selected full response. A compressed response has only a weak tag. A static `206` sends uncompressed bytes. It includes `Vary: Accept-Encoding` if the full response can vary. Compression skips file slices and responses with `Content-Range`, `Content-Digest` or `Repr-Digest`.
 
 ## Request handling
 
 - The request body is buffered before dispatch and capped by `max_body_size_mb`: a declared `Content-Length` over the cap answers 413 before the body is read, an over-long streamed body answers 413 when the cap is crossed.
-- In dispatcher mode the plugin parses a `multipart/form-data` body while it arrives. It writes each file part to the spool directory and holds only the field parts in memory.
+- In dispatcher mode the plugin parses a `multipart/form-data` body while it arrives. The plugin rejects duplicate parameters with status 400 before dispatch. It keeps uploaded files until the exchange finalizes or PHP releases it, even after the listener stops.
 - The plugin reads a connection in pieces of at most 64 KiB. A request head that does not fit into this read buffer answers 431.
 - `Expect: 100-continue` is honored by hyper: the interim 100 goes out when the body is first read and is skipped entirely when the request is refused first.
 - A missing or empty `Host` on HTTP/1.1, and more than one `Host` line in any version, answer 400 (RFC 9112 §3.2); the `Host` value is the authority. https://www.rfc-editor.org/rfc/rfc9112#section-3.2
@@ -71,7 +77,9 @@ The admission checks run before the chain. A request that fails them does not re
 
 ## Response handling
 
-- Responses stream; nothing is buffered beyond one frame per request plus the PHP-side frame channel.
+- In classic and worker modes, the host buffers the response until the first `flush()`. This call sends the headers and all available output. Each subsequent `flush()` sends pending output. The host groups small writes into chunks of up to 64 KiB between calls.
+- Without a flush, the host sends the complete body and computes its length. For a stream, the host enforces a valid declared length. It discards excess bytes and logs one warning.
+- In dispatcher mode, the application controls streaming through `Rapira\Http\Exchange`.
 - The plugin owns the framing: PHP-supplied `Content-Length`/`Transfer-Encoding` and hop-by-hop fields are stripped (RFC 9110 §7.6.1, including fields named by a `Connection` value), a PHP-declared length becomes the `Content-Length`, and hyper authors chunked framing when there is none. https://www.rfc-editor.org/rfc/rfc9110#section-7.6.1
 - A truncated reply (worker death, or a body shorter than the declared length) drops the connection without a clean terminator, so the client can tell the response was cut short.
 - `sendFile` events stream the validated file slice in 256 KiB seeks off the blocking pool (`std::os::windows::fs::FileExt::seek_read`).

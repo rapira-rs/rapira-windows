@@ -1,13 +1,15 @@
 # Contributing to Rapira for Windows
 
-This repository contains the Windows server, the PHP SAPI, and the HTTP and gRPC plugins. Each plugin has a fixed interpreter thread pool. General product documentation lives in [rapira-rs/rapira-rs.github.io](https://github.com/rapira-rs/rapira-rs.github.io). Keep Windows-specific documentation in this repository.
+This repository contains the Windows server, the PHP SAPI, and the server plugins. HTTP and gRPC each have a fixed pool of PHP interpreter threads and a work queue. The KV client plugin shares its storage across both pools. It has no interpreter pool of its own.
+
+General product documentation lives in [rapira-rs/rapira-rs.github.io](https://github.com/rapira-rs/rapira-rs.github.io). Keep Windows-specific documentation in this repository.
 
 ## Prerequisites
 
 - Windows 10, Windows 11, or Windows Server on x64, or Windows 11 on ARM64
 - Native PowerShell 7
 - Visual Studio C++ Build Tools with the native x64 or ARM64 MSVC toolset and a Windows SDK
-- Native LLVM with `clang.exe` and `libclang.dll`
+- Native LLVM with `clang.exe`, `libclang.dll`, and `clang-cl.exe` on ARM64
 - Native CMake for ARM64 dependency builds
 - Rust stable; `rust-toolchain.toml` selects the stable channel
 - Network access to the official PHP 8.4, 8.5, or 8.6 release source
@@ -32,6 +34,14 @@ The PHP helper verifies source hashes, native tools and output binaries, ZTS hea
 
 PHP 8.4 and 8.5 ARM64 dependencies have a separate cache below the temporary directory. Both versions use the same dependency profile. CI saves this cache before PHP compilation, so a PHP build failure retains the completed dependencies. The source manifest and dependency build scripts determine the cache key.
 
+## Optional Temporal bridge
+
+Use `-Temporal` with `build`, `clippy`, `test`, or `test_e2e` to enable the Cargo feature `temporal`. The server registers the `Temporal\Internal\Bridge` runtime and exceptions during PHP startup. The bridge uses the server IO runtime and receives the server stop signal. The default build and `rapira php` omit these classes.
+
+```powershell
+.\dev.ps1 -Devel $env:PHP_DEVEL_DIR -Runtime $env:PHP_RUNTIME -Task test_e2e -Temporal -TestFilter temporal
+```
+
 ## Tests
 
 Run the workspace unit tests and the binary-driven end-to-end tests:
@@ -51,6 +61,12 @@ Run the workspace unit tests and the binary-driven end-to-end tests:
 Use a separate `CARGO_TARGET_DIR` for each PHP minor. The PHP build helper sets `RAPIRA_REQUIRE_EXTS`, which makes a test fail if a required extension is missing.
 
 Run every test task with PHP 8.4, PHP 8.5, and PHP 8.6 on your native architecture before release-sensitive changes. CI runs all three PHP versions on native x64 and ARM64 hosts.
+
+### Redis tests
+
+The KV tests run without an external Redis server by default. To test against Redis or Valkey, set `RAPIRA_TEST_REDIS_URL` to the URL of a disposable standalone instance before you run `test_e2e`. The test writes and clears keys under two test prefixes in database 1.
+
+**The optional test for storage without a prefix deletes every key in database 2.** It runs [`FLUSHDB ASYNC`](https://redis.io/docs/latest/commands/flushdb/). Set `RAPIRA_TEST_REDIS_ALLOW_FLUSHDB=1` together with `RAPIRA_TEST_REDIS_URL` only if database 2 is disposable.
 
 ## Lint and format
 
@@ -75,9 +91,9 @@ clangd reads the generated commands from the ignored `target/clangd` directory. 
 
 | Path | Contents |
 | --- | --- |
-| `src/` | CLI (`serve`, `pack`), configuration boot, logging, pidfile, console control, and interpreter pool startup |
+| `src/` | CLI (`serve`, `pack`, `php`), configuration boot, logging, pidfile, console control, and interpreter pool startup |
 | `crates/bundle` | Application archive encoding, PE64 executable trailer embedding, content-addressed extraction, and in-memory `/app` VFS |
-| `crates/sapi` | PHP SAPI, interpreter pools, per-thread states and counters, shared pool work queues, watchdog, C glue, bindings, request loops, and base PHP stubs |
+| `crates/sapi` | PHP SAPI, CLI script execution, interpreter pools, per-thread states and counters, shared pool work queues, watchdog, C glue, bindings, request loops, plugin hooks, `Rapira\Future`, and base PHP stubs |
 | `crates/php_build` | Native PHP discovery, C compilation, and linking |
 | `crates/config` | Shared `[server]`, `[log]`, pool settings, listener addresses, and pipeline validation |
 | `crates/net` | Prepared TCP listeners and `WSAEventSelect` accept loop |
@@ -87,9 +103,20 @@ clangd reads the generated commands from the ignored `target/clangd` directory. 
 | `crates/interceptors/auth` | gRPC bearer-token authentication with constant-time SHA-256 verification |
 | `crates/plugins/http` | HTTP/1.1 server, sharded `LocalSet` I/O, and `Rapira\Http` PHP API |
 | `crates/plugins/grpc` | Unary and server-streaming gRPC, gRPC-Web, Connect, and `Rapira\Grpc` PHP API |
+| `crates/plugins/kv` | `[kv.<name>]` configuration, storage registry, and `Rapira\Kv` PHP API |
+| `crates/kv_driver` | Shared `KvDriver` and `KvDriverFactory` interfaces, storage limits, and operation results |
+| `crates/kv/memory` | In-memory storage with expiration and a memory limit |
+| `crates/kv/redis` | Redis and Valkey driver for standalone, cluster, and Sentinel configurations |
+| `crates/plugins/temporal` | Optional Temporal runtime and exceptions for PHP server workers |
 | `crates/middleware/static_files` | Built-in `static` HTTP middleware |
 | `crates/middleware/compress` | Built-in `compress` HTTP middleware for gzip and zstd responses |
 | `crates/tests` | Binary-driven tests, clients, and fixtures |
+
+## Plugin lifecycle
+
+Each entry in `PLUGIN_HOOKS` in `src/main.rs` supplies `PluginHooks` for one plugin. PHP calls `register_classes` during module startup. The KV `rshutdown` hook releases the PHP client at request shutdown. The `forget` hook clears thread-local state after teardown, including after a PHP bailout.
+
+Register KV driver factories in `KV_DRIVERS` in `src/settings.rs`. The server starts each configured storage before it starts the interpreter pools. The SAPI runs background operations on the shared Tokio runtime through a [`TaskTracker`](https://docs.rs/tokio-util/latest/tokio_util/task/struct.TaskTracker.html). After the PHP workers stop, the server closes the tracker and waits for pending operations until the stop deadline. It then shuts down KV, OpenTelemetry, and the runtime with the time that remains.
 
 ## Pull requests
 

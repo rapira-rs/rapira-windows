@@ -313,6 +313,17 @@ pub(crate) fn resolve_script(configured: &Path) {
     }));
 }
 
+// PHP uses the script argument as supplied in all four CLI server variables.
+pub(crate) fn set_cli_script(script: &[u8]) {
+    let raw = Permanent::intern(script);
+    SCRIPT.set(Some(ScriptPaths {
+        server_filename: raw,
+        server_script_name: raw,
+        server_document_root: Permanent::intern(b""),
+        has_host_dir: false,
+    }));
+}
+
 pub(crate) fn script() -> ScriptPaths {
     SCRIPT
         .get()
@@ -404,5 +415,5 @@ pub(crate) unsafe fn populate_request_context(ctx: &mut CgiExchange) {
     ri.request_uri = reqc.uri.as_ptr() as *mut c_char;
     ri.path_translated = script().filename().as_ptr() as *mut c_char;
     ri.content_type = reqc.ctype.as_ref().map_or(null(), |s| s.as_ptr());
-    ri.content_length = reqc.body.len() as i64;
+    ri.content_length = reqc.body.len as i64;
 }

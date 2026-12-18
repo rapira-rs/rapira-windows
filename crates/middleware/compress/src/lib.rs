@@ -1,8 +1,6 @@
 //! Push-based HTTP response compression middleware (`gzip` and `zstd`).
 //!
-//! Phase 1 parses `Accept-Encoding` synchronously on the IO runtime.
-//! Phase 2 inspects status, headers, MIME type, and known body size on the IO runtime.
-//! Phase 3 encodes body slices on the IO runtime, or on the blocking pool for large complete bodies, before direct socket writes.
+//! The request hook parses `Accept-Encoding`. The response hook checks the status, headers, MIME type and body size. The connection task encodes each chunk. It sends large complete bodies to the blocking pool for compression.
 
 mod config;
 
@@ -15,18 +13,12 @@ use http::header::{
     ACCEPT_ENCODING, ACCEPT_RANGES, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE,
     CONTENT_TYPE, ETAG, HeaderValue, VARY,
 };
+use rapira_http_middleware::coding::{Encoding, NegotiatedEncoding, compressible};
 use rapira_http_middleware::{
     BodyEncoder, Middleware, Phases, RepresentationMeta, RequestCtx, RequestStep, ResponseHead,
 };
 
 pub use config::{Section, Settings, resolve};
-
-/// Negotiated response content coding stored in `RequestCtx::extensions`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Encoding {
-    Gzip,
-    Zstd,
-}
 
 /// Compresses eligible HTTP responses with `zstd` or `gzip`.
 pub struct Compress {
@@ -51,7 +43,10 @@ impl Middleware for Compress {
                 .iter()
                 .map(HeaderValue::as_bytes),
         ) {
-            req.extensions.insert(enc);
+            req.extensions.insert(NegotiatedEncoding {
+                encoding: enc,
+                min_size: self.settings.min_size,
+            });
         }
         RequestStep::Next
     }
@@ -62,13 +57,31 @@ impl Middleware for Compress {
         extensions: &Extensions,
         head: &mut ResponseHead,
     ) -> Option<Box<dyn BodyEncoder>> {
+        // A byte range uses the identity bytes and Vary from the full response.
+        // https://www.rfc-editor.org/rfc/rfc9110#section-15.3.7
+        if head.status == 206 {
+            if let Some(full) = extensions.get::<RepresentationMeta>()
+                && compressible(
+                    full.content_type.as_bytes(),
+                    Some(full.len),
+                    self.settings.min_size,
+                )
+            {
+                ensure_vary_accept_encoding(head);
+            }
+            return None;
+        }
         let is_not_modified = head.status == 304;
         if !is_not_modified
-            && (!(200..300).contains(&head.status) || matches!(head.status, 204..=206))
+            && (!(200..300).contains(&head.status) || matches!(head.status, 204 | 205))
         {
             return None;
         }
-        if head.headers.contains_key(&CONTENT_ENCODING) || head.headers.contains_key(&CONTENT_RANGE)
+        if head.no_transform
+            || head.headers.contains_key(&CONTENT_ENCODING)
+            || head.headers.contains_key(&CONTENT_RANGE)
+            || head.headers.contains_key("content-digest")
+            || head.headers.contains_key("repr-digest")
         {
             return None;
         }
@@ -82,13 +95,11 @@ impl Middleware for Compress {
             .headers
             .get(&CONTENT_TYPE)
             .or_else(|| rep_meta.map(|m| &m.content_type))?;
-        if !is_compressible_mime(ct.as_bytes()) {
-            return None;
-        }
         let known_len = head
             .known_len
-            .or_else(|| rep_meta.and_then(|m| m.known_len));
-        if known_len.is_some_and(|len| len == 0 || len < self.settings.min_size) {
+            .or_else(|| head.omitted_len.filter(|_| !is_not_modified))
+            .or_else(|| rep_meta.map(|m| m.len));
+        if !compressible(ct.as_bytes(), known_len, self.settings.min_size) {
             return None;
         }
 
@@ -96,8 +107,10 @@ impl Middleware for Compress {
         // https://www.rfc-editor.org/rfc/rfc9110#section-15.4.5
         ensure_vary_accept_encoding(head);
 
-        let enc = *extensions.get::<Encoding>()?;
-        if is_not_modified {
+        let enc = extensions.get::<NegotiatedEncoding>()?.encoding;
+        // PHP can discard a HEAD body before it reaches the host. Without a size, the host cannot select the coding that GET would use.
+        // https://www.rfc-editor.org/rfc/rfc9110#section-9.3.2
+        if is_not_modified || (is_head && known_len.is_none()) {
             weaken_etag(head);
             return None;
         }
@@ -249,34 +262,6 @@ fn parse_qvalue(raw: &[u8]) -> Option<u16> {
         }
         _ => None,
     }
-}
-
-/// Returns true for text and structured media types that compress cleanly.
-fn is_compressible_mime(content_type: &[u8]) -> bool {
-    let media = content_type
-        .split(|&b| b == b';')
-        .next()
-        .unwrap_or_default()
-        .trim_ascii();
-    if media.len() >= 5 && media[..5].eq_ignore_ascii_case(b"text/") {
-        return true;
-    }
-    const TYPES: [&[u8]; 8] = [
-        b"application/json",
-        b"application/javascript",
-        b"application/xml",
-        b"application/xhtml+xml",
-        b"application/rss+xml",
-        b"application/atom+xml",
-        b"application/wasm",
-        b"image/svg+xml",
-    ];
-    if TYPES.iter().any(|t| media.eq_ignore_ascii_case(t)) {
-        return true;
-    }
-    let len = media.len();
-    (len > 5 && media[len - 5..].eq_ignore_ascii_case(b"+json"))
-        || (len > 4 && media[len - 4..].eq_ignore_ascii_case(b"+xml"))
 }
 
 enum CompressEncoder {
@@ -464,7 +449,7 @@ mod tests {
             },
         ];
         for case in cases {
-            assert_eq!(is_compressible_mime(case.mime), case.want, "{}", case.name);
+            assert_eq!(compressible(case.mime, None, 0), case.want, "{}", case.name);
         }
     }
 
@@ -528,9 +513,11 @@ mod tests {
     fn on_response_head_status_and_conditional_rules() {
         struct Case {
             name: &'static str,
+            is_head: bool,
             status: u16,
             min_size: u64,
             known_len: Option<u64>,
+            omitted_len: Option<u64>,
             content_type: Option<&'static str>,
             etag: Option<&'static str>,
             accept: Option<Encoding>,
@@ -542,9 +529,11 @@ mod tests {
         let cases = [
             Case {
                 name: "205 with min_size 0 does not compress",
+                is_head: false,
                 status: 205,
                 min_size: 0,
                 known_len: Some(0),
+                omitted_len: None,
                 content_type: Some("text/plain"),
                 etag: None,
                 accept: Some(Encoding::Gzip),
@@ -555,9 +544,11 @@ mod tests {
             },
             Case {
                 name: "205 streamed without known_len does not compress",
+                is_head: false,
                 status: 205,
                 min_size: 64,
                 known_len: None,
+                omitted_len: None,
                 content_type: Some("text/plain"),
                 etag: None,
                 accept: Some(Encoding::Gzip),
@@ -568,9 +559,11 @@ mod tests {
             },
             Case {
                 name: "200 empty body with min_size 0 does not compress",
+                is_head: false,
                 status: 200,
                 min_size: 0,
                 known_len: Some(0),
+                omitted_len: None,
                 content_type: Some("text/plain"),
                 etag: Some("\"empty\""),
                 accept: Some(Encoding::Gzip),
@@ -581,9 +574,26 @@ mod tests {
             },
             Case {
                 name: "304 compressible with gzip adds vary and weakens etag",
+                is_head: false,
                 status: 304,
                 min_size: 64,
                 known_len: Some(2000),
+                omitted_len: None,
+                content_type: Some("text/plain"),
+                etag: Some("\"v1\""),
+                accept: Some(Encoding::Gzip),
+                want_encoder: false,
+                want_ce: None,
+                want_vary: true,
+                want_etag: Some("W/\"v1\""),
+            },
+            Case {
+                name: "304 on HEAD ignores omitted zero write length",
+                is_head: true,
+                status: 304,
+                min_size: 64,
+                known_len: None,
+                omitted_len: Some(0),
                 content_type: Some("text/plain"),
                 etag: Some("\"v1\""),
                 accept: Some(Encoding::Gzip),
@@ -594,9 +604,11 @@ mod tests {
             },
             Case {
                 name: "304 compressible without accept-encoding adds vary and keeps strong etag",
+                is_head: false,
                 status: 304,
                 min_size: 64,
                 known_len: Some(2000),
+                omitted_len: None,
                 content_type: Some("text/plain"),
                 etag: Some("\"v1\""),
                 accept: None,
@@ -607,9 +619,11 @@ mod tests {
             },
             Case {
                 name: "304 incompressible keeps strong etag without vary",
+                is_head: false,
                 status: 304,
                 min_size: 64,
                 known_len: Some(2000),
+                omitted_len: None,
                 content_type: Some("image/png"),
                 etag: Some("\"v1\""),
                 accept: Some(Encoding::Gzip),
@@ -620,9 +634,11 @@ mod tests {
             },
             Case {
                 name: "304 below min_size keeps strong etag without vary",
+                is_head: false,
                 status: 304,
                 min_size: 64,
                 known_len: Some(16),
+                omitted_len: None,
                 content_type: Some("text/plain"),
                 etag: Some("\"v1\""),
                 accept: Some(Encoding::Gzip),
@@ -642,11 +658,15 @@ mod tests {
                 .unwrap(),
             );
             let mut ext = Extensions::new();
-            if let Some(enc) = case.accept {
-                ext.insert(enc);
+            if let Some(encoding) = case.accept {
+                ext.insert(NegotiatedEncoding {
+                    encoding,
+                    min_size: case.min_size,
+                });
             }
             let mut head = ResponseHead::new(case.status);
             head.known_len = case.known_len;
+            head.omitted_len = case.omitted_len;
             if let Some(ct) = case.content_type {
                 head.headers
                     .insert(CONTENT_TYPE, HeaderValue::from_static(ct));
@@ -654,7 +674,7 @@ mod tests {
             if let Some(etag) = case.etag {
                 head.headers.insert(ETAG, HeaderValue::from_static(etag));
             }
-            let enc = mw.on_response_head(false, &ext, &mut head);
+            let enc = mw.on_response_head(case.is_head, &ext, &mut head);
             assert_eq!(enc.is_some(), case.want_encoder, "{}", case.name);
             assert_eq!(
                 head.headers
@@ -676,6 +696,99 @@ mod tests {
                 "{}",
                 case.name
             );
+        }
+    }
+
+    #[test]
+    fn on_response_head_206_sets_vary_from_representation_meta() {
+        struct Case {
+            name: &'static str,
+            rep_meta: Option<(&'static str, u64)>,
+            accept: Option<Encoding>,
+            want_vary: bool,
+        }
+        let cases = [
+            Case {
+                name: "206 compressible with gzip adds Vary and keeps strong etag",
+                rep_meta: Some(("text/plain", 2000)),
+                accept: Some(Encoding::Gzip),
+                want_vary: true,
+            },
+            Case {
+                name: "206 compressible without Accept-Encoding adds Vary",
+                rep_meta: Some(("text/plain", 2000)),
+                accept: None,
+                want_vary: true,
+            },
+            Case {
+                name: "206 incompressible omits Vary",
+                rep_meta: Some(("image/png", 2000)),
+                accept: Some(Encoding::Gzip),
+                want_vary: false,
+            },
+            Case {
+                name: "206 below min_size omits Vary",
+                rep_meta: Some(("text/plain", 16)),
+                accept: Some(Encoding::Gzip),
+                want_vary: false,
+            },
+            Case {
+                name: "206 without RepresentationMeta omits Vary",
+                rep_meta: None,
+                accept: Some(Encoding::Gzip),
+                want_vary: false,
+            },
+        ];
+
+        let mw = Compress::new(
+            resolve(Section {
+                min_size: Some(64),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        for case in cases {
+            let mut ext = Extensions::new();
+            if let Some(encoding) = case.accept {
+                ext.insert(NegotiatedEncoding {
+                    encoding,
+                    min_size: 64,
+                });
+            }
+            if let Some((ct, len)) = case.rep_meta {
+                ext.insert(RepresentationMeta {
+                    content_type: HeaderValue::from_static(ct),
+                    len,
+                });
+            }
+            let mut head = ResponseHead::new(206);
+            head.known_len = Some(4);
+            head.headers
+                .insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+            head.headers
+                .insert(ETAG, HeaderValue::from_static("\"v1\""));
+            assert!(
+                mw.on_response_head(false, &ext, &mut head).is_none(),
+                "{}",
+                case.name
+            );
+            assert!(
+                !head.headers.contains_key(&CONTENT_ENCODING),
+                "{}",
+                case.name
+            );
+            assert_eq!(
+                head.headers.get(&ETAG).and_then(|v| v.to_str().ok()),
+                Some("\"v1\""),
+                "{}",
+                case.name
+            );
+            let has_vary = head
+                .headers
+                .get_all(&VARY)
+                .iter()
+                .any(|v| v.as_bytes().eq_ignore_ascii_case(b"accept-encoding"));
+            assert_eq!(has_vary, case.want_vary, "{}", case.name);
         }
     }
 }

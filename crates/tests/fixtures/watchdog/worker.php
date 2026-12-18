@@ -1,7 +1,6 @@
 <?php
 
-$app = bin2hex(random_bytes(8));
-$handler = static function () use ($app): void {
+$handler = static function (): void {
     if (isset($_GET['sleep'])) {
         // On Windows, PHP checks interrupt flags between 1-second sleeps.
         for ($elapsed = 0; $elapsed < 10; $elapsed++) {
@@ -13,9 +12,8 @@ $handler = static function () use ($app): void {
         fread($socket, 1);
         fclose($socket);
     }
-    $body = isset($_GET['app']) ? $app : 'ok';
-    header('Content-Length: ' . strlen($body));
-    echo $body;
+    header('Content-Length: 2');
+    echo 'ok';
 };
 
 while (\Rapira\handle_request($handler)) {

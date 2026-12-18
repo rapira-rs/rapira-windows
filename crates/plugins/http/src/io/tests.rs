@@ -1,8 +1,5 @@
 use std::io;
-use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::pin::Pin;
-use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
@@ -24,7 +21,7 @@ use super::*;
 use crate::responder::{Chunk, HttpResponder, ResponseSlot, Start, build_php_response};
 
 fn poll_read_once<S: AsyncRead + Unpin>(
-    io: &mut ShardIo<S>,
+    io: &mut TimedIo<S>,
     cx: &mut Context<'_>,
 ) -> Poll<io::Result<usize>> {
     let mut storage = [0u8; 64];
@@ -37,14 +34,14 @@ fn poll_read_once<S: AsyncRead + Unpin>(
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
-async fn shard_io_keepalive_and_write_timeouts() {
+async fn timed_io_keepalive_and_write_timeouts() {
     enum Scenario {
         ReadHeadTimesOut,
         InRequestExemptFromKeepalive,
         BufferedFlushExemptFromKeepalive,
         KeepaliveSlackDefersToExactDeadline,
         WriteStallTimesOutAndCancelsPending,
-        FlushSuccessMarksDoneAndWriteErrCancels,
+        FlushSucceedsThenWriteErrCancels,
     }
     struct Case {
         name: &'static str,
@@ -73,15 +70,15 @@ async fn shard_io_keepalive_and_write_timeouts() {
         },
         Case {
             name: "flush marks armed slot done while closed-peer write error cancels armed slot",
-            scenario: Scenario::FlushSuccessMarksDoneAndWriteErrCancels,
+            scenario: Scenario::FlushSucceedsThenWriteErrCancels,
         },
     ];
 
     let mut cx = Context::from_waker(Waker::noop());
     for case in cases {
-        let phase = ConnPhase::new();
+        let phase = ConnPhase::new(Rc::default());
         let (server, peer) = tokio::io::duplex(16);
-        let mut io = ShardIo::new(
+        let mut io = TimedIo::new(
             server,
             Rc::clone(&phase),
             Duration::from_secs(1),
@@ -127,11 +124,8 @@ async fn shard_io_keepalive_and_write_timeouts() {
             }
             Scenario::BufferedFlushExemptFromKeepalive => {
                 let _peer = peer;
-                let inflight = Rc::new(LocalInflight::new(Arc::new(InflightShard::default())));
-                let slot = ResponseSlot::new();
-                let _tx = HttpResponder::with_slot(Arc::clone(&slot), false);
-                let mut scope = RequestScope::new(Rc::clone(&phase), Rc::clone(&inflight));
-                scope.attach_slot(Arc::clone(&slot));
+                let mut scope = RequestScope::new(Rc::clone(&phase));
+                let _tx = HttpResponder::with_slot(scope.response_slot(), false);
                 let mut head = ResponseHead::new(200);
                 head.known_len = Some(5);
                 let resp = build_php_response(
@@ -151,7 +145,6 @@ async fn shard_io_keepalive_and_write_timeouts() {
                 let tracked = scope.track(resp);
                 // hyper drops TrackBody as soon as is_end_stream() is true, before poll_flush completes.
                 assert!(!drain_track(tracked.into_body()), "{}", case.name);
-                assert_eq!(inflight.local.get(), 1, "{}", case.name);
                 assert_eq!(phase.current().phase, IoPhase::InRequest, "{}", case.name);
 
                 tokio::time::advance(Duration::from_secs(5)).await;
@@ -166,7 +159,6 @@ async fn shard_io_keepalive_and_write_timeouts() {
                     "{}",
                     case.name
                 );
-                assert_eq!(inflight.local.get(), 0, "{}", case.name);
                 assert_eq!(phase.current().phase, IoPhase::ReadHead, "{}", case.name);
 
                 assert!(
@@ -195,14 +187,14 @@ async fn shard_io_keepalive_and_write_timeouts() {
                 );
                 tokio::time::advance(Duration::from_millis(100)).await;
                 phase.enter_request();
-                phase.leave_request();
+                phase.leave_request(&mut phase.state.borrow_mut());
                 // At t=100ms, target is t=1100ms (within 250ms slack of t=1000ms), so sleep keeps t=1000ms.
                 assert!(
                     poll_read_once(&mut io, &mut cx).is_pending(),
                     "{}",
                     case.name
                 );
-                // At t=1000ms, initial sleep expires; ShardIo must re-arm to exact t=1100ms and stay Pending.
+                // At 1000 ms the first timer expires. TimedIo must set the deadline to 1100 ms and stay pending.
                 tokio::time::advance(Duration::from_millis(900)).await;
                 assert!(
                     poll_read_once(&mut io, &mut cx).is_pending(),
@@ -221,7 +213,11 @@ async fn shard_io_keepalive_and_write_timeouts() {
             Scenario::WriteStallTimesOutAndCancelsPending => {
                 let _peer = peer;
                 let slot = ResponseSlot::new();
-                phase.arm_complete(Arc::clone(&slot));
+                phase.enter_request();
+                phase.arm_flush(PendingFlush {
+                    slot: Some(Arc::clone(&slot)),
+                    span: None,
+                });
                 // Fill the 16-byte duplex buffer first.
                 let first = Pin::new(&mut io).poll_write(&mut cx, &[b'a'; 16]);
                 assert!(matches!(first, Poll::Ready(Ok(16))), "{}", case.name);
@@ -240,25 +236,32 @@ async fn shard_io_keepalive_and_write_timeouts() {
                 }
                 assert!(slot.is_cancelled(), "{}", case.name);
             }
-            Scenario::FlushSuccessMarksDoneAndWriteErrCancels => {
+            Scenario::FlushSucceedsThenWriteErrCancels => {
                 let slot_ok = ResponseSlot::new();
-                phase.arm_complete(Arc::clone(&slot_ok));
+                phase.enter_request();
+                phase.arm_flush(PendingFlush {
+                    slot: Some(Arc::clone(&slot_ok)),
+                    span: None,
+                });
                 assert!(
                     matches!(Pin::new(&mut io).poll_flush(&mut cx), Poll::Ready(Ok(()))),
                     "{}",
                     case.name
                 );
-                slot_ok.cancel_if_incomplete();
                 assert!(
                     !slot_ok.is_cancelled(),
-                    "{}: flushed slot must be marked done",
+                    "{}: a successful flush must not cancel the slot",
                     case.name
                 );
 
                 // Drop peer so write errors with BrokenPipe and cancels the newly armed slot.
                 drop(peer);
                 let slot_err = ResponseSlot::new();
-                phase.arm_complete(Arc::clone(&slot_err));
+                phase.enter_request();
+                phase.arm_flush(PendingFlush {
+                    slot: Some(Arc::clone(&slot_err)),
+                    span: None,
+                });
                 assert!(
                     matches!(
                         Pin::new(&mut io).poll_write(&mut cx, b"x"),
@@ -349,7 +352,7 @@ async fn track_body_and_request_scope_lifecycle() {
             want_cancelled_without_flush: true,
         },
         Case {
-            name: "RequestScope::refuse marks slot done without arming ConnPhase",
+            name: "RequestScope::refuse releases its slot without arming ConnPhase",
             kind: Kind::Refuse500,
             want_aborted: false,
             want_armed_on_phase: false,
@@ -367,14 +370,10 @@ async fn track_body_and_request_scope_lifecycle() {
     let chain = MiddlewareChain::new(Vec::new());
     let ext = Extensions::new();
     for case in cases {
-        let phase = ConnPhase::new();
-        let inflight = Rc::new(LocalInflight::new(Arc::new(InflightShard::default())));
-        let slot = ResponseSlot::new();
+        let phase = ConnPhase::new(Rc::default());
+        let mut scope = RequestScope::new(Rc::clone(&phase));
+        let slot = scope.response_slot();
         let mut tx = HttpResponder::with_slot(Arc::clone(&slot), false);
-        let mut scope = RequestScope::new(Rc::clone(&phase), Rc::clone(&inflight));
-        assert_eq!(inflight.local.get(), 1, "{}", case.name);
-        assert_eq!(phase.current().phase, IoPhase::InRequest, "{}", case.name);
-        scope.attach_slot(Arc::clone(&slot));
 
         if matches!(case.kind, Kind::DropMidWaitStart) {
             {
@@ -390,7 +389,6 @@ async fn track_body_and_request_scope_lifecycle() {
                 );
             }
             drop(scope);
-            assert_eq!(inflight.local.get(), 0, "{}", case.name);
             assert_eq!(phase.current().phase, IoPhase::ReadHead, "{}", case.name);
             assert!(slot.is_cancelled(), "{}", case.name);
             let mut head = ResponseHead::new(200);
@@ -479,20 +477,12 @@ async fn track_body_and_request_scope_lifecycle() {
             Kind::DropMidWaitStart => unreachable!(),
         };
 
-        assert_eq!(inflight.local.get(), 1, "{}", case.name);
         let aborted = drain_track(tracked.into_body());
         assert_eq!(aborted, case.want_aborted, "{}", case.name);
 
         if case.want_aborted {
-            assert_eq!(inflight.local.get(), 0, "{}", case.name);
             assert_eq!(phase.current().phase, IoPhase::ReadHead, "{}", case.name);
         } else {
-            assert_eq!(
-                inflight.local.get(),
-                1,
-                "{}: inflight must stay active until flush completes",
-                case.name
-            );
             assert_eq!(
                 phase.current().phase,
                 IoPhase::InRequest,
@@ -522,7 +512,6 @@ async fn track_body_and_request_scope_lifecycle() {
                 case.name
             );
         }
-        assert_eq!(inflight.local.get(), 0, "{}", case.name);
         assert_eq!(phase.current().phase, IoPhase::ReadHead, "{}", case.name);
     }
 }
@@ -547,7 +536,13 @@ impl SpanExporter for RecordingExporter {
     }
 }
 
-fn recording_tracer() -> (SdkTracerProvider, SdkTracer, Arc<Mutex<Vec<SpanData>>>) {
+struct RecordingTracer {
+    provider: SdkTracerProvider,
+    tracer: SdkTracer,
+    exported: Arc<Mutex<Vec<SpanData>>>,
+}
+
+fn recording_tracer() -> RecordingTracer {
     let exporter = RecordingExporter::new();
     let exported = Arc::clone(&exporter.exported);
     let provider = SdkTracerProvider::builder()
@@ -555,33 +550,30 @@ fn recording_tracer() -> (SdkTracerProvider, SdkTracer, Arc<Mutex<Vec<SpanData>>
         .with_simple_exporter(exporter)
         .build();
     let tracer = provider.tracer_with_scope(InstrumentationScope::builder("rapira-test").build());
-    (provider, tracer, exported)
+    RecordingTracer {
+        provider,
+        tracer,
+        exported,
+    }
 }
 
 fn test_http_span(tracer: &SdkTracer) -> crate::otel::HttpSpan {
-    let cfg = crate::Config {
-        listen: ([127, 0, 0, 1], 8000).into(),
-        server_name: "localhost".to_owned(),
-        server_port: 8000,
-        max_body_size: 1024,
-        superglobals: false,
-        write_timeout: Duration::from_millis(200),
-        keepalive_timeout: Duration::from_secs(1),
-        middleware: Vec::new(),
-        uploads: None,
-        sendfile_root: PathBuf::new(),
-    };
     let (mut parts, ()) = HttpRequest::builder()
         .method("GET")
         .uri("/test")
         .body(())
         .unwrap()
         .into_parts();
-    let conn_cache = crate::otel::ConnCache::new();
-    let shard = crate::otel::OtelShard::new(&cfg);
-    let remote: SocketAddr = ([127, 0, 0, 1], 40000).into();
-    crate::otel::start_request(tracer, &mut parts, &remote, &conn_cache, &shard)
-        .expect("AlwaysOn sampler must record")
+    let conn_cache = crate::otel::ConnCache::default();
+    let info = crate::otel::ServerInfo::new("localhost", 8000);
+    crate::otel::start_request(
+        tracer,
+        &mut parts,
+        &([127, 0, 0, 1], 40000).into(),
+        &conn_cache,
+        &info,
+    )
+    .expect("AlwaysOn sampler must record")
 }
 
 fn span_str_attr(span: &SpanData, key: &str) -> Option<String> {
@@ -605,7 +597,7 @@ fn span_i64_attr(span: &SpanData, key: &str) -> Option<i64> {
 }
 
 async fn trigger_write_timeout<S: tokio::io::AsyncWrite + Unpin>(
-    io: &mut ShardIo<S>,
+    io: &mut TimedIo<S>,
     cx: &mut Context<'_>,
     name: &str,
 ) {
@@ -632,7 +624,7 @@ async fn http_span_lifecycle_records_flush_abort_and_write_failures() {
     enum Scenario {
         CompleteFlushOk,
         BufferedWriteTimeout,
-        BufferedWriteTimeoutBeforeDrop,
+        HeaderWriteTimeout,
         StreamWriteTimeout,
         StreamWriteError,
         StreamWriteTimeoutThenError,
@@ -657,15 +649,15 @@ async fn http_span_lifecycle_records_flush_abort_and_write_failures() {
             want_status_msg: None,
         },
         Case {
-            name: "buffered response write timeout aborts armed span with write_timeout",
-            scenario: Scenario::BufferedWriteTimeout,
+            name: "headers time out before the first buffered frame",
+            scenario: Scenario::HeaderWriteTimeout,
             want_status_code: Some(200),
             want_error_type: Some("write_timeout"),
             want_status_msg: Some("write timeout"),
         },
         Case {
-            name: "buffered response write timeout before body drop keeps write_timeout",
-            scenario: Scenario::BufferedWriteTimeoutBeforeDrop,
+            name: "buffered response write timeout aborts armed span with write_timeout",
+            scenario: Scenario::BufferedWriteTimeout,
             want_status_code: Some(200),
             want_error_type: Some("write_timeout"),
             want_status_msg: Some("write timeout"),
@@ -726,26 +718,27 @@ async fn http_span_lifecycle_records_flush_abort_and_write_failures() {
     let mut cx = Context::from_waker(Waker::noop());
 
     for case in cases {
-        let (provider, tracer, exported) = recording_tracer();
-        let phase = ConnPhase::new();
-        let inflight = Rc::new(LocalInflight::new(Arc::new(InflightShard::default())));
+        let RecordingTracer {
+            provider,
+            tracer,
+            exported,
+        } = recording_tracer();
+        let phase = ConnPhase::new(Rc::default());
         let (server, peer) = tokio::io::duplex(16);
-        let mut io = ShardIo::new(
+        let mut io = TimedIo::new(
             server,
             Rc::clone(&phase),
             Duration::from_secs(1),
             Duration::from_millis(200),
         );
-        let slot = ResponseSlot::new();
-        let _tx = HttpResponder::with_slot(Arc::clone(&slot), false);
-        let mut scope = RequestScope::new(Rc::clone(&phase), Rc::clone(&inflight));
-        scope.attach_slot(slot);
+        let mut scope = RequestScope::new(Rc::clone(&phase));
+        let _tx = HttpResponder::with_slot(scope.response_slot(), false);
         scope.attach_span(test_http_span(&tracer));
 
         match case.scenario {
             Scenario::CompleteFlushOk
             | Scenario::BufferedWriteTimeout
-            | Scenario::BufferedWriteTimeoutBeforeDrop => {
+            | Scenario::HeaderWriteTimeout => {
                 let _peer = peer;
                 let mut head = ResponseHead::new(200);
                 head.known_len = Some(5);
@@ -764,20 +757,19 @@ async fn http_span_lifecycle_records_flush_abort_and_write_failures() {
                 .await
                 .unwrap();
                 let tracked = scope.track(resp);
-                if matches!(case.scenario, Scenario::BufferedWriteTimeoutBeforeDrop) {
+                if matches!(case.scenario, Scenario::HeaderWriteTimeout) {
                     trigger_write_timeout(&mut io, &mut cx, case.name).await;
                     drop(tracked);
+                } else if matches!(case.scenario, Scenario::CompleteFlushOk) {
+                    assert!(!drain_track(tracked.into_body()), "{}", case.name);
+                    assert!(
+                        matches!(Pin::new(&mut io).poll_flush(&mut cx), Poll::Ready(Ok(()))),
+                        "{}",
+                        case.name
+                    );
                 } else {
                     assert!(!drain_track(tracked.into_body()), "{}", case.name);
-                    if matches!(case.scenario, Scenario::CompleteFlushOk) {
-                        assert!(
-                            matches!(Pin::new(&mut io).poll_flush(&mut cx), Poll::Ready(Ok(()))),
-                            "{}",
-                            case.name
-                        );
-                    } else {
-                        trigger_write_timeout(&mut io, &mut cx, case.name).await;
-                    }
+                    trigger_write_timeout(&mut io, &mut cx, case.name).await;
                 }
             }
             Scenario::StreamWriteTimeout
@@ -862,13 +854,11 @@ async fn http_span_lifecycle_records_flush_abort_and_write_failures() {
                 let _peer = peer;
                 let tracked = scope.refuse(StatusCode::INTERNAL_SERVER_ERROR);
                 assert!(!drain_track(tracked.into_body()), "{}", case.name);
-                assert!(exported.lock().unwrap().is_empty(), "{}", case.name);
                 assert!(
                     matches!(Pin::new(&mut io).poll_flush(&mut cx), Poll::Ready(Ok(()))),
                     "{}",
                     case.name
                 );
-                assert_eq!(exported.lock().unwrap().len(), 1, "{}", case.name);
             }
             Scenario::DropMidWaitStart => {
                 drop(scope);
@@ -902,44 +892,4 @@ async fn http_span_lifecycle_records_flush_abort_and_write_failures() {
             other => panic!("{}: unexpected span status {other:?}", case.name),
         }
     }
-}
-
-#[test]
-fn conn_phase_reuses_unique_slot_on_flush_and_skips_shared_slot() {
-    let phase = ConnPhase::new();
-    let mut cx = Context::from_waker(Waker::noop());
-
-    // Unique slot after worker responder drops is reset and reused across requests.
-    let slot1 = phase.take_or_alloc_slot();
-    let slot1_ptr = Arc::as_ptr(&slot1);
-    let mut tx1 = HttpResponder::with_slot(Arc::clone(&slot1), false);
-    tx1.send_error(200);
-    drop(tx1);
-    assert!(matches!(
-        slot1.poll_recv(&mut cx),
-        Poll::Ready(Ok(Start::Error(200)))
-    ));
-    phase.arm_complete(slot1);
-    phase.on_flushed();
-
-    let slot2 = phase.take_or_alloc_slot();
-    assert_eq!(Arc::as_ptr(&slot2), slot1_ptr);
-    let mut tx2 = HttpResponder::with_slot(Arc::clone(&slot2), false);
-    tx2.write_complete(ResponseHead::new(200), b"ok", false, false)
-        .unwrap();
-    drop(tx2);
-    assert!(matches!(
-        slot2.poll_recv(&mut cx),
-        Poll::Ready(Ok(Start::Complete { body, .. })) if body.as_ref() == b"ok"
-    ));
-
-    // Shared slot with an active worker clone calls mark_done instead of recycling.
-    let held = Arc::clone(&slot2);
-    phase.arm_complete(slot2);
-    phase.on_flushed();
-    held.cancel_if_incomplete();
-    assert!(!held.is_cancelled());
-
-    let slot3 = phase.take_or_alloc_slot();
-    assert!(!Arc::ptr_eq(&slot3, &held));
 }

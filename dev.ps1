@@ -12,6 +12,7 @@ param(
     [string]$PhpSrc,
     [string]$TestFilter,
     [switch]$NoRun,
+    [switch]$Temporal,
     [switch]$Release
 )
 $ErrorActionPreference = 'Stop'
@@ -127,6 +128,11 @@ if ($Task -eq 'stubs') {
         $env:PHP_DEVEL_DIR = $Devel
         $env:LIBCLANG_PATH = $llvmDirectory
         $env:CLANG_PATH = $clangPath
+        if ($osArchitecture -eq 'arm64') {
+            # AWS-LC uses clang-cl for the ARM64 assembly files.
+            Assert-File (Join-Path $llvmDirectory 'clang-cl.exe')
+            $env:PATH = "$llvmDirectory;$env:PATH"
+        }
     }
 }
 
@@ -237,23 +243,25 @@ try {
             $cargo = Get-Command cargo -CommandType Application
         }
         $profile = if ($Release) { @('--release') } else { @() }
+        $features = @()
+        if ($Temporal) { $features += @('--features', 'temporal') }
         $testOptions = @()
         if ($NoRun) { $testOptions += '--no-run' }
         if ($TestFilter) { $testOptions += $TestFilter }
         switch ($Task) {
             'clippy' {
-                Invoke-Tool -Command $cargo.Source -Arguments @('clippy', '--locked', '--workspace', '--all-targets', '--target', $target, '--', '-D', 'warnings')
-                Invoke-Tool -Command $cargo.Source -Arguments @('clippy', '--locked', '-p', 'tests', '--features', 'e2e', '--tests', '--target', $target, '--', '-D', 'warnings')
+                Invoke-Tool -Command $cargo.Source -Arguments (@('clippy', '--locked', '--workspace', '--all-targets', '--target', $target) + $features + @('--', '-D', 'warnings'))
+                Invoke-Tool -Command $cargo.Source -Arguments (@('clippy', '--locked', '-p', 'tests', '--features', 'e2e', '--tests', '--target', $target) + $features + @('--', '-D', 'warnings'))
             }
             'build' {
-                Invoke-Tool -Command $cargo.Source -Arguments (@('build', '--locked', '--target', $target) + $profile)
+                Invoke-Tool -Command $cargo.Source -Arguments (@('build', '--locked', '--target', $target) + $features + $profile)
             }
             'test' {
-                Invoke-Tool -Command $cargo.Source -Arguments (@('test', '--locked', '--workspace', '--target', $target) + $profile + $testOptions)
+                Invoke-Tool -Command $cargo.Source -Arguments (@('test', '--locked', '--workspace', '--target', $target) + $features + $profile + $testOptions)
             }
             'test_e2e' {
-                Invoke-Tool -Command $cargo.Source -Arguments (@('build', '--locked', '--bin', 'rapira', '--target', $target) + $profile)
-                Invoke-Tool -Command $cargo.Source -Arguments (@('test', '--locked', '-p', 'tests', '--test', 'e2e', '--features', 'e2e', '--target', $target) + $profile + $testOptions + @('--', '--test-threads=1'))
+                Invoke-Tool -Command $cargo.Source -Arguments (@('build', '--locked', '--bin', 'rapira', '--target', $target) + $features + $profile)
+                Invoke-Tool -Command $cargo.Source -Arguments (@('test', '--locked', '-p', 'tests', '--test', 'e2e', '--features', 'e2e', '--target', $target) + $features + $profile + $testOptions + @('--', '--test-threads=1'))
             }
             'coverage' {
                 Invoke-Tool -Command (Join-Path $PSHOME 'pwsh.exe') -Arguments @('-NoProfile', '-File', 'ci/coverage.ps1', '-Target', $target)

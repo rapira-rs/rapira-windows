@@ -1,8 +1,10 @@
+use std::io::Read as _;
 use std::time::{Duration, Instant};
 
+use http::header::{ACCEPT_ENCODING, HeaderValue};
 use rapira_config::Mode;
 use tests::wire::{Frame, submit};
-use tests::{Resp, StatusBody, drain_resp_deadline, poll, req, server_log};
+use tests::{Resp, StatusBody, drain_resp, drain_resp_deadline, poll, req, server_log};
 use tokio::sync::mpsc::Receiver;
 
 use crate::harness::{
@@ -236,6 +238,28 @@ fn assert_completed_response_finalizes(path: &str, contents: &[u8]) {
             diagnostics(&srv)
         );
     }
+}
+
+#[test]
+fn cancelling_the_next_request_preserves_the_flushed_exchange() -> anyhow::Result<()> {
+    let srv = Spawn::http(
+        Mode::Dispatcher,
+        fixture_path("lifecycle/completed-response-worker.php"),
+    )
+    .spawn();
+    let mut client = Conn::open(srv.addr, T)?;
+    client.send(b"GET /retain HTTP/1.1\r\nHost: e2e\r\n\r\n")?;
+    assert_eq!(client.read_head(T)?.status, 200);
+    assert_eq!(client.read_n(5, T)?, b"01234");
+    client.send(b"GET /cancel HTTP/1.1\r\nHost: e2e\r\n\r\n")?;
+    assert_eq!(client.read_head(T)?.status, 200);
+    client.read_body_until(b"started", T)?;
+    client.leave();
+
+    let result = http_get(srv.addr, "/state", T)?;
+    assert_eq!(result.status, 200);
+    assert_eq!(result.body, b"3:finalized", "{}", diagnostics(&srv));
+    Ok(())
 }
 
 #[test]
@@ -599,7 +623,7 @@ fn a_timed_worker_can_recycle_before_a_completed_body_is_read() -> std::io::Resu
 }
 
 /// A client reads nothing after the head. The write timeout closes the connection, and the cut body has no chunked terminator. max_requests = 1 is a quota of 2, so the app instance ends after the large unit.
-/// With 64 KiB pieces, the PHP thread waits on the full spill channel until the cut. With 12 pieces of 1 MiB, all pieces fit in the spill buffer, so the worker recycles without waiting for the stalled client while the IO shard cuts the connection at the write timeout.
+/// With 64 KiB pieces, the PHP thread waits on the full spill channel until the cut. With 12 pieces of 1 MiB, all pieces fit in the spill buffer, so the worker recycles without waiting for the stalled client while the server cuts the connection at the write timeout.
 #[test]
 fn the_write_timeout_cuts_a_stalled_client_before_the_app_instance_ends() {
     struct Case {
@@ -614,7 +638,7 @@ fn the_write_timeout_cuts_a_stalled_client_before_the_app_instance_ends() {
             waits_for_cut: true,
         },
         Case {
-            name: "12 pieces of 1 MiB: the spill buffer accepts the chunks and the IO shard cuts the stalled client",
+            name: "12 pieces of 1 MiB: the spill buffer accepts the chunks and the server cuts the stalled client",
             probe: "stall",
             waits_for_cut: false,
         },
@@ -736,4 +760,562 @@ fn the_keepalive_timeout_ends_a_stalled_body_and_an_idle_connection() {
             case.name
         );
     }
+}
+
+fn acknowledge_flush(srv: &Server) {
+    std::fs::write(srv.dir.join("http/client-read"), b"").expect("release PHP");
+}
+
+fn has_field(fields: &[(String, String)], name: &str, value: &str) -> bool {
+    fields.iter().any(|(k, v)| k == name && v == value)
+}
+
+fn assert_chunked_incremental(
+    srv: &Server,
+    c: &mut Conn,
+    probe: &str,
+    first: &[u8],
+    second: &[u8],
+) {
+    c.send(
+        format!("GET /?probe={probe} HTTP/1.1\r\nHost: e2e\r\nConnection: close\r\n\r\n")
+            .as_bytes(),
+    )
+    .expect("send");
+    let Head { status, fields } = c.read_head(T).expect("head");
+    assert_eq!(status, 200, "{probe}");
+    assert!(
+        has_field(&fields, "transfer-encoding", "chunked"),
+        "{probe}: expected chunked framing, got {fields:?}"
+    );
+    c.read_body_until(first, T).expect("first chunk");
+    acknowledge_flush(srv);
+    c.read_body_until(second, T).expect("second chunk");
+    let rest = c.read_remaining(T).expect("terminator");
+    assert!(
+        rest.ends_with(b"0\r\n\r\n"),
+        "{probe}: chunked terminator expected"
+    );
+}
+
+/// The client can read the head and the first body bytes while PHP still runs.
+#[test]
+fn sapi_flush_streams_head_and_chunks_incrementally() {
+    let srv = Spawn::http(Mode::Worker, fixture_path("lifecycle/flush-stream.php")).spawn();
+
+    let mut c = Conn::open(srv.addr, T).expect("connect");
+    c.send(b"GET /?probe=sse HTTP/1.1\r\nHost: e2e\r\n\r\n")
+        .expect("send");
+    let Head { status, fields } = c.read_head(T).expect("flushed head");
+    assert_eq!(status, 200);
+    acknowledge_flush(&srv);
+    assert!(
+        has_field(&fields, "transfer-encoding", "chunked"),
+        "expected chunked framing, got {fields:?}"
+    );
+    c.read_body_until(b"data: one\n\n", T)
+        .expect("first SSE event");
+    acknowledge_flush(&srv);
+    c.read_body_until(b"data: two\n\n", T)
+        .expect("second SSE event");
+    c.read_body_until(b"0\r\n\r\n", T)
+        .expect("chunked terminator");
+
+    // Keep-alive reuse after a streamed response.
+    assert_chunked_incremental(&srv, &mut c, "echo-then-flush", b"part1:", b"part2");
+    let mut c = Conn::open(srv.addr, T).expect("connect");
+    assert_chunked_incremental(&srv, &mut c, "shutdown-flush", b"last event", b"done");
+}
+
+/// `\flush()` locks headers, runs `header_register_callback()`, and streams with `ob_implicit_flush()` and `ob_flush()`.
+#[test]
+fn sapi_flush_locks_headers_callbacks_and_ob_modes() {
+    struct ObCase {
+        probe: &'static str,
+        first: &'static [u8],
+        second: &'static [u8],
+    }
+    const OB_CASES: &[ObCase] = &[
+        ObCase {
+            probe: "implicit-flush",
+            first: b"first:",
+            second: b"second",
+        },
+        ObCase {
+            probe: "ob-flush",
+            first: b"buffered:",
+            second: b"after",
+        },
+    ];
+
+    let srv = Spawn::http(Mode::Worker, fixture_path("lifecycle/flush-stream.php")).spawn();
+
+    let resp = drain_resp(submit(srv.addr, req("/?probe=headers-sent")).expect("submit"));
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.header("x-early").as_deref(), Some("yes"));
+    assert_eq!(resp.header("x-late"), None);
+    assert_eq!(resp.body_string(), "sent=1");
+    assert!(!resp.truncated);
+
+    let resp = drain_resp(submit(srv.addr, req("/?probe=header-callback")).expect("submit"));
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.header("x-from-callback").as_deref(), Some("ok"));
+    assert_eq!(resp.body_string(), "body");
+    assert!(!resp.truncated);
+
+    let resp = drain_resp(submit(srv.addr, req("/?probe=header-callback-throw")).expect("submit"));
+    assert_eq!(
+        resp.status(),
+        500,
+        "throwing header callback must yield 500"
+    );
+    assert_eq!(resp.body_string(), "");
+
+    let resp = drain_resp(submit(srv.addr, req("/?probe=header-callback-caught")).expect("submit"));
+    assert_eq!(resp.status(), 503);
+    assert_eq!(resp.body_string(), "replacement");
+
+    let resp =
+        drain_resp(submit(srv.addr, req("/?probe=header-callback-reentrant")).expect("submit"));
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.body_string(), "cb:sent=1");
+    assert!(!resp.truncated);
+
+    // Teardown flush of an open output buffer with ob_implicit_flush(true) stays buffered with Content-Length.
+    let resp =
+        drain_resp(submit(srv.addr, req("/?probe=implicit-flush-ob-clean")).expect("submit"));
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.content_length, Some(8));
+    assert_eq!(resp.body_string(), "buffered");
+    assert!(!resp.truncated);
+
+    for case in OB_CASES {
+        let mut c = Conn::open(srv.addr, T).expect("connect");
+        assert_chunked_incremental(&srv, &mut c, case.probe, case.first, case.second);
+    }
+
+    let probe = drain_resp(submit(srv.addr, req("/")).expect("probe"));
+    assert_eq!(probe.status(), 200);
+    assert!(probe.body_string().contains("aborted=0"));
+}
+
+/// Explicit `header('Content-Length: N')` frames streamed output and enforces length bounds.
+#[test]
+fn sapi_flush_honors_and_enforces_declared_content_length() {
+    struct FixedClCase {
+        probe: &'static str,
+        want_cl: &'static str,
+        want_body: &'static [u8],
+    }
+    const FIXED_CASES: &[FixedClCase] = &[
+        FixedClCase {
+            probe: "cl-overrun",
+            want_cl: "5",
+            want_body: b"01234",
+        },
+        FixedClCase {
+            probe: "cl-overrun-initial",
+            want_cl: "5",
+            want_body: b"01234",
+        },
+        FixedClCase {
+            probe: "cl-zero",
+            want_cl: "0",
+            want_body: b"",
+        },
+    ];
+    const FALLBACK_PROBES: &[&str] = &["cl-conflict", "cl-invalid"];
+
+    let srv = Spawn::http(Mode::Worker, fixture_path("lifecycle/flush-stream.php")).spawn();
+
+    // Exact Content-Length streams first 5 bytes immediately and preserves keep-alive.
+    let mut c = Conn::open(srv.addr, T).expect("connect");
+    c.send(b"GET /?probe=cl-exact HTTP/1.1\r\nHost: e2e\r\n\r\n")
+        .expect("send");
+    let Head { status, fields } = c.read_head(T).expect("head");
+    assert_eq!(status, 200);
+    assert!(
+        has_field(&fields, "content-length", "10"),
+        "expected content-length: 10, got {fields:?}"
+    );
+    assert!(
+        !fields.iter().any(|(k, _)| k == "transfer-encoding"),
+        "{fields:?}"
+    );
+    assert_eq!(c.read_n(5, T).expect("first 5 bytes"), b"01234");
+    acknowledge_flush(&srv);
+    assert_eq!(c.read_n(5, T).expect("last 5 bytes"), b"56789");
+
+    // Overrun and zero Content-Length keep the same keep-alive connection valid.
+    for case in FIXED_CASES {
+        c.send(format!("GET /?probe={} HTTP/1.1\r\nHost: e2e\r\n\r\n", case.probe).as_bytes())
+            .expect("send");
+        let Head { status, fields } = c.read_head(T).expect("head");
+        assert_eq!(status, 200, "{}", case.probe);
+        assert!(
+            has_field(&fields, "content-length", case.want_cl),
+            "{}: {fields:?}",
+            case.probe
+        );
+        if !case.want_body.is_empty() {
+            assert_eq!(
+                c.read_n(case.want_body.len(), T).expect("exact body"),
+                case.want_body,
+                "{}",
+                case.probe
+            );
+        }
+    }
+    c.send(b"GET / HTTP/1.1\r\nHost: e2e\r\nConnection: close\r\n\r\n")
+        .expect("reuse after a zero length");
+    let next = c.read_remaining(T).expect("next response");
+    assert!(next.starts_with(b"HTTP/1.1 200 "), "{next:?}");
+
+    // Error messages and shutdown output cannot complete a partial download.
+    for probe in ["cl-underrun", "cl-shutdown-error", "cl-fatal"] {
+        let resp = drain_resp(submit(srv.addr, req(&format!("/?probe={probe}"))).expect("submit"));
+        assert_eq!(resp.status(), 200, "{probe}");
+        assert_eq!(resp.content_length, Some(10), "{probe}");
+        assert_eq!(resp.body_string(), "0123", "{probe}");
+        assert!(resp.truncated, "{probe}");
+    }
+
+    // Conflicting duplicates and invalid Content-Length fall back to chunked framing.
+    for probe in FALLBACK_PROBES {
+        let resp = drain_resp(submit(srv.addr, req(&format!("/?probe={probe}"))).expect("submit"));
+        assert_eq!(resp.status(), 200, "{probe}");
+        assert_eq!(resp.content_length, None, "{probe}");
+        assert_eq!(resp.body_string(), "012345", "{probe}");
+        assert!(!resp.truncated, "{probe}");
+    }
+}
+
+/// Flushed streaming transfers bodies larger than PHP `memory_limit` with bounded memory.
+#[test]
+fn sapi_flush_streams_multi_mib_under_low_memory_limit() {
+    let srv = Spawn::http(Mode::Worker, fixture_path("lifecycle/flush-stream.php"))
+        .php_ini("memory_limit = 8M")
+        .spawn();
+    let resp = drain_resp(submit(srv.addr, req("/?probe=large-chunks")).expect("submit"));
+    assert_eq!(resp.status(), 200, "{}", diagnostics(&srv));
+    assert_eq!(resp.content_length, None);
+    assert!(!resp.truncated);
+    assert_eq!(resp.body.len(), 20 * 1024 * 1024);
+    assert!(resp.body.iter().all(|&b| b == b'a'));
+
+    let next = drain_resp(submit(srv.addr, req("/")).expect("next"));
+    assert_eq!(next.status(), 200);
+}
+
+/// Errors after `\flush()` break the connection without a chunked terminator, while `rapira_finish_request()` closes the stream cleanly.
+#[test]
+fn sapi_flush_errors_and_finish_request() {
+    struct ErrorCase {
+        probe: &'static str,
+        want_body: &'static str,
+    }
+    const ERROR_CASES: &[ErrorCase] = &[
+        ErrorCase {
+            probe: "throw-after-flush",
+            want_body: "before",
+        },
+        ErrorCase {
+            probe: "throw-after-head-flush",
+            want_body: "",
+        },
+        ErrorCase {
+            probe: "fatal-after-flush",
+            want_body: "before",
+        },
+        ErrorCase {
+            probe: "shutdown-throw-after-flush",
+            want_body: "before",
+        },
+        ErrorCase {
+            probe: "throw-after-flush-ob",
+            want_body: "before",
+        },
+    ];
+
+    let mut srv = Spawn::http(Mode::Worker, fixture_path("lifecycle/flush-stream.php"))
+        .json_log()
+        .spawn();
+
+    for case in ERROR_CASES {
+        let resp =
+            drain_resp(submit(srv.addr, req(&format!("/?probe={}", case.probe))).expect("submit"));
+        assert_eq!(resp.status(), 200, "{}", case.probe);
+        assert_eq!(resp.content_length, None, "{}", case.probe);
+        assert_eq!(resp.body_string(), case.want_body, "{}", case.probe);
+        assert!(
+            resp.truncated,
+            "{}: error after flush must abort stream",
+            case.probe
+        );
+    }
+
+    let resp = drain_resp(submit(srv.addr, req("/?probe=finish-after-flush")).expect("submit"));
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.content_length, None);
+    assert_eq!(resp.body_string(), "one,two");
+    assert!(!resp.truncated);
+
+    let next = drain_resp(submit(srv.addr, req("/")).expect("next"));
+    assert_eq!(next.status(), 200);
+    srv.stop();
+
+    assert_eq!(
+        server_log::app_contexts(&srv.log_file(), "post-finish-after-flush").len(),
+        1,
+        "script must continue after rapira_finish_request() following flush()"
+    );
+}
+
+/// Client disconnect after `\flush()` stops execution unless `ignore_user_abort(true)` is set, and resets `connection_aborted()` for the next request.
+#[test]
+fn sapi_flush_handles_client_disconnect() {
+    for ignore in [false, true] {
+        let mut srv = Spawn::http(Mode::Worker, fixture_path("lifecycle/flush-stream.php"))
+            .json_log()
+            .spawn();
+
+        let mut c = Conn::open(srv.addr, T).expect("connect");
+        c.send(
+            format!(
+                "GET /?probe=disconnect&ignore={} HTTP/1.1\r\nHost: e2e\r\n\r\n",
+                u8::from(ignore)
+            )
+            .as_bytes(),
+        )
+        .expect("send");
+        assert_eq!(c.read_head(T).expect("head").status, 200);
+        c.read_body_until(b"ready\n", T).expect("initial chunk");
+        c.leave();
+        acknowledge_flush(&srv);
+
+        if ignore {
+            server_log::wait_app_record(&srv.log_file(), "survived");
+        }
+        let next = drain_resp(submit(srv.addr, req("/")).expect("probe"));
+        assert_eq!(next.status(), 200, "ignore={ignore}");
+        assert_eq!(
+            next.body_string(),
+            "ok count=2 aborted=0",
+            "ignore={ignore}"
+        );
+        srv.stop();
+
+        let survived = server_log::app_contexts(&srv.log_file(), "survived");
+        if ignore {
+            assert_eq!(survived.len(), 1, "ignore=true");
+            let ctx: serde_json::Value = serde_json::from_str(&survived[0]).expect("survived json");
+            assert_eq!(
+                ctx["aborted"], 1,
+                "ignore=true: connection_aborted() must report 1"
+            );
+        } else {
+            assert!(
+                survived.is_empty(),
+                "ignore=false: handler must stop on disconnect (got {survived:?})"
+            );
+        }
+    }
+}
+
+/// `\flush()` preserves bodiless framing (`HEAD`, `204`, `304`), HTTP/1.0 close-delimited streaming, and incremental `gzip`/`zstd` compression.
+#[test]
+fn sapi_flush_bodiless_http10_and_compression() {
+    struct BodilessCase {
+        name: &'static str,
+        request: &'static [u8],
+        want_status: u16,
+        want_cl: Option<&'static str>,
+    }
+    const BODILESS_CASES: &[BodilessCase] = &[
+        BodilessCase {
+            name: "head-flush",
+            request: b"HEAD /?probe=head-flush HTTP/1.1\r\nHost: e2e\r\nConnection: close\r\n\r\n",
+            want_status: 200,
+            want_cl: Some("11"),
+        },
+        BodilessCase {
+            name: "status-204",
+            request: b"GET /?probe=status-204 HTTP/1.1\r\nHost: e2e\r\nConnection: close\r\n\r\n",
+            want_status: 204,
+            want_cl: None,
+        },
+        BodilessCase {
+            name: "status-304",
+            request: b"GET /?probe=status-304 HTTP/1.1\r\nHost: e2e\r\nConnection: close\r\n\r\n",
+            want_status: 304,
+            want_cl: None,
+        },
+    ];
+    const ENCODINGS: &[&str] = &["gzip", "zstd"];
+
+    let srv = Spawn::http(Mode::Worker, fixture_path("lifecycle/flush-stream.php"))
+        .http_extra("middleware = [\"compress\"]\n[http.compress]\nmin_size = 64")
+        .spawn();
+
+    // HEAD, 204, and 304 flush immediately without chunked framing or a body.
+    for case in BODILESS_CASES {
+        let mut c = Conn::open(srv.addr, T).expect("connect");
+        c.send(case.request).expect("send");
+        let Head { status, fields } = c.read_head(T).expect("head");
+        assert_eq!(status, case.want_status, "{}", case.name);
+        acknowledge_flush(&srv);
+        assert!(
+            !fields.iter().any(|(k, _)| k == "transfer-encoding"),
+            "{}: {fields:?}",
+            case.name
+        );
+        assert_eq!(
+            fields
+                .iter()
+                .find(|(k, _)| k == "content-length")
+                .map(|(_, v)| v.as_str()),
+            case.want_cl,
+            "{}: {fields:?}",
+            case.name
+        );
+        assert!(c.read_remaining(T).expect("empty body").is_empty());
+    }
+
+    // HTTP/1.0 streams incrementally without Transfer-Encoding: chunked.
+    let mut c = Conn::open(srv.addr, T).expect("connect");
+    c.send(b"GET /?probe=echo-then-flush HTTP/1.0\r\n\r\n")
+        .expect("send");
+    let Head { status, fields } = c.read_head(T).expect("head");
+    assert_eq!(status, 200);
+    assert!(
+        !fields.iter().any(|(k, _)| k == "transfer-encoding"),
+        "HTTP/1.0 must not use chunked: {fields:?}"
+    );
+    c.read_body_until(b"part1:", T)
+        .expect("first HTTP/1.0 chunk");
+    acknowledge_flush(&srv);
+    assert_eq!(c.read_remaining(T).expect("rest"), b"part2");
+
+    // Compression middleware sync-flushes streamed gzip and zstd chunks immediately.
+    let first = "hello world ".repeat(200);
+    let expected = format!("{first}{}", "second chunk ".repeat(200));
+    for encoding in ENCODINGS {
+        let mut r = req("/?probe=compress");
+        r.headers_mut()
+            .insert(ACCEPT_ENCODING, HeaderValue::from_static(encoding));
+        let mut rx = submit(srv.addr, r).expect("submit");
+        let mut resp = Resp::default();
+        let mut prefix = vec![0; first.len()];
+        poll(T, || {
+            while let Ok(frame) = rx.try_recv() {
+                assert!(
+                    !resp.fold(frame),
+                    "{encoding} ended before the first message"
+                );
+                let bytes = resp.body.as_slice();
+                let result = if *encoding == "gzip" {
+                    flate2::read::GzDecoder::new(bytes).read_exact(&mut prefix)
+                } else {
+                    zstd::stream::read::Decoder::new(bytes)
+                        .expect("zstd decoder")
+                        .read_exact(&mut prefix)
+                };
+                if result.is_ok() {
+                    return Some(());
+                }
+            }
+            None
+        })
+        .unwrap_or_else(|| panic!("{encoding} did not flush the first message"));
+        assert_eq!(prefix, first.as_bytes(), "{encoding}");
+        acknowledge_flush(&srv);
+        while let Some(frame) = rx.blocking_recv() {
+            if resp.fold(frame) {
+                break;
+            }
+        }
+        assert_eq!(resp.status(), 200, "{encoding}");
+        assert_eq!(
+            resp.header("content-encoding").as_deref(),
+            Some(*encoding),
+            "{encoding}"
+        );
+
+        assert!(!resp.truncated, "{encoding}");
+        let decoded = if *encoding == "gzip" {
+            let mut out = Vec::new();
+            flate2::read::GzDecoder::new(resp.body.as_slice())
+                .read_to_end(&mut out)
+                .expect("valid gzip");
+            out
+        } else {
+            zstd::stream::decode_all(resp.body.as_slice()).expect("valid zstd")
+        };
+        assert_eq!(decoded, expected.as_bytes(), "{encoding}");
+    }
+}
+
+/// A stalled client reading nothing after the head is cut by `write_timeout_secs`, unblocking the PHP worker.
+#[test]
+fn sapi_flush_write_timeout_cuts_stalled_client() {
+    let srv = Spawn::http(Mode::Worker, fixture_path("lifecycle/flush-stream.php"))
+        .http_extra("write_timeout_secs = 2")
+        .rust_log("info,http=debug")
+        .json_log()
+        .spawn();
+
+    let mut c = Conn::open(srv.addr, T).expect("connect");
+    c.send(b"GET /?probe=stall-write HTTP/1.1\r\nHost: e2e\r\n\r\n")
+        .expect("send");
+    assert_eq!(c.read_head(T).expect("head").status, 200);
+    assert!(
+        wait_log_contains(&srv, "response write timed out", T),
+        "write timeout must close the stalled connection\n{}",
+        diagnostics(&srv)
+    );
+    let rest = c
+        .read_remaining(Duration::from_secs(30))
+        .expect("connection closed");
+    assert!(
+        !rest.ends_with(b"0\r\n\r\n"),
+        "cut body must not end with chunked terminator"
+    );
+
+    let next = drain_resp(submit(srv.addr, req("/")).expect("next"));
+    assert_eq!(next.status(), 200, "{}", diagnostics(&srv));
+}
+
+/// Watchdog timeout wakes a parked flushed write even under `ignore_user_abort(true)`, aborts the stream, and raises a PHP timeout fatal.
+#[test]
+fn sapi_flush_watchdog_interrupts_parked_write() {
+    let srv = Spawn::http(Mode::Worker, fixture_path("lifecycle/flush-stream.php"))
+        .http_pool("request_terminate_timeout_secs = 2")
+        .http_extra("write_timeout_secs = 15")
+        .json_log()
+        .spawn();
+
+    let mut c = Conn::open(srv.addr, T).expect("connect");
+    c.send(b"GET /?probe=watchdog-park HTTP/1.1\r\nHost: e2e\r\nConnection: close\r\n\r\n")
+        .expect("send");
+    assert_eq!(c.read_head(T).expect("head").status, 200);
+    assert!(
+        wait_log_contains(&srv, "request_terminate_timeout_secs exceeded", T),
+        "watchdog must interrupt parked write\n{}",
+        diagnostics(&srv)
+    );
+    let rest = c
+        .read_remaining(Duration::from_secs(30))
+        .expect("stream aborted");
+    assert!(
+        !rest.ends_with(b"0\r\n\r\n"),
+        "watchdog-aborted stream must not emit chunked terminator"
+    );
+    assert!(
+        wait_log_contains(&srv, "Maximum execution time", T),
+        "PHP must report a timeout with ignore_user_abort enabled\n{}",
+        diagnostics(&srv)
+    );
+
+    let next = drain_resp(submit(srv.addr, req("/")).expect("next"));
+    assert_eq!(next.status(), 200, "{}", diagnostics(&srv));
 }

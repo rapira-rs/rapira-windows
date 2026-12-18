@@ -16,6 +16,7 @@ zend_class_entry *rapira_ce_work_discarded_exception;
 zend_class_entry *rapira_ce_no_dispatcher_error;
 zend_class_entry *rapira_ce_not_in_worker_mode_error;
 zend_class_entry *rapira_ce_already_finalized_error;
+zend_class_entry *rapira_ce_no_client_error;
 
 zend_class_entry *rapira_ce_inet_address;
 zend_class_entry *rapira_ce_unix_address;
@@ -36,8 +37,8 @@ static void rapira_unit_free(zend_object *std) {
     zend_object_std_dtor(std);
 }
 
-void (*const *rapira_plugin_registers)(void);
-size_t rapira_plugin_register_count;
+const rapira_plugin_hooks *rapira_plugins;
+size_t rapira_plugin_count;
 
 // Build objects whose handlers set .offset. zend_object_alloc zeroes the C prefix (Zend/zend_objects_API.h).
 zend_object *rapira_object_create(zend_class_entry *ce) {
@@ -134,12 +135,18 @@ void rapira_register_classes(void) {
     rapira_ce_already_finalized_error =
         register_class_Rapira_Exception_AlreadyFinalizedError(
             zend_ce_error, rapira_ce_throwable);
+    rapira_ce_no_client_error = register_class_Rapira_Exception_NoClientError(
+        zend_ce_error, rapira_ce_throwable);
 
     rapira_ce_log_level = register_class_Rapira_LogLevel();
     rapira_ce_mode = register_class_Rapira_Mode();
     rapira_ce_work = register_class_Rapira_Work();
     rapira_ce_dispatcher_info = register_class_Rapira_DispatcherInfo();
     rapira_ce_dispatcher = register_class_Rapira_Dispatcher();
+    rapira_ce_future = register_class_Rapira_Future();
+    rapira_ce_internal_future =
+        register_class_Rapira_Internal_Future(rapira_ce_future);
+    rapira_register_future_classes();
 
     rapira_ce_inet_address = register_class_Rapira_InetAddress();
     rapira_ce_unix_address = register_class_Rapira_UnixAddress();
@@ -181,8 +188,10 @@ PHP_MINIT_FUNCTION(rapira) {
     rapira_vfs_minit();
 #endif
     rapira_register_classes();
-    for (size_t i = 0; i < rapira_plugin_register_count; i++) {
-        rapira_plugin_registers[i]();
+    for (size_t i = 0; i < rapira_plugin_count; i++) {
+        if (rapira_plugins[i].register_classes != NULL) {
+            rapira_plugins[i].register_classes();
+        }
     }
     return SUCCESS;
 }
@@ -235,18 +244,31 @@ PHP_RSHUTDOWN_FUNCTION(rapira) {
         zend_end_try();
     }
 #endif
-    // php_header runs header callbacks; bailout leaves RSHUTDOWN to seal the response later.
+    // php_header runs the header callback of the app. From php-8.4.28 and
+    // php-8.5.13, a bailout that leaves an RSHUTDOWN ends the process:
     // https://github.com/php/php-src/security/advisories/GHSA-g3vh-838c-65v7
-    zend_try { php_header(); }
-    zend_catch {
-        if (CG(unclean_shutdown)) {
-            rapira_reclaim_leaked_fibers();
+    // An output handler bailout leaves OG(running) set until
+    // php_output_deactivate. Skip php_header so it cannot commit a 200 head.
+    if (OG(running) != NULL) {
+        rapira_rs_finish_response(true);
+    } else {
+        zend_try { php_header(); }
+        zend_catch {
+            rapira_rs_finish_response(true);
+            if (CG(unclean_shutdown)) {
+                rapira_reclaim_leaked_fibers();
+            }
+            return FAILURE;
         }
-        return FAILURE;
+        zend_end_try();
+        rapira_rs_finish_response(false);
     }
-    zend_end_try();
-    rapira_rs_finish_response();
     rapira_dispatcher_release();
+    for (size_t i = 0; i < rapira_plugin_count; i++) {
+        if (rapira_plugins[i].rshutdown != NULL) {
+            rapira_plugins[i].rshutdown();
+        }
+    }
     if (CG(unclean_shutdown)) {
         rapira_reclaim_leaked_fibers();
     }

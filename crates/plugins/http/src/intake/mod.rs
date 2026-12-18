@@ -3,18 +3,19 @@
 #[cfg(test)]
 mod tests;
 
-use std::borrow::Cow;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use http::header::{CONTENT_LENGTH, CONTENT_TYPE, HOST, HeaderName};
-use http::{Extensions, HeaderMap, Method, Request as HttpRequest, StatusCode, Uri, Version};
-use http_body::Body;
+use http::header::{CONTENT_LENGTH, CONTENT_TYPE, HOST};
+use http::{Extensions, HeaderMap, Request as HttpRequest, StatusCode, Version};
+use http_body::{Body, Frame};
 use http_body_util::BodyExt;
-use rapira_http_middleware::{MiddlewareChain, Peer, RequestCtx, ShortResponse};
+use hyper::body::Incoming;
+use rapira_http_middleware::{MiddlewareChain, Peer, RequestCtx, ShortCircuit};
 use rapira_sapi::Request;
 use rapira_sapi::types::{Authority, Chunks, RequestUri};
 
@@ -25,65 +26,49 @@ const COALESCE_MAX: usize = 16 << 10;
 
 /// Validated request head metadata produced once before middleware or body reads.
 #[derive(Debug)]
-pub(crate) struct AdmittedHead {
+struct AdmittedHead {
     pub authority: Authority,
     pub content_length: Option<u64>,
 }
 
-/// Limits applied by `prepare` during head admission and body reading.
+/// Limits for head admission and body reads.
 pub(crate) struct IntakeLimits<'a> {
     pub superglobals: bool,
     pub max_body_size: usize,
     pub body_timeout: Duration,
-    pub uploads: Option<&'a multipart::Limits>,
+    pub uploads: Option<&'a Arc<multipart::Uploads>>,
 }
 
 /// Result of synchronous head admission: either ready immediately on the empty-body fast path, or pending async work.
-pub(crate) enum Admit<B> {
-    Ready(Request),
-    Pending(PendingIntake<B>),
+pub(crate) enum Admit {
+    Ready(Dispatch),
+    Pending(PendingIntake),
 }
 
 /// Request waiting on Phase-1 middleware or non-empty body reads.
-pub(crate) struct PendingIntake<B> {
-    parts: http::request::Parts,
-    body: B,
+pub(crate) struct PendingIntake {
+    ctx: RequestCtx,
+    body: Incoming,
     admitted: AdmittedHead,
-    peer: Peer,
 }
 
 /// Result of completing asynchronous intake before SAPI submission.
 // Returned by value and immediately consumed; boxing `Request` adds a per-POST allocation.
 #[expect(clippy::large_enum_variant)]
 pub(crate) enum Prepared {
-    Short {
-        outer_depth: usize,
-        short: ShortResponse,
-        extensions: Extensions,
-    },
-    Dispatch {
-        request: Request,
-        multipart: Option<Box<MultipartBody>>,
-        /// Bytes counted toward the SAPI pool body budget (excludes spooled upload files).
-        budget_bytes: usize,
-        extensions: Extensions,
-    },
+    Short(ShortCircuit),
+    Dispatch(Dispatch),
 }
 
-/// Parses a non-empty ASCII decimal `Content-Length` without signs or overflow.
-pub(crate) fn parse_content_length(raw: &[u8]) -> Option<u64> {
-    if raw.is_empty() {
-        return None;
-    }
-    let mut val: u64 = 0;
-    for &b in raw {
-        if !b.is_ascii_digit() {
-            return None;
-        }
-        val = val.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
-    }
-    Some(val)
+pub(crate) struct Dispatch {
+    pub request: Request,
+    pub(crate) multipart: Option<Box<MultipartBody>>,
+    /// The pool counts only bytes that stay in memory.
+    pub(crate) budget_bytes: usize,
+    pub(crate) extensions: Extensions,
 }
+
+pub(crate) use rapira_sapi::types::parse_content_length;
 
 /// True when `name` contains only ASCII letters, digits, and `-`, so `HTTP_*` CGI mangling cannot alias another header.
 #[inline]
@@ -92,22 +77,28 @@ fn is_safe_field_name(name: &str) -> bool {
 }
 
 /// Drops request headers whose names could alias a CGI `HTTP_*` variable.
-pub(crate) fn drop_unsafe_field_names(headers: &mut HeaderMap) {
-    if headers.keys().all(|k| is_safe_field_name(k.as_str())) {
+fn drop_unsafe_field_names(headers: &mut HeaderMap) {
+    if headers.keys().all(|name| is_safe_field_name(name.as_str())) {
         return;
     }
-    let bad: Vec<HeaderName> = headers
-        .keys()
-        .filter(|k| !is_safe_field_name(k.as_str()))
-        .cloned()
-        .collect();
-    for key in bad {
-        headers.remove(&key);
-    }
+
+    // Removal can move the last field into an earlier position in $_SERVER.
+    // https://docs.rs/http/1.6.0/src/http/header/map.rs.html#1760-1766
+    let fields = std::mem::take(headers);
+    headers.reserve(fields.keys_len() - 1);
+    let mut keep = false;
+    headers.extend(fields.into_iter().filter(|(name, _)| {
+        // A repeated value has no name. It belongs to the preceding field.
+        // https://docs.rs/http/1.6.0/src/http/header/map.rs.html#2151-2153
+        if let Some(name) = name {
+            keep = is_safe_field_name(name.as_str());
+        }
+        keep
+    }));
 }
 
 /// Validates Host and Content-Length before middleware or body reads, and extracts authority and declared length.
-pub(crate) fn check_request(
+fn check_request(
     parts: &mut http::request::Parts,
     superglobals: bool,
     max_body_size: usize,
@@ -121,10 +112,7 @@ pub(crate) fn check_request(
     let uri_authority = parts.uri.authority().map(|a| a.as_str().as_bytes());
 
     let authority = match host_bytes {
-        Some(b"") if parts.version == Version::HTTP_11 => {
-            return Err(StatusCode::BAD_REQUEST);
-        }
-        None if parts.version == Version::HTTP_11 => {
+        Some(b"") | None if parts.version == Version::HTTP_11 => {
             return Err(StatusCode::BAD_REQUEST);
         }
         Some(b) if !b.is_empty() => Authority::HostHeader,
@@ -154,35 +142,13 @@ pub(crate) fn check_request(
     })
 }
 
-fn method_cow(m: &Method) -> Cow<'static, str> {
-    match *m {
-        Method::GET => Cow::Borrowed("GET"),
-        Method::POST => Cow::Borrowed("POST"),
-        Method::PUT => Cow::Borrowed("PUT"),
-        Method::DELETE => Cow::Borrowed("DELETE"),
-        Method::HEAD => Cow::Borrowed("HEAD"),
-        Method::OPTIONS => Cow::Borrowed("OPTIONS"),
-        Method::PATCH => Cow::Borrowed("PATCH"),
-        Method::CONNECT => Cow::Borrowed("CONNECT"),
-        Method::TRACE => Cow::Borrowed("TRACE"),
-        _ => Cow::Owned(m.as_str().to_owned()),
-    }
-}
-
-/// Builds the SAPI `Request` from the parsed HTTP head, raw body chunks, and peer metadata.
-pub(crate) fn build_request(
-    method: Method,
-    uri: Uri,
-    version: Version,
-    headers: HeaderMap,
-    authority: Authority,
-    body: Chunks,
-    peer: Peer,
-) -> Request {
-    let protocol = match version {
+/// Prepare the request for PHP and keep the extensions for the response hooks.
+fn build_request(ctx: RequestCtx, authority: Authority, body: ReadBody) -> Dispatch {
+    let protocol = match ctx.version {
         Version::HTTP_10 => "HTTP/1.0",
         _ => "HTTP/1.1",
     };
+    let uri = ctx.uri;
     let target = uri.authority().map(|_| uri.to_string().into_bytes());
     let req_uri = match uri.path_and_query() {
         None => RequestUri::Static("/"),
@@ -194,19 +160,25 @@ pub(crate) fn build_request(
             _ => RequestUri::Owned(pq.to_string()),
         },
     };
-    Request {
-        method: method_cow(&method),
+    let request = Request {
+        method: ctx.method,
         uri: req_uri,
         // For the origin and asterisk forms the target equals uri, which PHP uses when this is None.
         target,
         authority,
-        https: peer.https,
+        https: ctx.peer.https,
         protocol,
-        remote: peer.remote,
-        server: peer.server,
-        received_at: peer.received_at,
-        body,
-        headers,
+        remote: ctx.peer.remote,
+        server: ctx.peer.server,
+        received_at: ctx.peer.received_at,
+        body: body.chunks,
+        headers: ctx.headers,
+    };
+    Dispatch {
+        request,
+        multipart: body.multipart,
+        budget_bytes: body.budget_bytes,
+        extensions: ctx.extensions,
     }
 }
 
@@ -257,6 +229,11 @@ impl Drop for ParserGuard {
     }
 }
 
+enum MultipartStep {
+    More(Box<multipart::Parser>),
+    Done(Box<MultipartBody>),
+}
+
 enum BodyMode<'a> {
     Raw {
         /// Holds the first frame inline without allocating `Vec` or `BytesMut` for single-frame bodies.
@@ -265,21 +242,18 @@ enum BodyMode<'a> {
         small: BytesMut,
     },
     /// Opened lazily on the first non-empty body byte so an empty POST reaches PHP raw.
-    /// Runs `multipart::Parser` on the blocking thread pool so file spooling and error-path unlinks never block the IO shard.
+    /// Runs `multipart::Parser` on the blocking thread pool so file spooling and error-path unlinks run outside the IO task.
     Multipart {
         content_type: &'a [u8],
-        limits: &'a multipart::Limits,
+        uploads: &'a Arc<multipart::Uploads>,
         size_hint: Option<usize>,
-        parser: Option<ParserGuard>,
+        parser: ParserGuard,
     },
 }
 
 /// Returns the `Content-Type` bytes for a single multipart upload header, rejecting repeated multipart `Content-Type` headers.
-fn multipart_content_type<'a>(
-    headers: &'a HeaderMap,
-    uploads: Option<&multipart::Limits>,
-) -> Result<Option<&'a [u8]>, StatusCode> {
-    if uploads.is_none() {
+fn multipart_content_type(headers: &HeaderMap, enabled: bool) -> Result<Option<&[u8]>, StatusCode> {
+    if !enabled {
         return Ok(None);
     }
     let mut cts = headers.get_all(CONTENT_TYPE).iter();
@@ -304,40 +278,70 @@ fn multipart_content_type<'a>(
     }
 }
 
+#[derive(Default)]
 struct ReadBody {
     chunks: Chunks,
     multipart: Option<Box<MultipartBody>>,
     budget_bytes: usize,
 }
 
-async fn read_request_body<B>(
-    mut body: B,
+impl ReadBody {
+    fn raw(chunks: Chunks) -> Self {
+        Self {
+            budget_bytes: chunks.len(),
+            chunks,
+            multipart: None,
+        }
+    }
+}
+
+fn finish_multipart(mp: Box<MultipartBody>, total: usize) -> ReadBody {
+    let spooled: usize = mp
+        .files
+        .iter()
+        .map(|f| usize::try_from(f.size).unwrap_or(usize::MAX))
+        .fold(0usize, usize::saturating_add);
+    let budget_bytes = total.saturating_sub(spooled);
+    ReadBody {
+        chunks: Chunks::default(),
+        multipart: Some(mp),
+        budget_bytes,
+    }
+}
+
+fn frame_data(
+    frame: Result<Frame<Bytes>, hyper::Error>,
+    total: &mut usize,
+    max_body_size: usize,
+) -> Result<Bytes, StatusCode> {
+    // PHP has no request trailer API.
+    let data = frame
+        .map_err(|_| StatusCode::BAD_REQUEST)?
+        .into_data()
+        .unwrap_or_default();
+    *total = total.saturating_add(data.len());
+    if *total > max_body_size {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    Ok(data)
+}
+
+async fn read_request_body(
+    mut body: Incoming,
     mut mode: BodyMode<'_>,
     max_body_size: usize,
     timeout: Duration,
-) -> Result<ReadBody, StatusCode>
-where
-    B: Body<Data = Bytes> + Unpin,
-{
+) -> Result<ReadBody, StatusCode> {
     let mut total: usize = 0;
     let mut sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
-    let mut done_multipart: Option<Box<MultipartBody>> = None;
 
     while let Some(frame_res) = match timeout_lazy(timeout, &mut sleep, body.frame()).await {
         Ok(next) => next,
         Err(()) => return Err(StatusCode::REQUEST_TIMEOUT),
     } {
-        let frame = frame_res.map_err(|_| StatusCode::BAD_REQUEST)?;
-        let Ok(data) = frame.into_data() else {
-            // Request trailers are ignored (PHP has no request trailer API).
-            continue;
-        };
+        let data = frame_data(frame_res, &mut total, max_body_size)?;
         if data.is_empty() {
             continue;
-        }
-        total = total.saturating_add(data.len());
-        if total > max_body_size {
-            return Err(StatusCode::PAYLOAD_TOO_LARGE);
         }
         match &mut mode {
             BodyMode::Raw {
@@ -379,69 +383,61 @@ where
             }
             BodyMode::Multipart {
                 content_type,
-                limits,
+                uploads,
                 size_hint,
                 parser,
-            } => match parser {
-                None => {
-                    let boundary = multipart::boundary(content_type)?;
-                    let limits = (*limits).clone();
-                    let hint = *size_hint;
-                    if body.is_end_stream() {
-                        let mp = tokio::task::spawn_blocking(move || {
-                            let mut parser = multipart::Parser::new(&boundary, limits, hint);
-                            parser.feed(&data)?;
-                            parser.finish().map(Box::new)
-                        })
-                        .await
-                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
-                        done_multipart = Some(mp);
+            } => {
+                // Stop at eight frames or when the batch reaches 128 KiB.
+                // Yield once for a pending frame before starting the write.
+                let mut last = body.is_end_stream();
+                let start = total - data.len();
+                let mut batch = Vec::new();
+                while !last && total - start < 128 << 10 && batch.len() < 7 {
+                    let next = tokio::select! {
+                        biased;
+                        frame = body.frame() => frame,
+                        _ = tokio::task::yield_now() => break,
+                    };
+                    let Some(frame) = next else {
+                        last = true;
                         break;
-                    }
-                    let next = tokio::task::spawn_blocking(move || {
-                        let mut parser = Box::new(multipart::Parser::new(&boundary, limits, hint));
-                        parser.feed(&data)?;
-                        Ok::<_, StatusCode>(parser)
-                    })
-                    .await
-                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
-                    *parser = Some(ParserGuard(Some(next)));
+                    };
+                    let part = frame_data(frame, &mut total, max_body_size);
+                    last = part.is_err() || body.is_end_stream();
+                    batch.push(part);
                 }
-                Some(guard) => {
-                    let mut next = guard.0.take().expect("streaming multipart parser present");
-                    if body.is_end_stream() {
-                        let mp = tokio::task::spawn_blocking(move || {
-                            next.feed(&data)?;
-                            next.finish().map(Box::new)
-                        })
-                        .await
-                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
-                        done_multipart = Some(mp);
-                        break;
+                let mut current = match parser.0.take() {
+                    Some(current) => current,
+                    None => Box::new(multipart::Parser::new(
+                        &multipart::boundary(content_type)?,
+                        Arc::clone(uploads),
+                        *size_hint,
+                    )),
+                };
+                let step = tokio::task::spawn_blocking(move || {
+                    current.feed_batch(&data, batch)?;
+                    if last {
+                        current
+                            .finish()
+                            .map(|body| MultipartStep::Done(Box::new(body)))
+                    } else {
+                        Ok(MultipartStep::More(current))
                     }
-                    let next = tokio::task::spawn_blocking(move || {
-                        next.feed(&data)?;
-                        Ok::<_, StatusCode>(next)
-                    })
-                    .await
-                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
-                    guard.0 = Some(next);
+                })
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
+                match step {
+                    MultipartStep::Done(body) => return Ok(finish_multipart(body, total)),
+                    MultipartStep::More(current) => parser.0 = Some(current),
                 }
-            },
+            }
         }
     }
 
     match mode {
         BodyMode::Raw {
             first: Some(one), ..
-        } => {
-            let budget_bytes = one.len();
-            Ok(ReadBody {
-                chunks: Chunks::single(one),
-                multipart: None,
-                budget_bytes,
-            })
-        }
+        } => Ok(ReadBody::raw(Chunks::single(one))),
         BodyMode::Raw {
             first: None,
             mut parts,
@@ -450,82 +446,48 @@ where
             if !small.is_empty() {
                 parts.push(small.split().freeze());
             }
-            let chunks = Chunks::new(parts);
-            let budget_bytes = chunks.len();
-            Ok(ReadBody {
-                chunks,
-                multipart: None,
-                budget_bytes,
-            })
+            Ok(ReadBody::raw(Chunks::new(parts)))
         }
-        BodyMode::Multipart { parser, .. } => {
-            let mp = match (done_multipart, parser) {
-                (Some(mp), _) => mp,
-                (None, Some(mut guard)) => {
-                    let parser = guard.0.take().expect("streaming multipart parser present");
-                    tokio::task::spawn_blocking(move || parser.finish().map(Box::new))
-                        .await
-                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??
-                }
-                (None, None) => {
-                    return Ok(ReadBody {
-                        chunks: Chunks::default(),
-                        multipart: None,
-                        budget_bytes: 0,
-                    });
-                }
+        BodyMode::Multipart { mut parser, .. } => {
+            let Some(parser) = parser.0.take() else {
+                return Ok(ReadBody::default());
             };
-            let spooled: usize = mp
-                .files
-                .iter()
-                .map(|f| usize::try_from(f.size).unwrap_or(usize::MAX))
-                .fold(0usize, usize::saturating_add);
-            let budget_bytes = total.saturating_sub(spooled);
-            Ok(ReadBody {
-                chunks: Chunks::default(),
-                multipart: Some(mp),
-                budget_bytes,
-            })
+            let mp = tokio::task::spawn_blocking(move || parser.finish().map(Box::new))
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
+            Ok(finish_multipart(mp, total))
         }
     }
 }
 
 /// Runs synchronous head admission; returns `Admit::Ready` immediately when no Phase-1 middleware or body read is needed.
-pub(crate) fn admit<B: Body>(
-    req: HttpRequest<B>,
+pub(crate) fn admit(
+    req: HttpRequest<Incoming>,
     peer: Peer,
     chain: &MiddlewareChain,
     limits: &IntakeLimits<'_>,
-) -> Result<Admit<B>, StatusCode> {
+) -> Result<Admit, StatusCode> {
     let (mut parts, body) = req.into_parts();
     let admitted = check_request(&mut parts, limits.superglobals, limits.max_body_size)?;
+    let ctx = RequestCtx::new(parts, peer);
 
     if !chain.has_request() && body.is_end_stream() {
-        multipart_content_type(&parts.headers, limits.uploads)?;
-        let request = build_request(
-            parts.method,
-            parts.uri,
-            parts.version,
-            parts.headers,
+        multipart_content_type(&ctx.headers, limits.uploads.is_some())?;
+        return Ok(Admit::Ready(build_request(
+            ctx,
             admitted.authority,
-            Chunks::default(),
-            peer,
-        );
-        return Ok(Admit::Ready(request));
+            ReadBody::default(),
+        )));
     }
 
     Ok(Admit::Pending(PendingIntake {
-        parts,
+        ctx,
         body,
         admitted,
-        peer,
     }))
 }
 
-impl<B> PendingIntake<B>
-where
-    B: Body<Data = Bytes> + Unpin,
-{
+impl PendingIntake {
     /// Completes Phase-1 middleware, body/multipart reading, and SAPI `Request` construction.
     pub(crate) async fn finish(
         self,
@@ -533,66 +495,29 @@ where
         limits: &IntakeLimits<'_>,
     ) -> Result<Prepared, StatusCode> {
         let Self {
-            parts,
+            mut ctx,
             body,
             admitted,
-            peer,
         } = self;
 
-        let (method, uri, version, headers, peer, extensions) = if chain.has_request() {
-            let mut ctx = RequestCtx {
-                method: parts.method,
-                uri: parts.uri,
-                version: parts.version,
-                headers: parts.headers,
-                peer,
-                extensions: Extensions::new(),
-            };
-            if let Some((outer_depth, short)) = chain.run_request(&mut ctx).await {
-                return Ok(Prepared::Short {
-                    outer_depth,
-                    short,
-                    extensions: ctx.extensions,
-                });
-            }
-            (
-                ctx.method,
-                ctx.uri,
-                ctx.version,
-                ctx.headers,
-                ctx.peer,
-                ctx.extensions,
-            )
-        } else {
-            (
-                parts.method,
-                parts.uri,
-                parts.version,
-                parts.headers,
-                peer,
-                Extensions::new(),
-            )
-        };
+        if chain.has_request()
+            && let Some(reply) = chain.run_request(&mut ctx).await
+        {
+            return Ok(Prepared::Short(reply));
+        }
 
+        let content_type = multipart_content_type(&ctx.headers, limits.uploads.is_some())?;
         let read = if body.is_end_stream() {
-            multipart_content_type(&headers, limits.uploads)?;
-            ReadBody {
-                chunks: Chunks::default(),
-                multipart: None,
-                budget_bytes: 0,
-            }
+            ReadBody::default()
         } else {
-            let mode = match (
-                multipart_content_type(&headers, limits.uploads)?,
-                limits.uploads,
-            ) {
+            let mode = match (content_type, limits.uploads) {
                 (Some(content_type), Some(uploads)) => BodyMode::Multipart {
                     content_type,
-                    limits: uploads,
+                    uploads,
                     size_hint: admitted
                         .content_length
                         .and_then(|n| usize::try_from(n).ok()),
-                    parser: None,
+                    parser: ParserGuard(None),
                 },
                 _ => BodyMode::Raw {
                     first: None,
@@ -603,20 +528,10 @@ where
             read_request_body(body, mode, limits.max_body_size, limits.body_timeout).await?
         };
 
-        let request = build_request(
-            method,
-            uri,
-            version,
-            headers,
+        Ok(Prepared::Dispatch(build_request(
+            ctx,
             admitted.authority,
-            read.chunks,
-            peer,
-        );
-        Ok(Prepared::Dispatch {
-            request,
-            multipart: read.multipart,
-            budget_bytes: read.budget_bytes,
-            extensions,
-        })
+            read,
+        )))
     }
 }

@@ -1,8 +1,6 @@
 #include "rapira_sapi.h"
 
 // Rust entrypoints. rapira_rs_receive and rapira_rs_try_receive leave an exception pending when they return false for errors.
-extern void rapira_rs_log_call(zend_string *message, zend_object *level,
-                               HashTable *context);
 extern bool rapira_rs_receive(int64_t timeout_us, zval *rv, bool *timed_out);
 extern bool rapira_rs_try_receive(zval *rv);
 extern void rapira_rs_dispatcher_counts(zend_long *pending, zend_long *active);
@@ -100,28 +98,6 @@ ZEND_FUNCTION(Rapira_handle_request) {
         zend_bailout();
     }
     RETURN_BOOL(action == RAPIRA_HANDLE_CONTINUE);
-}
-
-ZEND_FUNCTION(Rapira_log) {
-    (void)return_value;
-    zend_string *message = NULL;
-    zval *level = NULL;
-    HashTable *context = NULL;
-    ZEND_PARSE_PARAMETERS_START(1, 3)
-    Z_PARAM_STR(message)
-    Z_PARAM_OPTIONAL
-    // PHP enums are parsed as objects of the enum class.
-    Z_PARAM_OBJECT_OF_CLASS(level, rapira_ce_log_level)
-    Z_PARAM_ARRAY_HT(context)
-    ZEND_PARSE_PARAMETERS_END();
-
-    rapira_rs_log_call(message, level ? Z_OBJ_P(level) : NULL, context);
-
-    // log() never throws; clear ordinary exceptions from context jsonSerialize().
-    if (EG(exception) && !zend_is_unwind_exit(EG(exception)) &&
-        !zend_is_graceful_exit(EG(exception))) {
-        zend_clear_exception();
-    }
 }
 
 // Exclude internal engine objects such as foreach iterators whose classes lack ZEND_ACC_LINKED.

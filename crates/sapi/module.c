@@ -6,17 +6,28 @@
 // True while rapira_run_handler runs the handler and its shutdown functions.
 ZEND_TLS bool rapira_in_handler = false;
 
+// Discard the original buffer and headers that PHP sends when an output handler throws.
+ZEND_TLS bool rapira_finishing = false;
+
+// A shutdown warning can replace the last PHP error before the response ends.
+ZEND_TLS bool rapira_had_fatal = false;
+
+bool rapira_flush_failed(void) {
+    return rapira_finishing && EG(exception) != NULL;
+}
+
 // php_handle_aborted_connection (main.c:2722) longjmps past Rust's
 // catch_unwind. In worker mode a bailout runs the boot again, so the abort ends
 // only the unit. The handler stops as on exit(), and the teardown drops the
-// output.
-extern size_t rapira_rs_ub_write(const char *str, size_t len, bool *aborted);
-size_t rapira_ub_write(const char *str, size_t len) {
-    bool aborted = false;
-    size_t written = rapira_rs_ub_write(str, len, &aborted);
-    if (aborted && rapira_current_mode() != RAPIRA_MODE_WORKER) {
+// output. Skip client-abort handling when a timeout already fired so Zend
+// raises its timeout error instead of UnwindExit or PHP_CONNECTION_ABORTED.
+static void rapira_abort_connection(void) {
+    if (rapira_timed_out()) {
+        return;
+    }
+    if (rapira_current_mode() != RAPIRA_MODE_WORKER) {
         php_handle_aborted_connection();
-    } else if (aborted) {
+    } else {
         PG(connection_status) = PHP_CONNECTION_ABORTED;
         php_output_set_status(PHP_OUTPUT_DISABLED);
         if (rapira_in_handler && !PG(ignore_user_abort) && !EG(exception) &&
@@ -24,7 +35,41 @@ size_t rapira_ub_write(const char *str, size_t len) {
             zend_throw_unwind_exit();
         }
     }
+}
+
+extern size_t rapira_rs_ub_write(const char *str, size_t len, bool *aborted);
+size_t rapira_ub_write(const char *str, size_t len) {
+    // Discard the write that triggered a failed header callback.
+    if (EG(exception) != NULL && (rapira_finishing || !SG(headers_sent))) {
+        return len;
+    }
+    bool aborted = false;
+    size_t written = rapira_rs_ub_write(str, len, &aborted);
+    if (aborted) {
+        rapira_abort_connection();
+    }
     return written;
+}
+
+// Runs sapi_send_headers() and client-abort handling in C so neither a
+// header_register_callback() bailout nor php_handle_aborted_connection() can
+// longjmp across a Rust catch_unwind frame.
+extern bool rapira_rs_flush(void);
+void rapira_flush(void *server_context) {
+    // During automatic buffer cleanup, classic mode has no PHP frame and
+    // worker mode sets rapira_finishing. Shutdown callbacks have a PHP frame.
+    if (server_context == NULL || EG(exception) != NULL || rapira_had_fatal ||
+        rapira_finishing || EG(current_execute_data) == NULL) {
+        return;
+    }
+    if (!SG(headers_sent)) {
+        if (sapi_send_headers() == FAILURE || EG(exception) != NULL) {
+            return;
+        }
+    }
+    if (!rapira_rs_flush()) {
+        rapira_abort_connection();
+    }
 }
 
 // Sets the flag on a bailout and closes the observer frames the longjmp skips.
@@ -36,6 +81,8 @@ size_t rapira_ub_write(const char *str, size_t len) {
     }                                                                          \
     zend_end_try()
 
+static bool rapira_report_uncaught(bool call_handler);
+
 PHP_FUNCTION(rapira_finish_request) {
     ZEND_PARSE_PARAMETERS_NONE();
     if (rapira_current_mode() == RAPIRA_MODE_DISPATCHER) {
@@ -45,22 +92,43 @@ PHP_FUNCTION(rapira_finish_request) {
                   "mode; finalize the unit that receive() returned");
         RETURN_THROWS();
     }
-    php_output_end_all();
-    php_header(); // Does nothing when SG(headers_sent) is true.
-    rapira_rs_finish_response();
+    rapira_finishing = true;
+    zend_try {
+        php_output_end_all();
+        if (!EG(exception)) {
+            php_header();
+        }
+    }
+    zend_catch {
+        rapira_finishing = false;
+        rapira_rs_finish_response(true);
+        zend_bailout();
+    }
+    zend_end_try();
+    bool failed = rapira_flush_failed();
+    rapira_finishing = false;
+    rapira_rs_finish_response(failed);
+    if (failed) {
+        if (!zend_is_unwind_exit(EG(exception)) &&
+            !zend_is_graceful_exit(EG(exception))) {
+            rapira_report_uncaught(false);
+        }
+        // Let the VM release the handler frame and its arguments.
+        if (!EG(exception)) {
+            zend_throw_unwind_exit();
+        }
+        RETURN_THROWS();
+    }
     RETURN_TRUE;
 }
 
-// ext/filter frees its cached raw input only in RSHUTDOWN (filter.c:190-196).
-// PECL imap frees its error and alert stacks only in RSHUTDOWN. Without the
-// RSHUTDOWN and RINIT calls per unit, a resident worker leaks, and unit N reads
-// the errors of unit N-1.
-static const char *RELOAD_MODULES[] = {"filter", "imap", NULL};
+// The boot thread caches the Filter and IMAP modules after MINIT. Each worker calls RSHUTDOWN to clear their request data.
+static const zend_module_entry *worker_modules[2];
 
 static void rapira_modules_request(bool startup) {
-    zend_module_entry *module = NULL;
-    for (const char **name = RELOAD_MODULES; *name; name++) {
-        module = zend_hash_str_find_ptr(&module_registry, *name, strlen(*name));
+    for (size_t i = 0; i < sizeof(worker_modules) / sizeof(worker_modules[0]);
+         i++) {
+        const zend_module_entry *module = worker_modules[i];
         if (!module) {
             continue;
         }
@@ -528,7 +596,15 @@ static void rapira_release_header_callback(void) {
 #endif
 }
 
-static void rapira_release_temporary_streams(void);
+// PHP can keep another reference to this stream through get_resources().
+// https://github.com/php/php-src/blob/97c4431b40f02d7822d61ee66727702e2da7b028/main/SAPI.c#L472-L477
+static void rapira_release_body(void) {
+    if (SG(request_info).request_body) {
+        zend_resource *body = SG(request_info).request_body->res;
+        SG(request_info).request_body = NULL;
+        zend_list_delete(body);
+    }
+}
 
 // Per-request SAPI teardown (main/main.c:1985,2002,2031).
 int rapira_request_teardown(void) {
@@ -536,16 +612,20 @@ int rapira_request_teardown(void) {
     zend_execute_data *observed_base = EG(current_observed_frame);
     zend_atomic_bool_store_ex(&EG(timed_out), false);
 
-    // Flush the output and publish headers before module and SAPI teardown.
+    rapira_finishing = true;
     RAPIRA_GUARD(
         {
             php_output_end_all();
-            php_header();
+            if (!EG(exception)) {
+                php_header();
+            }
         },
         outcome, observed_base);
+    bool failed = rapira_flush_failed();
+    rapira_finishing = false;
     // Write the session before sealing the response so follow-up client requests see the update.
     RAPIRA_GUARD(rapira_reset_session(), outcome, observed_base);
-    rapira_rs_finish_response();
+    rapira_rs_finish_response(failed || outcome == RAPIRA_BAILOUT);
     // Report uncaught exceptions from teardown flush or save handler after the seal.
     RAPIRA_GUARD(
         if (rapira_report_uncaught(false) && outcome == RAPIRA_OK) {
@@ -555,11 +635,24 @@ int rapira_request_teardown(void) {
     RAPIRA_GUARD(rapira_modules_request(false), outcome, observed_base);
     RAPIRA_GUARD(php_output_deactivate(), outcome, observed_base);
     RAPIRA_GUARD(rapira_release_header_callback(), outcome, observed_base);
+    if (SG(request_info).request_body) {
+        RAPIRA_GUARD(rapira_release_body(), outcome, observed_base);
+    }
     RAPIRA_GUARD(sapi_deactivate(), outcome, observed_base);
-    RAPIRA_GUARD(rapira_release_temporary_streams(), outcome, observed_base);
 
-    RAPIRA_GUARD(
-        if (EG(exception)) { zend_clear_exception(); }, outcome, observed_base);
+    // Releasing an exception can run a destructor that opens php://input.
+    if (EG(exception)) {
+        RAPIRA_GUARD(
+            {
+                zend_clear_exception();
+                rapira_release_body();
+                if (SG(request_info).content_type_dup) {
+                    efree(SG(request_info).content_type_dup);
+                    SG(request_info).content_type_dup = NULL;
+                }
+            },
+            outcome, observed_base);
+    }
 
     gc_protect(false);
 
@@ -634,9 +727,35 @@ bool rapira_process_init(int expected_threads) {
     return true;
 }
 
+static void (*rapira_orig_error_cb)(int type, zend_string *error_filename,
+                                    const uint32_t error_lineno,
+                                    zend_string *message) = NULL;
+extern void rapira_rs_abort_stream(void);
+
+static void rapira_error_cb(int type, zend_string *error_filename,
+                            const uint32_t error_lineno, zend_string *message) {
+    if ((type & E_FATAL_ERRORS) != 0) {
+        rapira_had_fatal = true;
+        // Keep fatal errors and shutdown output out of an open stream.
+        rapira_rs_abort_stream();
+    }
+    rapira_orig_error_cb(type, error_filename, error_lineno, message);
+}
+
+void rapira_clear_had_fatal(void) { rapira_had_fatal = false; }
+
+bool rapira_take_had_fatal(void) {
+    bool fatal = rapira_had_fatal;
+    rapira_had_fatal = false;
+    return fatal;
+}
+
 // Only the thread that started TSRM can shut it down.
 void rapira_process_shutdown(bool module_started) {
     rapira_watchdog_shutdown();
+    if (zend_error_cb == rapira_error_cb) {
+        zend_error_cb = rapira_orig_error_cb;
+    }
     if (module_started) {
         php_module_shutdown();
     }
@@ -705,11 +824,16 @@ int rapira_opcache_state(zend_long *last_restart) {
     return state;
 }
 
+enum {
+    RAPIRA_BODY_RAW = 0,
+    RAPIRA_BODY_INPUT = 1,
+    RAPIRA_BODY_FORM = 2,
+};
+
 // Zero-copy read-only body stream backed by Rust Bytes chunks (callbacks.rs).
-extern void *rapira_rs_body_open(void);
-extern void *rapira_rs_body_clone(const void *cursor);
-extern size_t rapira_rs_body_read(void *cursor, char *buf, size_t count,
-                                  bool *eof);
+extern void rapira_rs_buffer_form(void);
+extern void *rapira_rs_body_open(uint8_t view, bool *no_buffer);
+extern size_t rapira_rs_body_read(void *cursor, char *buf, size_t count);
 extern int rapira_rs_body_seek(void *cursor, int64_t offset, int whence,
                                int64_t *newoffs);
 extern size_t rapira_rs_body_len(const void *cursor);
@@ -727,9 +851,8 @@ static ssize_t rapira_body_stream_write(php_stream *stream, const char *buf,
 
 static ssize_t rapira_body_stream_read(php_stream *stream, char *buf,
                                        size_t count) {
-    bool eof = false;
-    size_t n = rapira_rs_body_read(stream->abstract, buf, count, &eof);
-    if (eof) {
+    size_t n = rapira_rs_body_read(stream->abstract, buf, count);
+    if (n == 0 && count != 0) {
         stream->eof = 1;
     }
     return (ssize_t)n;
@@ -765,9 +888,13 @@ static int rapira_body_stream_seek(php_stream *stream, zend_off_t offset,
 
 static int rapira_body_stream_stat(php_stream *stream,
                                    php_stream_statbuf *ssb) {
+    size_t len = rapira_rs_body_len(stream->abstract);
+    if (len == 0) {
+        return -1;
+    }
     memset(ssb, 0, sizeof(php_stream_statbuf));
     ssb->sb.st_mode = 0444 | S_IFREG;
-    ssb->sb.st_size = (zend_off_t)rapira_rs_body_len(stream->abstract);
+    ssb->sb.st_size = (zend_off_t)len;
     ssb->sb.st_nlink = 1;
     ssb->sb.st_rdev = (php_win32_ioutil_dev_t)-1;
     ssb->sb.st_dev = 0xC;
@@ -799,6 +926,40 @@ static const php_stream_ops rapira_input_stream_ops = {
     NULL, // set_option
 };
 
+// Match the prefix lookup in sapi_read_post_data().
+// https://github.com/php/php-src/blob/97c4431b40f02d7822d61ee66727702e2da7b028/main/SAPI.c#L160-L179
+static bool rapira_has_post_entry(const char *ct) {
+    return zend_hash_str_find_ptr_lc(&SG(known_post_content_types), ct,
+                                     strcspn(ct, ";, ")) != NULL;
+}
+
+// Register the PHP resource before Rust transfers the cursor to it.
+static php_stream *rapira_open_body(const php_stream_ops *ops, uint8_t view) {
+    php_stream *stream = php_stream_alloc(ops, NULL, 0, "rb");
+    bool no_buffer = false;
+    stream->abstract = rapira_rs_body_open(view, &no_buffer);
+    if (!stream->abstract) {
+        php_stream_close(stream);
+        return NULL;
+    }
+    // Only an input with unread transport bytes needs PHP read-ahead.
+    // https://github.com/php/php-src/blob/97c4431b40f02d7822d61ee66727702e2da7b028/main/streams/streams.c#L678-L705
+    if (no_buffer) {
+        stream->flags |= PHP_STREAM_FLAG_NO_BUFFER;
+    }
+    return stream;
+}
+
+// SoapServer::handle() rewinds the SAPI stream before it opens php://input.
+// https://github.com/php/php-src/blob/97c4431b40f02d7822d61ee66727702e2da7b028/ext/soap/soap.c#L1454-L1455
+static void rapira_install_body(uint8_t view) {
+    php_stream *stream = rapira_open_body(&rapira_body_stream_ops, view);
+    if (stream) {
+        stream->flags |= PHP_STREAM_FLAG_NO_FCLOSE;
+        SG(request_info).request_body = stream;
+    }
+}
+
 static const php_stream_wrapper *rapira_orig_php_wrapper = NULL;
 
 // Serves php://input directly over the zero-copy body chunks with stat() support.
@@ -811,8 +972,10 @@ rapira_php_stream_opener(php_stream_wrapper *wrapper, const char *path,
     if (!strncasecmp(sub, "php://", 6)) {
         sub += 6;
     }
-    if (!strcasecmp(sub, "input") && SG(request_info).request_body != NULL &&
-        SG(request_info).request_body->ops == &rapira_body_stream_ops) {
+    // PHP can keep an input handle after the request ends, even when it opens an empty input at boot.
+    // https://github.com/php/php-src/blob/97c4431b40f02d7822d61ee66727702e2da7b028/ext/standard/php_fopen_wrapper.c#L245-L263
+    if (!strcasecmp(sub, "input") &&
+        (SG(server_context) || rapira_current_mode() == RAPIRA_MODE_WORKER)) {
         if ((options & STREAM_OPEN_FOR_INCLUDE) && !PG(allow_url_include)) {
             if (options & REPORT_ERRORS) {
                 php_error_docref(
@@ -821,14 +984,16 @@ rapira_php_stream_opener(php_stream_wrapper *wrapper, const char *path,
             }
             return NULL;
         }
-        void *cursor =
-            rapira_rs_body_clone(SG(request_info).request_body->abstract);
-        if (cursor != NULL) {
-            php_stream *stream =
-                php_stream_alloc(&rapira_input_stream_ops, cursor, 0, "rb");
-            stream->flags |= PHP_STREAM_FLAG_NO_BUFFER;
-            return stream;
+        if (SG(server_context) && !SG(request_info).request_body) {
+            uint8_t view =
+                (!SG(request_info).content_type ||
+                 (strcmp(SG(request_info).request_method, "POST") != 0 &&
+                  !rapira_has_post_entry(SG(request_info).content_type)))
+                    ? RAPIRA_BODY_RAW
+                    : RAPIRA_BODY_INPUT;
+            rapira_install_body(view);
         }
+        return rapira_open_body(&rapira_input_stream_ops, RAPIRA_BODY_INPUT);
     }
     return rapira_orig_php_wrapper->wops->stream_opener(
         wrapper, path, mode, options, opened_path, context STREAMS_REL_CC);
@@ -854,37 +1019,6 @@ static const php_stream_wrapper rapira_php_wrapper = {
     0, // is_url
 };
 
-static void rapira_release_temporary_streams(void) {
-    zend_resource *val = NULL;
-    int stream_type = php_file_le_stream();
-    ZEND_HASH_FOREACH_PTR(&EG(regular_list), val) {
-        if (val->type == stream_type) {
-            php_stream *stream = val->ptr;
-            if (stream != NULL &&
-                (stream->ops == &rapira_body_stream_ops ||
-                 stream->ops == &php_stream_memory_ops ||
-                 stream->ops == &php_stream_temp_ops) &&
-                !(stream->flags & PHP_STREAM_FLAG_NO_FCLOSE) &&
-                stream->__exposed == 0 && GC_REFCOUNT(val) == 1) {
-                zend_list_delete(val);
-            }
-        }
-    }
-    ZEND_HASH_FOREACH_END();
-}
-
-static void rapira_install_body(void) {
-    void *cursor = rapira_rs_body_open();
-    if (cursor == NULL) {
-        return;
-    }
-    php_stream *stream =
-        php_stream_alloc(&rapira_body_stream_ops, cursor, 0, "rb");
-    stream->flags |= PHP_STREAM_FLAG_NO_BUFFER;
-    SG(request_info).request_body = stream;
-    SG(post_read) = true;
-}
-
 static void rapira_post_reader(void) {
     zend_long post_max_size =
         REQUEST_PARSE_BODY_OPTION_GET(post_max_size, SG(post_max_size));
@@ -893,9 +1027,14 @@ static void rapira_post_reader(void) {
                          "POST Content-Length of " ZEND_LONG_FMT
                          " bytes exceeds the limit of " ZEND_LONG_FMT " bytes",
                          SG(request_info).content_length, post_max_size);
-        return;
+        if (!SG(request_info).request_body) {
+            return;
+        }
+    } else {
+        rapira_rs_buffer_form();
     }
-    rapira_install_body();
+    rapira_release_body();
+    rapira_install_body(RAPIRA_BODY_FORM);
 }
 
 static void rapira_default_post_reader(void) {
@@ -917,14 +1056,20 @@ static int rapira_activate(void) {
         }
         rapira_cwd_entered = true;
     }
-    if (!SG(request_info).request_body && !SG(request_info).post_entry) {
-        rapira_install_body();
-    }
+    // The host received the whole body. Skip the drain in sapi_deactivate. The multipart handler calls read_post directly.
+    // https://github.com/php/php-src/blob/97c4431b40f02d7822d61ee66727702e2da7b028/main/rfc1867.c#L233-L249
+    SG(post_read) = true;
     php_handle_auth_data(rapira_rs_authorization());
     return SUCCESS;
 }
 
-void rapira_register_post_reader(void) {
+void rapira_install_request_hooks(void) {
+    rapira_orig_error_cb = zend_error_cb;
+    zend_error_cb = rapira_error_cb;
+    worker_modules[0] =
+        zend_hash_str_find_ptr(&module_registry, ZEND_STRL("filter"));
+    worker_modules[1] =
+        zend_hash_str_find_ptr(&module_registry, ZEND_STRL("imap"));
     // https://github.com/php/php-src/blob/php-8.6.0/main/php_content_types.c#L39-L46
     sapi_register_default_post_reader(rapira_default_post_reader);
     sapi_module.activate = rapira_activate;
@@ -1042,6 +1187,11 @@ int rapira_request_shutdown(void) {
     rapira_cwd_entered = false;
     rapira_rs_env_clear();
     rapira_dispatcher_forget();
+    for (size_t i = 0; i < rapira_plugin_count; i++) {
+        if (rapira_plugins[i].forget != NULL) {
+            rapira_plugins[i].forget();
+        }
+    }
 #if PHP_VERSION_ID >= 80500
     ZVAL_UNDEF(&EG(last_fatal_error_backtrace));
 #endif

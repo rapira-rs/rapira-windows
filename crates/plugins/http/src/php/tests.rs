@@ -1,9 +1,8 @@
-use std::borrow::Cow;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
 use bytes::Bytes;
-use http::{Extensions, StatusCode, header};
+use http::{Extensions, Method, StatusCode, header};
 use http_body::Body as _;
 use http_body_util::BodyExt;
 use rapira_http_middleware::MiddlewareChain;
@@ -16,7 +15,7 @@ use crate::responder::{ResponseSlot, Start, build_php_response, refusal};
 
 fn base_req() -> Request {
     Request {
-        method: Cow::Borrowed("GET"),
+        method: Method::GET,
         uri: RequestUri::Static("/"),
         target: None,
         authority: Authority::None,
@@ -119,7 +118,7 @@ fn state_of(req: Request) -> Attached {
         .enable_all()
         .build()
         .unwrap();
-    let is_head = req.method == "HEAD";
+    let is_head = req.method == Method::HEAD;
     let slot = ResponseSlot::new();
     let responder = HttpResponder::with_slot(Arc::clone(&slot), is_head);
     Attached {
@@ -424,7 +423,7 @@ fn interim_head_sends_nothing_and_leaves_the_final_head_open() {
 #[test]
 fn gone_client_discards_once_and_stays_discarded() {
     let mut a = state();
-    a.slot.cancel_if_incomplete();
+    a.slot.cancel();
     let v = unsafe { write_body_core(&mut a.state, b"x", false) };
     assert_eq!(v, Verb::Discarded);
     let v = unsafe { write_body_core(&mut a.state, b"y", true) };
@@ -556,39 +555,39 @@ fn truncated_bodiless_response_omits_transfer_encoding() {
 
     struct Case {
         name: &'static str,
-        method: &'static str,
+        method: Method,
         status: u16,
         want_status: StatusCode,
     }
     let cases = [
         Case {
             name: "truncated HEAD without content-length",
-            method: "HEAD",
+            method: Method::HEAD,
             status: 200,
             want_status: StatusCode::OK,
         },
         Case {
             name: "truncated 204",
-            method: "GET",
+            method: Method::GET,
             status: 204,
             want_status: StatusCode::NO_CONTENT,
         },
         Case {
             name: "truncated 304",
-            method: "GET",
+            method: Method::GET,
             status: 304,
             want_status: StatusCode::NOT_MODIFIED,
         },
         Case {
             name: "truncated 101 mapped to 502",
-            method: "GET",
+            method: Method::GET,
             status: 101,
             want_status: StatusCode::BAD_GATEWAY,
         },
     ];
     for case in cases {
         let mut req = base_req();
-        req.method = Cow::Borrowed(case.method);
+        req.method = case.method;
         let mut a = state_of(req);
         let responder = a.state.responder.take().expect("responder");
         Box::new(responder).respond(
@@ -654,45 +653,14 @@ fn lost_mid_stream_with_full_channel_aborts_without_blocking() {
     assert!(cap.aborted);
 }
 
-/// `release_request()` drops `Request`, `uri_abs`, and field-only multipart arenas.
 #[test]
-fn release_request_drops_request_and_multipart_arena() {
-    let mut req = base_req();
-    req.body = Chunks::single(Bytes::from_static(b"payload"));
-    let limits = crate::multipart::Limits {
-        dir: std::path::PathBuf::new(),
-        max_file_size: 1024,
-        max_field_size: 1024,
-        max_files: 4,
-        max_parts: 8,
-        max_part_headers: 16,
-    };
-    let mut parser = crate::multipart::Parser::new(b"B", limits, None);
-    parser
-        .feed(b"--B\r\nContent-Disposition: form-data; name=\"k\"\r\n\r\nvalue\r\n--B--")
-        .unwrap();
-    let mp = parser.finish().unwrap();
-    let slot = ResponseSlot::new();
-    let responder = HttpResponder::with_slot(slot, false);
-    let mut st = ExchangeState::new(req, Some(Box::new(mp)), responder);
-    st.uri_abs = Some("http://example.test/".to_owned());
-    assert!(st.req.is_some());
-    assert!(matches!(st.multipart, Multipart::Parsed(_)));
-    st.release_request();
-    assert!(st.req.is_none());
-    assert!(st.uri_abs.is_none());
-    assert!(matches!(st.multipart, Multipart::None));
-}
-
-#[test]
-fn head_builder_pre_sizes_headers_flags_hop_by_hop_and_interim_ignores_cl() {
+fn head_builder_handles_content_length_and_connection_fields() {
     let single = hdrs(&[("content-type", "text/plain")]);
-    assert_eq!(single.headers.capacity(), 1);
     assert!(!single.has_hop_by_hop);
     assert_eq!(single.declared_cl, Ok(None));
 
     let cl_only = hdrs(&[("content-length", "42")]);
-    assert_eq!(cl_only.headers.capacity(), 0);
+    assert!(cl_only.headers.is_empty());
     assert!(!cl_only.has_hop_by_hop);
     assert_eq!(cl_only.declared_cl, Ok(Some(42)));
 
@@ -706,4 +674,173 @@ fn head_builder_pre_sizes_headers_flags_hop_by_hop_and_interim_ignores_cl() {
         "advisory 1xx head ignores invalid framing before final head"
     );
     assert_eq!(write_head_core(&mut a.state, 200, empty_hdrs()), Verb::Ok);
+}
+
+#[test]
+fn complete_write_to_closed_receiver_discards_exchange() {
+    let mut a = state();
+    a.slot.close_receiver();
+    assert_eq!(
+        unsafe { write_body_core(&mut a.state, b"hi", true) },
+        Verb::Discarded
+    );
+    assert!(a.state.settled());
+    assert!(a.state.cancelled());
+}
+
+#[test]
+fn cgi_responder_start_stream_framing_and_abort() {
+    use rapira_sapi::CgiResponder;
+
+    struct Case {
+        name: &'static str,
+        method: Method,
+        status: u16,
+        declared_cl: Option<u64>,
+        initial: &'static [u8],
+        chunks: &'static [&'static [u8]],
+        finish: bool,
+        want_status: StatusCode,
+        want_exact_len: Option<u64>,
+        want_cl_header: Option<&'static str>,
+        want_body: &'static [u8],
+        want_aborted: bool,
+    }
+    let cases = [
+        Case {
+            name: "chunked stream with initial body and later chunk completes",
+            method: Method::GET,
+            status: 200,
+            declared_cl: None,
+            initial: b"one,",
+            chunks: &[b"two"],
+            finish: true,
+            want_status: StatusCode::OK,
+            want_exact_len: None,
+            want_cl_header: None,
+            want_body: b"one,two",
+            want_aborted: false,
+        },
+        Case {
+            name: "chunked stream dropped before finish aborts",
+            method: Method::GET,
+            status: 200,
+            declared_cl: None,
+            initial: b"part",
+            chunks: &[],
+            finish: false,
+            want_status: StatusCode::OK,
+            want_exact_len: None,
+            want_cl_header: None,
+            want_body: b"part",
+            want_aborted: true,
+        },
+        Case {
+            name: "declared content-length exact match preserves length",
+            method: Method::GET,
+            status: 200,
+            declared_cl: Some(6),
+            initial: b"ab",
+            chunks: &[b"cdef"],
+            finish: true,
+            want_status: StatusCode::OK,
+            want_exact_len: Some(6),
+            want_cl_header: None,
+            want_body: b"abcdef",
+            want_aborted: false,
+        },
+        Case {
+            name: "declared content-length underrun aborts",
+            method: Method::GET,
+            status: 200,
+            declared_cl: Some(10),
+            initial: b"ab",
+            chunks: &[],
+            finish: true,
+            want_status: StatusCode::OK,
+            want_exact_len: Some(10),
+            want_cl_header: None,
+            want_body: b"ab",
+            want_aborted: true,
+        },
+        Case {
+            name: "declared content-length zero completes empty",
+            method: Method::GET,
+            status: 200,
+            declared_cl: Some(0),
+            initial: b"",
+            chunks: &[],
+            finish: true,
+            want_status: StatusCode::OK,
+            want_exact_len: Some(0),
+            want_cl_header: None,
+            want_body: b"",
+            want_aborted: false,
+        },
+        Case {
+            name: "HEAD keeps declared content-length with empty body",
+            method: Method::HEAD,
+            status: 200,
+            declared_cl: Some(11),
+            initial: b"",
+            chunks: &[],
+            finish: true,
+            want_status: StatusCode::OK,
+            want_exact_len: Some(0),
+            want_cl_header: Some("11"),
+            want_body: b"",
+            want_aborted: false,
+        },
+        Case {
+            name: "204 omits content-length and body",
+            method: Method::GET,
+            status: 204,
+            declared_cl: Some(11),
+            initial: b"",
+            chunks: &[],
+            finish: true,
+            want_status: StatusCode::NO_CONTENT,
+            want_exact_len: Some(0),
+            want_cl_header: None,
+            want_body: b"",
+            want_aborted: false,
+        },
+    ];
+    for case in cases {
+        let mut req = base_req();
+        req.method = case.method.clone();
+        let mut a = state_of(req);
+        let mut responder: Box<dyn CgiResponder> =
+            Box::new(a.state.responder.take().expect("responder"));
+        assert!(
+            responder.start_stream(
+                rapira_sapi::types::ResponseHead::new(case.status),
+                case.declared_cl,
+                case.initial.to_vec(),
+            ),
+            "{}",
+            case.name
+        );
+        for &chunk in case.chunks {
+            assert!(responder.write_chunk(chunk), "{}", case.name);
+        }
+        if case.finish {
+            responder.finish_stream();
+        } else {
+            drop(responder);
+        }
+        let cap = a.build_and_collect();
+        assert_eq!(cap.status, case.want_status, "{}", case.name);
+        assert_eq!(cap.exact_len, case.want_exact_len, "{}", case.name);
+        assert_eq!(
+            cap.headers
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
+            case.want_cl_header,
+            "{}",
+            case.name
+        );
+        assert_eq!(cap.body, case.want_body, "{}", case.name);
+        assert_eq!(cap.aborted, case.want_aborted, "{}", case.name);
+    }
 }

@@ -190,16 +190,17 @@ fn log_context_tolerates_unencodable_values() {
 
     assert_eq!(level, Level::ERROR);
     assert_eq!(msg, "hostile");
-    assert!(
-        ctx.contains(r#""keep":"visible""#),
-        "encodable neighbors must stay intact: {ctx:?}"
+    let values: serde_json::Value = serde_json::from_str(&ctx).expect("JSON context");
+    assert_eq!(
+        values,
+        serde_json::json!({
+            "keep": "visible", "zero": 0, "json_enum": "encoded", "closure": {},
+            "object": {"bad": null, "enum": null, "ok": 0}, "from_json": null,
+            "resource": null, "nan": null, "inf": null, "negative_inf": null,
+            "nested": {"values": [0, null, null, null, "encoded", {}]},
+            "bytes": null, "pure_enum": null,
+        })
     );
-    for key in ["closure", "resource", "nan", "inf", "bytes", "pure_enum"] {
-        assert!(
-            ctx.contains(&format!("\"{key}\"")),
-            "{key} must stay visible in {ctx:?}"
-        );
-    }
 }
 
 /// Common context values encode as expected. Non-public properties never leak.

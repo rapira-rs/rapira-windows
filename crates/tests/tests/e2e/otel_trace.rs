@@ -366,7 +366,9 @@ fn otel_grpc_trace_continuity_streaming_errors_and_health() {
         .spawn();
     let addr = srv.grpc.expect("grpc listener");
 
-    let rt = tokio::runtime::Builder::new_current_thread()
+    // Let the client close its connections while the test waits for the server to stop.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
         .enable_all()
         .build()
         .expect("tokio runtime");
@@ -394,9 +396,15 @@ fn otel_grpc_trace_continuity_streaming_errors_and_health() {
         let unary_seen: Value =
             serde_json::from_str(&decode_echo_text(&unary_envs[0].message)).unwrap();
 
+        let stream_md = [
+            ("traceparent", CLIENT_TRACEPARENT),
+            ("tracestate", CLIENT_TRACESTATE),
+            ("baggage", CLIENT_BAGGAGE),
+            ("grpc-timeout", "10S"),
+        ];
         let stream_resp = tokio::time::timeout(
             Duration::from_secs(10),
-            conn.grpc(WATCH_PATH, &md, &encode_echo_req("stream")),
+            conn.grpc(WATCH_PATH, &stream_md, &encode_echo_req("stream")),
         )
         .await
         .expect("stream timeout")

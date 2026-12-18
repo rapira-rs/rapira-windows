@@ -16,8 +16,8 @@ use crate::settings::Settings;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Running,
+    StopRequested,
     Draining,
-    ShuttingDown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,12 +25,11 @@ enum Action {
     Wait,
     BeginDrain,
     Finish { failed: bool },
-    ForceExit(i32),
 }
 
 struct Supervisor {
     phase: Phase,
-    stop_requests: u32,
+    startup_stop: Option<watch::Sender<bool>>,
     failed: bool,
     plugins_done: bool,
     obs_done: bool,
@@ -41,7 +40,7 @@ impl Supervisor {
     fn new(has_observability: bool) -> Self {
         Self {
             phase: Phase::Running,
-            stop_requests: 0,
+            startup_stop: None,
             failed: false,
             plugins_done: false,
             obs_done: !has_observability,
@@ -51,33 +50,17 @@ impl Supervisor {
 
     fn next_action(&mut self) -> Action {
         match self.phase {
-            Phase::Running => {
-                if self.failed {
-                    self.stop_requests = 0;
-                    self.phase = Phase::Draining;
-                    return Action::BeginDrain;
-                }
-                if self.stop_requests > 0 {
-                    self.stop_requests -= 1;
-                    self.phase = Phase::Draining;
-                    return Action::BeginDrain;
-                }
-                Action::Wait
+            Phase::Running if !self.failed => Action::Wait,
+            Phase::Running | Phase::StopRequested => {
+                self.phase = Phase::Draining;
+                Action::BeginDrain
             }
-            Phase::Draining => {
-                if self.stop_requests > 0 {
-                    return Action::ForceExit(130);
-                }
-                if self.plugins_done && self.obs_done && self.workers_done {
-                    self.phase = Phase::ShuttingDown;
-                    Action::Finish {
-                        failed: self.failed,
-                    }
-                } else {
-                    Action::Wait
+            Phase::Draining if self.plugins_done && self.obs_done && self.workers_done => {
+                Action::Finish {
+                    failed: self.failed,
                 }
             }
-            Phase::ShuttingDown => Action::Wait,
+            Phase::Draining => Action::Wait,
         }
     }
 }
@@ -105,19 +88,17 @@ mod console {
             CTRL_C_EVENT | CTRL_BREAK_EVENT => {
                 let wake = target().lock().unwrap_or_else(|e| e.into_inner()).clone();
                 if let Some(wake) = wake {
-                    let force = {
-                        let mut state = wake.0.lock().unwrap_or_else(|e| e.into_inner());
-                        if state.phase == Phase::ShuttingDown {
-                            true
-                        } else {
-                            state.stop_requests = state.stop_requests.saturating_add(1);
-                            wake.1.notify_one();
-                            false
-                        }
-                    };
-                    if force {
+                    let mut state = wake.0.lock().unwrap_or_else(|e| e.into_inner());
+                    // The boot thread can still be waiting for a Redis connection.
+                    if state.phase != Phase::Running {
+                        drop(state);
                         rapira_sapi::exit::exit(130);
                     }
+                    state.phase = Phase::StopRequested;
+                    if let Some(stop) = state.startup_stop.take() {
+                        stop.send_replace(true);
+                    }
+                    wake.1.notify_one();
                 }
                 1
             }
@@ -155,11 +136,19 @@ mod console {
 pub fn serve(settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<()> {
     info!(target: "rapira", "rapira_windows v{} starting", env!("CARGO_PKG_VERSION"));
 
+    let pidfile = settings
+        .server
+        .pidfile
+        .as_deref()
+        .map(PidFile::claim)
+        .transpose()
+        .context("claiming pidfile")?;
     let obs = settings
         .observability
         .map(rapira_observability::Server::from_settings)
         .transpose()
         .context("preparing observability")?;
+    let has_grpc = settings.grpc.is_some();
     let mut plugins: Vec<(Box<dyn Plugin>, PoolSettings)> = Vec::new();
     if let Some(http) = settings.http {
         let pool = http.pool.clone();
@@ -170,27 +159,44 @@ pub fn serve(settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<()> {
         plugins.push((Box::new(rapira_grpc::Server::from_settings(grpc)?), pool));
     }
 
-    let wake: Wake = Arc::new((Mutex::new(Supervisor::new(obs.is_some())), Condvar::new()));
+    let stop = watch::Sender::new(false);
+    let mut supervisor = Supervisor::new(obs.is_some());
+    supervisor.startup_stop = Some(stop.clone());
+    let wake: Wake = Arc::new((Mutex::new(supervisor), Condvar::new()));
     let _console = console::Watcher::install(Arc::clone(&wake))
         .context("installing console control handler")?;
 
+    // OPcache can call exit() before PHP startup returns.
+    // https://github.com/php/php-src/blob/8aaada3f9605d81a38b8240f93c7389dfbc77ef9/ext/opcache/zend_accelerator_debug.c#L91
+    unsafe extern "C" {
+        fn atexit(callback: extern "C" fn()) -> i32;
+    }
+    extern "C" fn cleanup() {
+        rapira_sapi::exit::cleanup();
+    }
+    // SAFETY: The callback uses only process-wide state.
+    ensure!(
+        unsafe { atexit(cleanup) } == 0,
+        "registering startup cleanup"
+    );
+
     let mut engine = rapira_sapi::Engine::start(
-        &crate::PLUGIN_REGISTERS,
+        crate::PLUGIN_HOOKS,
         plugins.iter().map(|(_, pool)| pool),
         php_ini,
     )?;
-    let _pidfile = settings
-        .server
-        .pidfile
-        .as_deref()
-        .map(PidFile::write)
-        .transpose()
-        .context("writing pidfile")?;
+    if let Some(pidfile) = &pidfile {
+        pidfile.publish().context("writing pidfile")?;
+    }
 
-    let has_grpc = plugins.iter().any(|(plugin, _)| plugin.name() == "grpc");
     let mut rt_builder = tokio::runtime::Builder::new_multi_thread();
     rt_builder.enable_all();
-    if has_grpc {
+    if has_grpc
+        || settings
+            .kv
+            .as_ref()
+            .is_some_and(rapira_kv::config::Settings::needs_io_runtime)
+    {
         rt_builder.thread_name("rapira-io");
     } else {
         // HTTP runs its own sharded single-threaded IO runtimes, so the control runtime needs one thread for accept and timer support.
@@ -208,7 +214,21 @@ pub fn serve(settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<()> {
     if let Some(otel) = &otel {
         engine.set_otel_sink(otel.sink());
     }
-    let (stop, _) = watch::channel(false);
+    #[cfg(feature = "temporal")]
+    rapira_temporal::init(rt.handle().clone(), stop.subscribe());
+    let kv = settings
+        .kv
+        .map(|cfg| rapira_kv::KvHost::start(cfg, rt.handle(), stop.subscribe()))
+        .transpose();
+    // After startup the supervisor sends the stop notification when all listeners have subscribed.
+    wake.0.lock().unwrap().startup_stop = None;
+    if *stop.borrow() {
+        info!(target: "rapira", "stopping server during startup");
+        drop(engine);
+        rt.shutdown_timeout(settings.server.stop_timeout);
+        return Ok(());
+    }
+    let kv = or_exit(kv.context("starting KV plugin"));
     let grace = settings.server.drain_grace();
     let mut services = Vec::new();
     for (plugin, cfg) in plugins {
@@ -306,20 +326,30 @@ pub fn serve(settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<()> {
                 engine.begin_drain();
             }
             Action::Finish { failed } => break failed,
-            Action::ForceExit(code) => rapira_sapi::exit::exit(code),
         }
     };
     if let Some(thread) = obs {
         thread.join().expect("observability caught its panic");
     }
     drop(engine);
-    if let Some(otel) = otel {
-        let left = deadline
-            .expect("Action::Finish only occurs after Action::BeginDrain sets deadline")
-            .saturating_duration_since(Instant::now());
-        otel.shutdown(left);
+    let deadline = deadline.expect("the supervisor sets a deadline before drain");
+    let unfinished = rt.block_on(rapira_sapi::future::drain(
+        deadline.saturating_duration_since(Instant::now()),
+    ));
+    if unfinished > 0 {
+        tracing::warn!(
+            target: "rapira",
+            unfinished,
+            "stop deadline reached with unfinished background futures"
+        );
     }
-    rt.shutdown_background();
+    if let Some(kv) = kv {
+        rt.block_on(kv.shutdown(deadline.saturating_duration_since(Instant::now())));
+    }
+    if let Some(otel) = otel {
+        otel.shutdown(deadline.saturating_duration_since(Instant::now()));
+    }
+    rt.shutdown_timeout(deadline.saturating_duration_since(Instant::now()));
     ensure!(!failed, "a server listener stopped");
     Ok(())
 }
@@ -398,20 +428,6 @@ mod tests {
                 want_deadline_code: 0,
             },
             Case {
-                name: "second console stop during drain forces exit 130",
-                has_obs: false,
-                batches: &[&[Event::ConsoleStop], &[Event::ConsoleStop]],
-                want_actions: &[Action::BeginDrain, Action::ForceExit(130)],
-                want_deadline_code: 0,
-            },
-            Case {
-                name: "two queued console stops drain first and force exit 130 on the next poll",
-                has_obs: false,
-                batches: &[&[Event::ConsoleStop, Event::ConsoleStop], &[]],
-                want_actions: &[Action::BeginDrain, Action::ForceExit(130)],
-                want_deadline_code: 0,
-            },
-            Case {
                 name: "pre-stop listener failure enters drain and exits 1",
                 has_obs: true,
                 batches: &[
@@ -443,13 +459,6 @@ mod tests {
                 ],
                 want_deadline_code: 1,
             },
-            Case {
-                name: "console stop during failed drain forces exit 130",
-                has_obs: false,
-                batches: &[&[Event::ServiceFailed], &[Event::ConsoleStop]],
-                want_actions: &[Action::BeginDrain, Action::ForceExit(130)],
-                want_deadline_code: 1,
-            },
         ];
 
         for case in cases {
@@ -458,9 +467,7 @@ mod tests {
             for batch in case.batches {
                 for &event in *batch {
                     match event {
-                        Event::ConsoleStop => {
-                            sup.stop_requests = sup.stop_requests.saturating_add(1);
-                        }
+                        Event::ConsoleStop => sup.phase = Phase::StopRequested,
                         Event::ServiceFailed => sup.failed = true,
                         Event::PluginsDone => sup.plugins_done = true,
                         Event::ObsDone => sup.obs_done = true,
