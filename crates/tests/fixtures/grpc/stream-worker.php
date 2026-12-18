@@ -185,18 +185,35 @@ function serve(ServerStreamingCall $call): void
                 'cancelled' => $call->isCancelled(),
             ]);
             return;
+        case 'buffered':
+            $call->respond((function () {
+                // The first message exceeds the 2 MiB stream window even after gzip.
+                yield "\x0a\x80\x80\xc0\x01" . base64_encode(random_bytes(9 << 18));
+                // The second message and the end of the stream fit in one batch.
+                yield "\x0a\x80\x80\x40" . str_repeat('x', 1 << 20);
+            })());
+            \Rapira\log('buffered');
+            return;
         case 'stall':
-            $call->respond((function () use ($call) {
+            $call->respond((function () use ($call, $md) {
                 // 8 MiB is more than the 5 MiB connection flow-control window of the test client, which is DEFAULT_CONN_WINDOW of the hyper 1.12 HTTP/2 client. So the connection takes no other message while the client does not read
                 yield str_repeat('x', 8 * 1024 * 1024);
                 // hyper takes this message from the body and holds it until the window has room, so it polls the body no more
                 yield reply('1');
                 // the deadline of the call passes during the sleep
                 usleep(600_000);
-                \Rapira\log('expired', context: [
+                $state = [
                     'finalized' => $call->isFinalized(),
                     'cancelled' => $call->isCancelled(),
-                ]);
+                ];
+                foreach (['addBinaryHeader', 'addBinaryTrailer'] as $method) {
+                    try {
+                        $md->$method('x-late-bin', "\xff");
+                    } catch (\Throwable $e) {
+                        $state[$method] = $e::class;
+                    }
+                }
+                \Rapira\log('expired', context: $state);
                 try {
                     yield reply('2');
                     $next = 'none';
@@ -233,8 +250,14 @@ function serve(ServerStreamingCall $call): void
             ]);
             return;
         case 'late':
-            // the deadline of the call passes during the sleep
-            usleep(400_000);
+        case 'reset-before-start':
+            if ($probe === 'reset-before-start') {
+                \Rapira\log('before-reset');
+            }
+            $limit = microtime(true) + 5;
+            while (!$call->isCancelled() && microtime(true) < $limit) {
+                usleep(1_000);
+            }
             try {
                 $call->respond((function () {
                     \Rapira\log('started');
@@ -244,7 +267,7 @@ function serve(ServerStreamingCall $call): void
             } catch (WorkDiscardedException $e) {
                 $late = $e::class;
             }
-            \Rapira\log('late', context: ['result' => $late]);
+            \Rapira\log($probe, context: ['result' => $late]);
             return;
     }
 }
@@ -255,5 +278,5 @@ try {
         serve($d->receive());
     }
 } catch (ClosedException) {
-    // Every intake clone is gone.
+    // The intake is closed.
 }

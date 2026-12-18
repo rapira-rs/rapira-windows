@@ -21,8 +21,8 @@ use tests::grpc::{
 use tests::{fixture, server_log};
 
 use crate::harness::{
-    Spawn, calls, exited, http_raw, listen, logged_remote, plugin_error, send_ctrl_break, stop,
-    wait_log_contains,
+    Spawn, calls, exited, fixture_path, http_raw, listen, logged_remote, plugin_error,
+    send_ctrl_break, stop, wait_log_contains, wait_serving,
 };
 
 /// Logs a `call` record for each call and answers as the request metadata asks.
@@ -49,7 +49,6 @@ async fn each_protocol_reaches_php_over_the_wire() {
         php: bool,
     }
     let grpc: Fields = &[("content-type", "application/grpc"), ("te", "trailers")];
-    let over_limit = envelope(&vec![0; 4 * 1024 * 1024 + 1]);
     let cases = [
         Case {
             name: "grpc over h2c tcp",
@@ -230,24 +229,6 @@ async fn each_protocol_reaches_php_over_the_wire() {
             reply: Some(HI_FRAME),
             php: true,
         },
-        Case {
-            name: "message over 4 MiB",
-            wire: Wire::H2,
-            method: Method::POST,
-            path: ECHO_PATH,
-            // A short reply keeps a failure message short when the call reaches PHP.
-            headers: &[
-                ("content-type", "application/grpc"),
-                ("te", "trailers"),
-                ("x-reply", "ff"),
-            ],
-            body: &over_limit,
-            status: 200,
-            grpc_status: Some("8"),
-            content_type: None,
-            reply: Some(b""),
-            php: false,
-        },
     ];
 
     let srv = Spawn::grpc(wire_worker()).json_log().spawn();
@@ -294,119 +275,110 @@ async fn each_protocol_reaches_php_over_the_wire() {
     stop(srv).await;
 }
 
-/// The message limit is 4 MiB. The gRPC envelope adds five bytes: https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-HTTP2.md#requests. RESOURCE_EXHAUSTED is HTTP 429 for Connect: https://connectrpc.com/docs/protocol/#error-codes.
+/// The 4 MiB limit applies to the message after decompression. The envelope adds five wire bytes.
 #[tokio::test]
-async fn request_message_limit_excludes_the_envelope() {
+async fn message_limit_excludes_the_envelope() -> anyhow::Result<()> {
+    use flate2::{Compression, write::GzEncoder};
+    use prost::Message;
+
+    const LIMIT: usize = 4 * 1024 * 1024;
     struct Case {
         name: &'static str,
-        wire: Wire,
-        content_type: &'static str,
-        bytes: usize,
-        status: u16,
-        grpc_status: Option<&'static str>,
+        len: usize,
+        grpc_status: &'static str,
+        connect_status: u16,
     }
-    const LIMIT: usize = 4 * 1024 * 1024;
     let cases = [
         Case {
-            name: "connect at the message limit",
-            wire: Wire::Http1,
-            content_type: "application/proto",
-            bytes: LIMIT,
-            status: 200,
-            grpc_status: None,
+            name: "one byte below the message limit",
+            len: LIMIT - 1,
+            grpc_status: "0",
+            connect_status: 200,
         },
         Case {
-            name: "connect above the message limit",
-            wire: Wire::Http1,
-            content_type: "application/proto",
-            bytes: LIMIT + 1,
-            status: 429,
-            grpc_status: None,
+            name: "exactly at the message limit",
+            len: LIMIT,
+            grpc_status: "0",
+            connect_status: 200,
         },
         Case {
-            name: "grpc at the message limit",
-            wire: Wire::H2,
-            content_type: "application/grpc",
-            bytes: LIMIT,
-            status: 200,
-            grpc_status: Some("0"),
-        },
-        Case {
-            name: "grpc above the message limit",
-            wire: Wire::H2,
-            content_type: "application/grpc",
-            bytes: LIMIT + 1,
-            status: 200,
-            grpc_status: Some("8"),
-        },
-        Case {
-            name: "grpc-web at the message limit",
-            wire: Wire::Http1,
-            content_type: "application/grpc-web+proto",
-            bytes: LIMIT,
-            status: 200,
-            grpc_status: Some("0"),
-        },
-        Case {
-            name: "grpc-web above the message limit",
-            wire: Wire::Http1,
-            content_type: "application/grpc-web+proto",
-            bytes: LIMIT + 1,
-            status: 200,
-            grpc_status: Some("8"),
+            name: "one byte above the message limit",
+            len: LIMIT + 1,
+            grpc_status: "8",
+            connect_status: 429,
         },
     ];
-    let srv = Spawn::grpc(wire_worker()).json_log().spawn();
+    let srv = Spawn::grpc(fixture_path("grpc/echo-worker.php")).spawn();
+    let addr = listen(&srv);
+    let mut grpc = Conn::open(&addr, Wire::H2).await?;
+    let mut http = Conn::open(&addr, Wire::Http1).await?;
     for case in cases {
-        let mut message = vec![0x0a];
-        let mut length = case.bytes - 5;
-        while length >= 128 {
-            message.push((length as u8 & 0x7f) | 0x80);
-            length >>= 7;
-        }
-        message.push(length as u8);
-        message.resize(case.bytes, b'x');
-        let body = if case.grpc_status.is_some() {
-            envelope(&message)
-        } else {
-            message
-        };
-        let mut conn = Conn::open(&listen(&srv), case.wire).await.expect("connect");
-        let got = conn
+        // EchoRequest.text is field one. Its length takes four varint bytes at this size.
+        let message = "a".repeat(case.len - 5).encode_to_vec();
+        assert_eq!(message.len(), case.len, "{}", case.name);
+        let frame = envelope(&message);
+        let got = grpc.grpc(ECHO_PATH, &[], &frame).await?;
+        assert_eq!(
+            got.grpc_status(),
+            Some(case.grpc_status),
+            "gRPC: {}",
+            case.name
+        );
+        let web = http
             .send(
                 Method::POST,
                 ECHO_PATH,
-                &[
-                    ("content-type", case.content_type),
-                    ("te", "trailers"),
-                    ("x-reply", "ff"),
-                ],
-                &body,
+                &[("content-type", "application/grpc-web+proto")],
+                &frame,
             )
-            .await
-            .unwrap_or_else(|e| panic!("{}: {e:#}", case.name));
-        assert_eq!(got.status, case.status, "{}", case.name);
-        if let Some(status) = case.grpc_status {
-            let trailers = web_trailers(&got.body);
-            let actual = if case.content_type == "application/grpc-web+proto" {
-                trailers.get("grpc-status").and_then(|v| v.to_str().ok())
-            } else {
-                got.grpc_status()
-            };
-            assert_eq!(actual, Some(status), "{}", case.name);
-        } else if case.bytes > LIMIT {
-            let error: Value = serde_json::from_slice(&got.body).expect("Connect error");
-            assert_eq!(error["code"], "resource_exhausted", "{}", case.name);
+            .await?;
+        assert_eq!(
+            web_trailers(&web.body)["grpc-status"],
+            case.grpc_status,
+            "gRPC-Web: {}",
+            case.name
+        );
+        let connect = http
+            .send(
+                Method::POST,
+                ECHO_PATH,
+                &[("content-type", "application/proto")],
+                &message,
+            )
+            .await?;
+        assert_eq!(
+            connect.status, case.connect_status,
+            "Connect: {}",
+            case.name
+        );
+        if case.connect_status == 200 {
+            assert!(got.body == frame, "gRPC body: {}", case.name);
+            assert!(web.body.starts_with(&frame), "gRPC-Web body: {}", case.name);
+            assert!(connect.body == message, "Connect body: {}", case.name);
         } else {
-            assert_eq!(got.body.as_ref(), b"\xff", "{}", case.name);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&connect.body)?["code"],
+                "resource_exhausted",
+                "Connect error: {}",
+                case.name
+            );
         }
+        let mut gzip = GzEncoder::new(Vec::new(), Compression::fast());
+        gzip.write_all(&message)?;
+        let mut compressed = envelope(&gzip.finish()?);
+        compressed[0] = 1;
+        let got = grpc
+            .grpc(ECHO_PATH, &[("grpc-encoding", "gzip")], &compressed)
+            .await?;
+        assert_eq!(
+            got.grpc_status(),
+            Some(case.grpc_status),
+            "gzip: {}",
+            case.name
+        );
     }
-    assert_eq!(
-        calls(&srv).len(),
-        3,
-        "only messages within the limit reach PHP"
-    );
     stop(srv).await;
+    Ok(())
 }
 
 /// Sources: compression.md (a reply MAY use another compression or none), the grpc-go server (a reply uses the compressor of its request), the Connect protocol (Accept-Encoding for a unary reply), RFC 9110 section 12.5.5 (Vary), and the plugin README (gzip replies from 1 KiB).
@@ -992,50 +964,57 @@ async fn request_facts_reach_php() {
     stop(srv).await;
 }
 
-/// Sources: the contract gRPC README (the server enforces `Call\Context::$deadline`) and PROTOCOL-HTTP2 `grpc-timeout` (`200m` is 200 ms, status 4 is DEADLINE_EXCEEDED).
-#[tokio::test]
-async fn a_passed_deadline_drops_the_call() {
-    let srv = Spawn::grpc(fixture("grpc/unary-worker.php"))
-        .json_log()
-        .spawn();
-    let mut conn = Conn::open(&listen(&srv), Wire::H2).await.expect("connect");
-    // PHP holds the call until the plugin drops it.
-    let got = conn
-        .grpc(ECHO_PATH, &[("grpc-timeout", "200m")], &envelope(b"cancel"))
-        .await
-        .unwrap();
+#[derive(Clone, Copy)]
+struct TimeoutHeader<'a> {
+    name: &'a str,
+    value: &'a str,
+}
 
-    assert_eq!(got.grpc_status(), Some("4"), "{got:?}");
-    let cancel: Value =
-        serde_json::from_str(&server_log::wait_app_record(&srv.log_file(), "cancel")).unwrap();
-    assert_eq!(
-        cancel["cancelled"], true,
-        "the call must be dropped: {cancel}"
-    );
-    stop(srv).await;
+/// Keep the request stream open after an optional first message.
+async fn open_request(
+    addr: std::net::SocketAddr,
+    path: &str,
+    timeout: Option<TimeoutHeader<'_>>,
+    first: Option<Bytes>,
+) -> anyhow::Result<http::Response<hyper::body::Incoming>> {
+    struct Open(Option<Bytes>);
+    impl Body for Open {
+        type Data = Bytes;
+        type Error = Infallible;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+            match self.0.take() {
+                Some(first) => Poll::Ready(Some(Ok(Frame::data(first)))),
+                None => Poll::Pending,
+            }
+        }
+    }
+
+    let tcp = tokio::net::TcpStream::connect(addr).await?;
+    let (mut send, conn) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tcp)).await?;
+    tokio::spawn(conn);
+    let mut req = http::Request::post(format!("http://localhost{path}"))
+        .header("content-type", "application/grpc")
+        .header("te", "trailers");
+    if let Some(header) = timeout {
+        req = req.header(header.name, header.value);
+    }
+    Ok(send.send_request(req.body(Open(first))?).await?)
 }
 
 /// A request that announces a message and sends no byte of it ends at the configured deadline, on Connect over HTTP/1.1 and on gRPC over h2. Sources: the plugin README (`default_timeout_secs` is the timeout of a call that has none, `max_timeout_secs` reduces a longer client timeout to its value), the Connect protocol (`deadline_exceeded` is HTTP 504) and PROTOCOL-HTTP2 (status 4 is DEADLINE_EXCEEDED).
 #[tokio::test]
 async fn configured_timeouts_bound_a_stalled_request() {
-    /// An h2 request body that sends no frame and does not end.
-    struct Stalled;
-    impl Body for Stalled {
-        type Data = Bytes;
-        type Error = Infallible;
-        fn poll_frame(
-            self: Pin<&mut Self>,
-            _: &mut Context<'_>,
-        ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
-            Poll::Pending
-        }
-    }
     struct Case {
         name: &'static str,
         /// Http1 sends a Connect request, H2 a gRPC request.
         wire: Wire,
         /// The client timeout field.
-        timeout: Option<(&'static str, &'static str)>,
+        timeout: Option<TimeoutHeader<'static>>,
     }
     let cases = [
         Case {
@@ -1046,7 +1025,10 @@ async fn configured_timeouts_bound_a_stalled_request() {
         Case {
             name: "connect, client timeout above max_timeout_secs",
             wire: Wire::Http1,
-            timeout: Some(("connect-timeout-ms", "60000")),
+            timeout: Some(TimeoutHeader {
+                name: "connect-timeout-ms",
+                value: "60000",
+            }),
         },
         Case {
             name: "grpc, no client timeout",
@@ -1056,7 +1038,10 @@ async fn configured_timeouts_bound_a_stalled_request() {
         Case {
             name: "grpc, client timeout above max_timeout_secs",
             wire: Wire::H2,
-            timeout: Some(("grpc-timeout", "60S")),
+            timeout: Some(TimeoutHeader {
+                name: "grpc-timeout",
+                value: "60S",
+            }),
         },
     ];
 
@@ -1069,9 +1054,9 @@ async fn configured_timeouts_bound_a_stalled_request() {
         let started = Instant::now();
         match case.wire {
             Wire::Http1 => {
-                let field = case
-                    .timeout
-                    .map_or(String::new(), |(k, v)| format!("{k}: {v}\r\n"));
+                let field = case.timeout.map_or(String::new(), |header| {
+                    format!("{}: {}\r\n", header.name, header.value)
+                });
                 let request = format!(
                     "POST {ECHO_PATH} HTTP/1.1\r\nHost: e2e\r\nConnection: close\r\nContent-Type: application/proto\r\nContent-Length: 10\r\n{field}\r\n"
                 );
@@ -1087,21 +1072,9 @@ async fn configured_timeouts_bound_a_stalled_request() {
                 );
             }
             Wire::H2 => {
-                let tcp = tokio::net::TcpStream::connect(addr).await.expect("connect");
-                let (mut send, conn) =
-                    hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tcp))
-                        .await
-                        .expect("h2 handshake");
-                tokio::spawn(conn);
-                let mut req = http::Request::post(format!("http://localhost{ECHO_PATH}"))
-                    .header("content-type", "application/grpc")
-                    .header("te", "trailers");
-                if let Some((k, v)) = case.timeout {
-                    req = req.header(k, v);
-                }
-                let req = req.body(Stalled).expect("request");
                 let got = tokio::time::timeout(Duration::from_secs(10), async {
-                    let (parts, body) = send.send_request(req).await?.into_parts();
+                    let response = open_request(addr, ECHO_PATH, case.timeout, None).await?;
+                    let (parts, body) = response.into_parts();
                     let collected = body.collect().await?;
                     anyhow::Ok(Response {
                         status: parts.status.as_u16(),
@@ -1240,6 +1213,8 @@ async fn completed_rpc_bodies_do_not_limit_php_execution() {
     }
 }
 
+const REFLECTION: &str = "/grpc.reflection.v1.ServerReflection/ServerReflectionInfo";
+
 /// Sources: `grpc/health/v1/health.proto` (`HealthCheckRequest.service` and `HealthCheckResponse.status` are field 1, SERVING is 1), `grpc/reflection/v1/reflection.proto` (`list_services` is field 7), and PROTOCOL-HTTP2 (12 for an unknown method).
 #[tokio::test]
 async fn health_and_reflection_answer_from_the_plugin() {
@@ -1252,7 +1227,6 @@ async fn health_and_reflection_answer_from_the_plugin() {
         /// Bytes that the response body contains.
         reply: &'static [u8],
     }
-    const REFLECTION: &str = "/grpc.reflection.v1.ServerReflection/ServerReflectionInfo";
     let cases = [
         Case {
             name: "health check, whole server",
@@ -1324,6 +1298,7 @@ async fn health_and_reflection_answer_from_the_plugin() {
 #[tokio::test]
 async fn shutdown_joins_the_server_and_drops_every_intake_clone() {
     let srv = Spawn::grpc(wire_worker()).json_log().spawn();
+    wait_serving(&srv, "grpc", 1);
     let srv = stop(srv).await;
     assert_eq!(plugin_error(&srv), None);
 
@@ -1332,6 +1307,95 @@ async fn shutdown_joins_the_server_and_drops_every_intake_clone() {
         !server_log::app_contexts(&srv.log_file(), "closed").is_empty(),
         "every intake clone is gone"
     );
+}
+
+/// A reflection client sends ListServices and leaves the stream open for another request.
+async fn reflection_stream(srv: &crate::harness::Server) -> anyhow::Result<hyper::body::Incoming> {
+    let addr = listen(srv);
+    let first = envelope(b"\x3a\x00");
+    let response = open_request(
+        addr,
+        REFLECTION,
+        Some(TimeoutHeader {
+            name: "grpc-timeout",
+            value: "60S",
+        }),
+        Some(first.into()),
+    )
+    .await?;
+    let mut body = response.into_body();
+    let data = body
+        .frame()
+        .await
+        .expect("reflection reply")?
+        .into_data()
+        .unwrap();
+    let service = tests::grpc::ECHO_SERVICE.as_bytes();
+    assert!(data.windows(service.len()).any(|bytes| bytes == service));
+    Ok(body)
+}
+
+#[tokio::test]
+async fn built_in_streams_end_at_the_deadline_after_the_first_reply() -> anyhow::Result<()> {
+    let srv = Spawn::grpc(wire_worker())
+        .grpc_extra("reflection = true\ndefault_timeout_secs = 1\nmax_timeout_secs = 1")
+        .spawn();
+    let mut conn = Conn::open(&listen(&srv), Wire::Http1).await?;
+    let watch = tokio::time::timeout(
+        Duration::from_secs(5),
+        conn.send(
+            Method::POST,
+            "/grpc.health.v1.Health/Watch",
+            &[("content-type", "application/connect+proto")],
+            &envelope(b""),
+        ),
+    )
+    .await??;
+    drop(conn);
+    let frames = tests::grpc::envelopes(&watch.body);
+    let [first, end] = &frames[..] else {
+        panic!("{watch:?}")
+    };
+    assert_eq!(
+        (first.flags, &first.message[..]),
+        (0, &b"\x08\x01"[..]),
+        "SERVING"
+    );
+    assert_eq!(end.flags, 2);
+    let end: Value = serde_json::from_slice(&end.message)?;
+    assert_eq!(end["error"]["code"], "deadline_exceeded");
+
+    let response = tokio::time::timeout(Duration::from_secs(5), async {
+        reflection_stream(&srv)
+            .await?
+            .collect()
+            .await
+            .map_err(anyhow::Error::from)
+    })
+    .await??;
+    assert_eq!(
+        response.trailers().expect("reflection trailers")["grpc-status"],
+        "4"
+    );
+    stop(srv).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn drain_reports_an_open_reflection_call() -> anyhow::Result<()> {
+    // Leave 2 s after the drain grace for the plugin to report the timeout before forced exit.
+    let srv = Spawn::grpc(wire_worker())
+        .grpc_extra("reflection = true")
+        .toml("[server]\nstop_timeout_secs = 4")
+        .json_log()
+        .spawn();
+    let body = tokio::time::timeout(Duration::from_secs(5), reflection_stream(&srv)).await??;
+    send_ctrl_break(srv.pid());
+    let srv = exited(srv).await;
+    let error = plugin_error(&srv).expect("the drain cut the reflection call");
+    assert!(error.contains("grpc drain timed out"), "{error}");
+    drop(body);
+    Ok(())
 }
 
 /// The drain grace is `[server] stop_timeout_secs` less the smaller of 5 s and half of it: 4 s gives 2 s, and 1 s gives 500 ms.

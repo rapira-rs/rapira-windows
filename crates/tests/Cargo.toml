@@ -37,6 +37,7 @@ zstd = { workspace = true }
 # (build the rapira bin first): cargo test -p tests --test e2e --features e2e
 [features]
 e2e = []
+temporal = []
 
 [[test]]
 name = "e2e"

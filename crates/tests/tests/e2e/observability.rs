@@ -11,7 +11,7 @@ use tests::{StatusBody, drain_resp_deadline, poll, req};
 
 use crate::harness::{
     BOOT, Exited, Server, Spawn, diagnostics, fixture_path, free_port, get, http_get, http_raw,
-    php_version, rapira_version, scrape, wait_log_contains, wait_observability, wait_serving,
+    php_version, rapira_version, scrape, wait_log_contains, wait_serving,
 };
 
 const REQ: Duration = Duration::from_secs(10);
@@ -39,15 +39,12 @@ struct ObservedServer {
 
 /// Spawns one `[http]` pool of `worker_count` workers over `fixture`, with `pool` keys in `[http.pool]` and an `[observability]` listener on a free port.
 fn spawn_workers(fixture: &str, worker_count: usize, pool: &str, tables: &str) -> ObservedServer {
-    let observability = SocketAddr::from(([127, 0, 0, 1], free_port()));
     let srv = Spawn::http(Mode::Dispatcher, fixture_path(fixture))
         .workers(worker_count)
         .http_pool(pool)
-        .toml(&format!(
-            "[observability]\nlisten = \"{observability}\"\n{tables}\n"
-        ))
+        .observability(tables)
         .spawn();
-    wait_observability(&srv, observability);
+    let observability = srv.observability_addr();
     ObservedServer { srv, observability }
 }
 
@@ -432,18 +429,15 @@ fn full_queue_cancellation_and_timeout_have_distinct_totals() {
 
 #[test]
 fn readiness_checks_every_plugin_pool() {
-    let observability = SocketAddr::from(([127, 0, 0, 1], free_port()));
     let srv = Spawn::http(
         Mode::Dispatcher,
         fixture_path("lifecycle/metrics-worker.php"),
     )
     .with_grpc(fixture_path("lifecycle/dependency-boot-worker.php"))
     .grpc_pool("max_boot_failures = 0")
-    .toml(&format!(
-        "[observability]\nlisten = \"{observability}\"\n{METRICS}"
-    ))
+    .observability(METRICS)
     .spawn();
-    wait_observability(&srv, observability);
+    let observability = srv.observability_addr();
     assert!(wait_log_contains(&srv, "dependency down", BOOT));
     scrape_until(&srv, observability, "idle http worker", |s| {
         value(s, &workers("idle")) == 1

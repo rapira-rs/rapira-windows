@@ -6,13 +6,16 @@ use std::time::{Duration, Instant};
 use http::Method;
 use rapira_config::Mode;
 use serde_json::Value;
-use tests::grpc::{Conn as GrpcConn, ECHO_PATH, Fields, WATCH_PATH, Wire, envelope, envelopes};
+use tests::grpc::{
+    Conn as GrpcConn, ECHO_PATH, Fields, WATCH_PATH, Wire, echo, envelope, envelopes,
+};
 use tests::wire::submit;
 use tests::{StatusBody, drain, drain_resp_deadline, fixture, req, server_log};
 
 use crate::harness::{
-    Conn, Head, Spawn, diagnostics, fixture_path, http_get, listen, spooled_files, stop,
-    wait_handled, wait_log_contains, wait_metrics, wait_restarts, wait_serving,
+    Conn, EXIT_OK, Head, Spawn, assert_exit_code, diagnostics, fixture_path, http_get, listen,
+    send_ctrl_break, spooled_files, stop, wait_handled, wait_log_contains, wait_metrics,
+    wait_queued, wait_restarts, wait_serving,
 };
 
 const WAIT: Duration = Duration::from_secs(15);
@@ -21,12 +24,6 @@ const GRPC: Fields = &[("content-type", "application/grpc"), ("te", "trailers")]
 fn timeout_ini() -> String {
     std::fs::read_to_string(fixture("ini/timeout_tests/timeout.php.ini"))
         .expect("read timeout.php.ini")
-}
-
-/// Encodes `EchoRequest { text }` / `EchoResponse { text }` (field 1, length-delimited).
-fn echo_proto(text: &str) -> Vec<u8> {
-    assert!(text.len() < 128);
-    [&[0x0a, text.len() as u8], text.as_bytes()].concat()
 }
 
 /// Concurrent HTTP units interleave inside PHP Fibers, report peak `activeCount()`, and stop cleanly.
@@ -112,7 +109,7 @@ async fn concurrent_grpc_fibers_and_running_generator_guard() -> anyhow::Result<
         let cmd = case.cmd;
         let first = tokio::spawn(async move {
             let mut conn = GrpcConn::open(&addr, Wire::H2).await?;
-            conn.send(Method::POST, WATCH_PATH, GRPC, &envelope(&echo_proto(cmd)))
+            conn.send(Method::POST, WATCH_PATH, GRPC, &envelope(&echo(cmd)))
                 .await
         });
         // Wait until the first streaming Fiber suspended inside its generator before sending the second call.
@@ -122,13 +119,8 @@ async fn concurrent_grpc_fibers_and_running_generator_guard() -> anyhow::Result<
             .await?;
         let second = tokio::spawn(async move {
             let mut conn = GrpcConn::open(&addr, Wire::H2).await?;
-            conn.send(
-                Method::POST,
-                WATCH_PATH,
-                GRPC,
-                &envelope(&echo_proto("second")),
-            )
-            .await
+            conn.send(Method::POST, WATCH_PATH, GRPC, &envelope(&echo("second")))
+                .await
         });
 
         let (r1, r2) = tokio::time::timeout(WAIT, async {
@@ -143,7 +135,7 @@ async fn concurrent_grpc_fibers_and_running_generator_guard() -> anyhow::Result<
             .into_iter()
             .map(|e| e.message.to_vec())
             .collect();
-        let want1: Vec<Vec<u8>> = case.want_msgs.iter().map(|s| echo_proto(s)).collect();
+        let want1: Vec<Vec<u8>> = case.want_msgs.iter().map(|s| echo(s)).collect();
         assert_eq!(msgs1, want1, "{}", case.name);
 
         // Client 2 must fail with FailedPrecondition (code 9) and zero body messages (no stale message leak).
@@ -167,28 +159,32 @@ async fn concurrent_grpc_fibers_and_running_generator_guard() -> anyhow::Result<
     Ok(())
 }
 
-/// Capacity cap of 128 unsettled units: `tryReceive()` returns null, `receive(0)` throws `TimeoutException`, waiting `receive()` throws `\Error`, and finalizing one frees a slot.
+/// A cancelled exchange holds a slot until PHP releases it. A completed exchange frees its slot at once.
 #[test]
 fn capacity_cap_128_enforces_backpressure_and_control_plane() -> anyhow::Result<()> {
     let mut srv = Spawn::http(Mode::Dispatcher, fixture_path("multi_unit/cap128.php"))
         .json_log()
         .spawn();
 
-    // Submit 129 concurrent requests; worker holds 128, probes cap, frees 1, pulls #129.
-    let rxs: Vec<_> = (0..129)
+    // Keep the first exchange in PHP after the client leaves.
+    let mut first = Conn::open(srv.addr, WAIT)?;
+    first.send(b"GET /?phase=fill HTTP/1.1\r\nHost: e2e\r\n\r\n")?;
+    assert_eq!(first.read_head(WAIT)?.status, 200);
+    first.read_body_until(b"started", WAIT)?;
+    let rxs: Vec<_> = (1..130)
         .map(|i| submit(srv.addr, req(&format!("/?phase=fill&i={i}"))))
         .collect::<Result<_, _>>()?;
+    server_log::wait_app_record(&srv.log_file(), "cancel-first");
+    wait_queued(&srv, "http", 2);
+    first.leave();
 
     let mut probe: Option<Value> = None;
-    let mut extra: Option<String> = None;
     let mut ok_count = 0usize;
     for rx in rxs {
         let StatusBody { status, body } = drain(rx);
         assert_eq!(status, 200, "unexpected body: {body:?}");
         if body.starts_with('{') {
             probe = Some(serde_json::from_str(&body)?);
-        } else if body.starts_with("extra:") {
-            extra = Some(body);
         } else if body == "ok" {
             ok_count += 1;
         } else {
@@ -197,6 +193,7 @@ fn capacity_cap_128_enforces_backpressure_and_control_plane() -> anyhow::Result<
     }
     let probe = probe.expect("probe response");
     assert_eq!(probe["activeAtCap"], 128);
+    assert_eq!(probe["activeAfterCancel"], 127);
     assert_eq!(probe["tryAtCap"], "null");
     assert_eq!(probe["zeroAtCap"], "timeout");
     assert!(
@@ -211,10 +208,22 @@ fn capacity_cap_128_enforces_backpressure_and_control_plane() -> anyhow::Result<
             .is_some_and(|s| s.starts_with("error:") && s.contains("128")),
         "foreverAtCap={probe:?}"
     );
-    assert_eq!(extra.as_deref(), Some("extra:after1=127:now=128"));
-    assert_eq!(ok_count, 127);
+    assert_eq!(probe["activeWithExtra"], 128);
+    assert_eq!(probe["activeAfterFinish"], 127);
+    assert_eq!(probe["activeWithLast"], 128);
+    assert_eq!(ok_count, 128);
 
+    // A stop must deliver ClosedException even when the worker holds all 128 slots.
+    let close_rxs: Vec<_> = (0..128)
+        .map(|i| submit(srv.addr, req(&format!("/?phase=close-at-128&i={i}"))))
+        .collect::<Result<_, _>>()?;
+    server_log::wait_app_record(&srv.log_file(), "at-128");
+    // The intake closes after every HTTP connection ends. PHP still holds all 128 exchanges.
+    drop(close_rxs);
     srv.stop();
+    let closed = server_log::app_contexts(&srv.log_file(), "closed-at-128");
+    assert_eq!(closed.len(), 1);
+    assert_eq!(serde_json::from_str::<Value>(&closed[0])?["held"], 128);
     Ok(())
 }
 
@@ -267,10 +276,10 @@ fn max_requests_with_concurrent_units_respects_quota_and_recycles() -> anyhow::R
     Ok(())
 }
 
-/// A cancelled multipart unit keeps its spool file readable while another concurrent unit is pulled, drops and unlinks it once on unset, and counts `Event::Handled` once.
+/// A cancelled upload stays readable until PHP drops the exchange, even when the next pull ends the loop.
 #[test]
 fn cancelled_multipart_unit_keeps_spool_until_drop_and_counts_once() -> anyhow::Result<()> {
-    let srv = Spawn::http(
+    let mut srv = Spawn::http(
         Mode::Dispatcher,
         fixture_path("multi_unit/cancelled-multipart.php"),
     )
@@ -281,18 +290,21 @@ fn cancelled_multipart_unit_keeps_spool_until_drop_and_counts_once() -> anyhow::
     wait_serving(&srv, "http", 1);
 
     let body = "--B\r\ncontent-disposition: form-data; name=\"f\"; filename=\"a.bin\"\r\n\r\nPAYLOAD_ONE\r\n--B--\r\n";
-    let mut client = Conn::open(srv.addr, WAIT).expect("connect");
     let raw_req = format!(
         "POST /upload HTTP/1.1\r\nHost: e2e\r\nContent-Type: multipart/form-data; boundary=B\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
-    client.send(raw_req.as_bytes()).expect("send upload");
-    let Head { status, .. } = client.read_head(WAIT).expect("upload head");
-    assert_eq!(status, 200);
-    client.read_body_until(b"started\n", WAIT).expect("started");
-    server_log::wait_app_record(&srv.log_file(), "started");
-    client.leave();
+    let cancel_upload = || -> anyhow::Result<()> {
+        let mut client = Conn::open(srv.addr, WAIT)?;
+        client.send(raw_req.as_bytes())?;
+        let Head { status, .. } = client.read_head(WAIT)?;
+        assert_eq!(status, 200);
+        client.read_body_until(b"started\n", WAIT)?;
+        client.leave();
+        Ok(())
+    };
 
+    cancel_upload()?;
     let second = http_get(srv.addr, "/second", WAIT)
         .unwrap_or_else(|e| panic!("GET /second: {e}\n{}", diagnostics(&srv)));
     assert_eq!(second.status, 200);
@@ -314,6 +326,22 @@ fn cancelled_multipart_unit_keeps_spool_until_drop_and_counts_once() -> anyhow::
             == Some(0))
         .then_some(())
     });
+    cancel_upload()?;
+    send_ctrl_break(srv.pid());
+    assert!(
+        wait_log_contains(&srv, "drained cleanly; accept loop stopped", WAIT),
+        "http drain log missing\n{}",
+        diagnostics(&srv)
+    );
+    std::fs::write(srv.dir.join("http/read"), "")?;
+    assert_exit_code(srv.wait_exit(WAIT), EXIT_OK, &srv);
+    assert_eq!(std::fs::read_dir(srv.dir.join("uploads"))?.count(), 0);
+    let after = server_log::app_contexts(&srv.log_file(), "after drain");
+    assert_eq!(after.len(), 1, "{}", diagnostics(&srv));
+    assert_eq!(
+        serde_json::from_str::<Value>(&after[0])?,
+        serde_json::json!({"bytes":"PAYLOAD_ONE", "removed":true})
+    );
     Ok(())
 }
 
@@ -567,6 +595,30 @@ fn watchdog_during_parked_stream_write_is_not_swallowed_by_sibling_settle() -> a
     let next = drain(submit(srv.addr, req("/?mode=ok"))?);
     assert_eq!((next.status, next.body.as_str()), (200, "ok"));
     wait_restarts(&srv, "http", 1);
+    Ok(())
+}
+
+#[test]
+fn busy_receive_stops_with_idle_workers() -> anyhow::Result<()> {
+    let mut srv = Spawn::http(
+        Mode::Dispatcher,
+        fixture_path("multi_unit/concurrency-timers.php"),
+    )
+    .workers(4)
+    .toml("[server]\nstop_timeout_secs = 2")
+    .php_ini("max_execution_time = 0")
+    .json_log()
+    .spawn();
+
+    wait_serving(&srv, "http", 4);
+    let pending = submit(srv.addr, req("/?mode=busy-drain"))?;
+    server_log::wait_app_record(&srv.log_file(), "busy-receive");
+    drop(pending);
+    srv.stop();
+
+    let log = srv.log_file();
+    assert_eq!(server_log::app_contexts(&log, "busy-closed").len(), 1);
+    assert!(!std::fs::read_to_string(log)?.contains("stop deadline reached"));
     Ok(())
 }
 

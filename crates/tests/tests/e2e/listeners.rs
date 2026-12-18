@@ -26,7 +26,6 @@ fn the_default_server_port_is_the_bound_port() {
         /// The text before the port in the body line that names it.
         before_port: &'static str,
     }
-    let port_zero = SocketAddr::from(([127, 0, 0, 1], 0));
     let cases = [
         Case {
             name: "port 0 dispatcher serverPort()",
@@ -46,7 +45,6 @@ fn the_default_server_port_is_the_bound_port() {
     for case in cases {
         const WORKERS: usize = 2;
         let mut srv = Spawn::http(case.mode, tests::fixture(case.fixture))
-            .http_listen(port_zero)
             .workers(WORKERS)
             .json_log()
             .spawn();
@@ -79,7 +77,6 @@ fn the_default_server_port_is_the_bound_port() {
 fn grpc_logs_its_bound_port_once() {
     const WORKERS: usize = 2;
     let mut srv = Spawn::grpc(fixture_path(GRPC_ECHO))
-        .grpc_listen(SocketAddr::from(([127, 0, 0, 1], 0)))
         .workers(WORKERS)
         .json_log()
         .spawn();

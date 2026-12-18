@@ -1,23 +1,27 @@
 //! The accept loop, one connectrpc connection per socket, and the drain at the stop.
 
+use std::cell::RefCell;
 use std::convert::Infallible;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use bytes::Bytes;
+use connectrpc::ConnectError;
+use connectrpc::envelope::HEADER_SIZE;
+use connectrpc::http_body::{Body, Frame, SizeHint};
 use connectrpc::server::serve_connection;
+use connectrpc::service::DEFAULT_MAX_MESSAGE_SIZE;
 use connectrpc::{
-    Chain, CompressionRegistry, ConnectError, ConnectRpcService, ConnectionConfig, ConnectionInfo,
-    GzipProvider, Limits, Router, http,
+    Chain, CompressionRegistry, ConnectRpcBody, ConnectRpcService, ConnectionConfig,
+    ConnectionInfo, GzipProvider, Limits, Router, http,
 };
 use connectrpc_health::Status;
-use http_body::{Body, Frame, SizeHint};
 use hyper::body::Incoming;
 use rapira_net::{Connections, Serve};
 use rapira_otel::Otel;
@@ -28,11 +32,77 @@ use tokio_util::io::InspectWriter;
 use tower::Service as _;
 
 use crate::Server;
-use crate::dispatch::{InFlight, PhpDispatcher};
+use crate::dispatch::{PhpDispatcher, Routes, TIMED_REPLY};
 use crate::otel::ServerEndpoint;
 
-/// Maximum decoded message size (4 MiB). Framed protocols add a 5-byte envelope on the wire.
-const MAX_MESSAGE_SIZE: usize = 4 * 1024 * 1024;
+/// Counts one call in flight until it drops, also when the client leaves first.
+struct InFlight(Arc<AtomicUsize>);
+
+impl InFlight {
+    fn start(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Relaxed);
+        Self(Arc::clone(count))
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Relaxed);
+    }
+}
+
+/// Keep the call in the drain count until the transport drops the response body.
+struct ResponseBody {
+    inner: ConnectRpcBody,
+    timed_stream: Option<http::HeaderValue>,
+    _call: InFlight,
+}
+
+impl Body for ResponseBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        let body = self.get_mut();
+        if body.timed_stream.is_none() {
+            return Pin::new(&mut body.inner).poll_frame(cx);
+        }
+        // Check only a poll that consumed a new message or end; a later poll can return the payload of an envelope whose header is already sent.
+        TIMED_REPLY.sync_scope(RefCell::new(None), || {
+            let frame = Pin::new(&mut body.inner).poll_frame(cx);
+            if let Some(reply) = TIMED_REPLY.with(RefCell::take)
+                && let Err(err) = reply.finish()
+            {
+                body.inner = error_response(err, body.timed_stream.take()).into_body();
+                return Pin::new(&mut body.inner).poll_frame(cx);
+            }
+            frame
+        })
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+// ConnectRPC selects the error format from Content-Type alone.
+fn error_response(
+    error: ConnectError,
+    content_type: Option<http::HeaderValue>,
+) -> http::Response<ConnectRpcBody> {
+    let mut headers = http::HeaderMap::new();
+    if let Some(value) = content_type {
+        headers.insert(http::header::CONTENT_TYPE, value);
+    }
+    error.into_http_response(&headers)
+}
 
 const IDLE_ARMED: u8 = 0;
 const IDLE_DISARMED: u8 = 1;
@@ -131,14 +201,11 @@ where
 }
 
 /// Everything the accept loop hands to a connection, and the drain that follows it.
-#[derive(Clone)]
 struct Serving {
     service: ConnectRpcService<Chain<Router, PhpDispatcher>>,
     connection: ConnectionConfig,
-    health_rx: watch::Receiver<Status>,
-    health: Arc<Mutex<Option<watch::Sender<Status>>>>,
-    connections: Arc<Connections>,
-    /// The calls whose response is not complete: a unary call until its response is ready, and a stream of PHP until its body ends.
+    health: watch::Sender<Status>,
+    connections: Connections,
     inflight: Arc<AtomicUsize>,
 }
 
@@ -147,7 +214,7 @@ impl Serving {
     where
         I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let mut stop = self.health_rx.clone();
+        let mut stop = self.health.subscribe();
         let draining = stop.clone();
         // Trigger hyper's graceful_shutdown only for HTTP/2 (whose first server write starts with the 0 byte of the initial SETTINGS frame length: https://www.rfc-editor.org/rfc/rfc9113#section-3.4).
         // HTTP/1.1 keep-alive connections stay open to serve one final request with `Connection: close`.
@@ -167,23 +234,30 @@ impl Serving {
             let http1 = req.version() < http::Version::HTTP_2;
             let draining = draining.clone();
             let counted = InFlight::start(&inflight);
-            let headers = req.headers().clone();
+            let content_type = req.headers().get(http::header::CONTENT_TYPE).cloned();
             let idle_state = Arc::new(AtomicU8::new(IDLE_ARMED));
             let req = req.map(|body| IdleBody::new(body, idle_timeout, Arc::clone(&idle_state)));
             let call = service.call(req);
-            async move {
+            // Each RPC call has its own reply and deadline.
+            TIMED_REPLY.scope(RefCell::new(None), async move {
                 let response = call.await?;
                 // Disarm on return so long-lived bidi streams (reflection) are not cut between messages.
-                let timed_out = idle_state
-                    .compare_exchange(IDLE_ARMED, IDLE_DISARMED, Relaxed, Relaxed)
-                    .is_err()
-                    && idle_state.load(Relaxed) == IDLE_TIMED_OUT;
-                let mut response = if timed_out {
-                    ConnectError::deadline_exceeded("request body idle timeout")
-                        .into_http_response(&headers)
+                let mut response = if idle_state.swap(IDLE_DISARMED, Relaxed) == IDLE_TIMED_OUT {
+                    error_response(
+                        ConnectError::deadline_exceeded("request body idle timeout"),
+                        content_type,
+                    )
                 } else {
                     response
                 };
+                let mut timed_stream = None;
+                if let Some(reply) = TIMED_REPLY.with(RefCell::take) {
+                    if let Err(err) = reply.finish() {
+                        response = err.into_http_response(response.headers());
+                    } else if matches!(response.body(), ConnectRpcBody::Streaming(_)) {
+                        timed_stream = response.headers().get(http::header::CONTENT_TYPE).cloned();
+                    }
+                }
                 status_in_trailers(response.headers_mut());
                 if http1 && *draining.borrow() == Status::NotServing {
                     response.headers_mut().insert(
@@ -191,9 +265,12 @@ impl Serving {
                         http::HeaderValue::from_static("close"),
                     );
                 }
-                drop(counted);
-                Ok::<_, Infallible>(response)
-            }
+                Ok::<_, Infallible>(response.map(|inner| ResponseBody {
+                    inner,
+                    timed_stream,
+                    _call: counted,
+                }))
+            })
         });
         let connection = serve_connection(io, info, service, self.connection.clone(), async move {
             let _ = stop.changed().await;
@@ -207,10 +284,8 @@ impl Serving {
 
     /// Waits for the open connections after the listener stops or fails.
     async fn drain(self, run: Result<()>, grace: Duration) -> Result<()> {
-        if let Some(health) = self.health.lock().expect("health lock").take() {
-            health.send_replace(Status::NotServing);
-            drop(health);
-        }
+        self.health.send_replace(Status::NotServing);
+        drop(self.health);
         tracing::info!(target: "grpc", "draining open connections");
         let drained = self.connections.drain(grace).await;
         // An HTTP/1.1 connection that stays idle until the deadline holds no call, so only a call in flight fails the drain.
@@ -249,8 +324,10 @@ impl Serve for Serving {
 
 /// A gRPC error carries its whole status in the trailers. connectrpc also copies the code and the message into the head. A client that takes the status from the head, such as tonic, then drops the details and the trailers. See https://github.com/connectrpc/connect-rust/issues/286. Only that copy puts these fields in a head, because PHP cannot set a `grpc-` field.
 fn status_in_trailers(headers: &mut http::HeaderMap) {
-    headers.remove("grpc-status");
-    headers.remove("grpc-message");
+    const GRPC_STATUS: http::HeaderName = http::HeaderName::from_static("grpc-status");
+    if headers.remove(&GRPC_STATUS).is_some() {
+        headers.remove("grpc-message");
+    }
 }
 
 pub(crate) async fn serve(
@@ -261,159 +338,42 @@ pub(crate) async fn serve(
     drain_grace: Duration,
 ) -> Result<()> {
     let inflight = Arc::new(AtomicUsize::new(0));
-    let dispatcher = PhpDispatcher {
+    let dispatcher = PhpDispatcher(Arc::new(Routes {
         schema: server.schema,
         intake,
-        inflight: Arc::clone(&inflight),
         tracer: otel.as_deref().map(Otel::tracer),
         server_addr: Some(ServerEndpoint::from_addr(*server.listener.addr())),
-    };
+    }));
     // The plugin routes come first, so a configured service cannot hide health or reflection.
     let mut service = ConnectRpcService::new(Chain(server.router, dispatcher))
+        // Only the wire limit includes the envelope. ConnectRPC checks the message size separately.
         .with_limits(
-            Limits::default()
-                .with_max_message_size(MAX_MESSAGE_SIZE)
-                .with_max_request_body_size(MAX_MESSAGE_SIZE + 5),
+            Limits::default().with_max_request_body_size(DEFAULT_MAX_MESSAGE_SIZE + HEADER_SIZE),
         )
         .with_deadline_policy(server.deadlines)
         // The default registry offers every codec that the build compiles, zstd included.
         // The default policy compresses a reply of 1 KiB or more for a client that accepts gzip. The dispatcher turns it off per reply.
         .with_compression(CompressionRegistry::new().register(GzipProvider::default()));
-    // Interceptors cover GET and POST requests to every route: PHP, health, reflection and unknown paths.
+    // The chain applies to PHP, health, reflection and unknown RPC paths.
     for interceptor in server.interceptors {
         service = service.with_interceptor_arc(interceptor);
     }
-    let health_rx = server.health.subscribe();
-    let serving = Serving {
+    let serving = Arc::new(Serving {
         service,
         connection: server.connection,
-        health_rx,
-        health: Arc::new(Mutex::new(Some(server.health))),
-        connections: Arc::new(Connections::default()),
+        health: server.health,
+        connections: Connections::default(),
         inflight,
-    };
-    let run = server.listener.run(stop, serving.clone()).await;
+    });
+    let run = server.listener.run(stop, Arc::clone(&serving)).await;
+    let serving = Arc::into_inner(serving).expect("the accept loop has stopped");
     serving.drain(run, drain_grace).await
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{HashMap, VecDeque};
-    use std::sync::atomic::AtomicBool;
-
-    use buffa_descriptor::DescriptorPool;
-    use rapira_sapi::queue::PoolQueue;
-
     use super::*;
-    use crate::schema::Schema;
-
-    fn test_serving() -> (Serving, watch::Receiver<Status>, Arc<AtomicUsize>) {
-        let (_queue, intake) = PoolQueue::new();
-        let schema = Arc::new(Schema {
-            pool: Arc::new(DescriptorPool::decode(&[]).expect("empty descriptor pool")),
-            methods: HashMap::new(),
-            services: Vec::new(),
-        });
-        let inflight = Arc::new(AtomicUsize::new(0));
-        let dispatcher = PhpDispatcher {
-            schema,
-            intake,
-            inflight: Arc::clone(&inflight),
-            tracer: None,
-            server_addr: None,
-        };
-        let service = ConnectRpcService::new(Chain(Router::new(), dispatcher));
-        let (health_tx, health_rx) = watch::channel(Status::Serving);
-        let serving = Serving {
-            service,
-            connection: ConnectionConfig::default(),
-            health_rx: health_rx.clone(),
-            health: Arc::new(Mutex::new(Some(health_tx))),
-            connections: Arc::new(Connections::default()),
-            inflight: Arc::clone(&inflight),
-        };
-        (serving, health_rx, inflight)
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn drain_runs_after_listener_error_and_preserves_primary_error() {
-        struct Case {
-            name: &'static str,
-            run_err: Option<&'static str>,
-            connection_finishes: bool,
-            want_err_contains: Option<&'static str>,
-        }
-        let cases = [
-            Case {
-                name: "clean stop drains active connection and returns Ok",
-                run_err: None,
-                connection_finishes: true,
-                want_err_contains: None,
-            },
-            Case {
-                name: "listener error drains active connection before returning listener error",
-                run_err: Some("listener failed"),
-                connection_finishes: true,
-                want_err_contains: Some("listener failed"),
-            },
-            Case {
-                name: "listener error with stuck inflight call drains for grace and returns listener error",
-                run_err: Some("listener failed"),
-                connection_finishes: false,
-                want_err_contains: Some("listener failed"),
-            },
-            Case {
-                name: "clean stop with stuck inflight call returns drain timeout error",
-                run_err: None,
-                connection_finishes: false,
-                want_err_contains: Some("grpc drain timed out"),
-            },
-        ];
-
-        for case in cases {
-            let (serving, mut health_rx, inflight) = test_serving();
-            let finished = Arc::new(AtomicBool::new(false));
-            let finished_clone = Arc::clone(&finished);
-            let inflight_clone = Arc::clone(&inflight);
-            let mut conn_health = health_rx.clone();
-            let finishes = case.connection_finishes;
-            serving.connections.spawn(async move {
-                let _guard = InFlight::start(&inflight_clone);
-                if finishes {
-                    let _ = conn_health.wait_for(|&s| s == Status::NotServing).await;
-                    finished_clone.store(true, Relaxed);
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            });
-            tokio::task::yield_now().await;
-
-            let run = match case.run_err {
-                Some(msg) => Err(anyhow!(msg)),
-                None => Ok(()),
-            };
-            let got = serving.drain(run, Duration::from_millis(30)).await;
-            assert_eq!(
-                *health_rx.borrow_and_update(),
-                Status::NotServing,
-                "{}",
-                case.name
-            );
-            assert_eq!(
-                finished.load(Relaxed),
-                case.connection_finishes,
-                "{}",
-                case.name
-            );
-            match case.want_err_contains {
-                None => assert!(got.is_ok(), "{}: got={got:?}", case.name),
-                Some(needle) => {
-                    let msg = format!("{:#}", got.expect_err(case.name));
-                    assert!(msg.contains(needle), "{}: msg={msg}", case.name);
-                }
-            }
-        }
-    }
+    use std::collections::VecDeque;
 
     enum BodyEvent {
         Data(&'static [u8]),

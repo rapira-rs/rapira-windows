@@ -5,7 +5,7 @@ use tests::{StatusBody, fixture};
 
 use super::harness::{
     Conn, Spawn, assert_exit_code, diagnostics, http_get, send_ctrl_break, toml_string,
-    wait_log_contains,
+    wait_log_contains, wait_serving,
 };
 
 const T: Duration = Duration::from_secs(10);
@@ -135,6 +135,7 @@ fn a_second_ctrl_break_forces_exit_during_drain_and_php_join() {
 #[test]
 fn clean_shutdown_finishes_the_response_and_removes_the_locked_pidfile() {
     let mut srv = server(6);
+    wait_serving(&srv, "http", 1);
     let pidfile = srv.dir.join("server.pid");
     assert_eq!(
         std::fs::read_to_string(&pidfile).unwrap().trim(),

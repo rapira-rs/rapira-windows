@@ -3,7 +3,7 @@ use std::net::TcpListener;
 use std::time::{Duration, Instant};
 
 use rapira_config::Mode;
-use tests::{StatusBody, fixture, poll, server_log};
+use tests::{StatusBody, fixture, server_log};
 
 use crate::harness::{
     Conn, Spawn, assert_exit_code, fixture_path, http_get, listen, wait_log_contains,
@@ -101,8 +101,7 @@ async fn a_blocked_worker_recovers_while_its_sibling_and_another_pool_serve() ->
         "{}",
         std::fs::read_to_string(srv.log_file())?
     );
-    let sibling = http_get(srv.addr, "/?app", WAIT)?;
-    assert_eq!(sibling.status, 200);
+    assert_eq!(http_get(srv.addr, "/", WAIT)?.status, 200);
     let echo = tokio::time::timeout(WAIT, async {
         let mut grpc = Grpc::open(&listen(&srv), Wire::H2).await?;
         grpc.grpc(ECHO_PATH, &[], HI_FRAME).await
@@ -114,12 +113,16 @@ async fn a_blocked_worker_recovers_while_its_sibling_and_another_pool_serve() ->
     tokio::time::sleep(Duration::from_millis(1100)).await;
     drop(held);
     assert_eq!(slow.read_head(WAIT)?.status, 500);
-    // A different app token proves the worker that was blocked served again.
-    poll(WAIT, || {
-        let next = http_get(srv.addr, "/?app", Duration::from_secs(1)).ok()?;
-        (next.status == 200 && next.body.len() == 16 && next.body != sibling.body).then_some(())
-    })
-    .expect("the recovered app served no request");
+    wait_recycled(&srv, "http");
+    wait_serving(&srv, "http", 2);
+
+    // Sequential requests can all reach the same idle worker. Hold one read until the other worker replies.
+    let mut reading = Conn::open(srv.addr, WAIT)?;
+    reading.send(format!("GET /?read={port} HTTP/1.0\r\n\r\n").as_bytes())?;
+    let (held, _) = tokio::time::timeout(WAIT, peer.accept()).await??;
+    assert_eq!(http_get(srv.addr, "/", WAIT)?.status, 200);
+    drop(held);
+    assert_eq!(reading.read_head(WAIT)?.status, 200);
     let records = server_log::records(&srv.log_file());
     assert_eq!(
         records

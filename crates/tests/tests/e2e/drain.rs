@@ -3,8 +3,8 @@ use std::time::Duration;
 use rapira_config::Mode;
 
 use crate::harness::{
-    Conn, EXIT_OK, Head, Spawn, assert_exit_code, diagnostics, exited, fixture_path, listen,
-    plugin_error, send_ctrl_break, wait_log_contains, wait_serving,
+    Conn, EXIT_OK, Head, Server, Spawn, assert_exit_code, diagnostics, exited, fixture_path,
+    listen, plugin_error, send_ctrl_break, wait_log_contains, wait_serving,
 };
 
 const READ: Duration = Duration::from_secs(10);
@@ -30,6 +30,32 @@ fn field<'a>(head: &'a Head, name: &str) -> Option<&'a str> {
         .map(|(_, v)| v.as_str())
 }
 
+fn hold_post(srv: &Server) -> Conn {
+    let mut held = Conn::open(srv.addr, READ).expect("connect for the held POST");
+    held.send(b"POST / HTTP/1.1\r\nHost: e2e\r\nExpect: 100-continue\r\nContent-Length: 1\r\n\r\n")
+        .expect("send the POST headers");
+    assert_eq!(held.read_head(READ).expect("interim response").status, 100);
+    held
+}
+
+#[test]
+fn a_stalled_request_does_not_prevent_shutdown() {
+    let mut srv = Spawn::http(
+        Mode::Dispatcher,
+        fixture_path("lifecycle/boot-log-worker.php"),
+    )
+    .toml("[server]\nstop_timeout_secs = 2")
+    .spawn();
+    wait_serving(&srv, "http", 1);
+    let mut held = hold_post(&srv);
+    send_ctrl_break(srv.pid());
+    assert_exit_code(srv.wait_exit(READ), EXIT_OK, &srv);
+    let log = std::fs::read_to_string(srv.log_file()).unwrap();
+    assert!(log.contains("http drain timed out"), "{log}");
+    assert!(!log.contains("stop deadline reached"), "{log}");
+    assert!(held.read_head(READ).is_err());
+}
+
 /// During a stop, each accepted HTTP connection gets its last response with `connection: close`.
 #[test]
 fn a_stopping_server_answers_requests_on_its_http_connections() {
@@ -48,10 +74,7 @@ fn a_stopping_server_answers_requests_on_its_http_connections() {
         .collect();
     let mut fresh = Conn::open(srv.addr, READ).expect("connect before the stop");
     // The 100 response on the next connection proves that the listener accepted both. The POST holds drain until the test sends its body.
-    let mut held = Conn::open(srv.addr, READ).expect("connect for the held POST");
-    held.send(b"POST / HTTP/1.1\r\nHost: e2e\r\nExpect: 100-continue\r\nContent-Length: 1\r\n\r\n")
-        .expect("send the POST headers");
-    assert_eq!(held.read_head(READ).expect("interim response").status, 100);
+    let mut held = hold_post(&srv);
     send_ctrl_break(srv.pid());
     assert!(
         wait_log_contains(&srv, "draining 6 open connections", READ),

@@ -1,9 +1,11 @@
 use anyhow::{Context, bail, ensure};
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
 mod logging;
 mod pack;
+mod php;
 mod pidfile;
 mod server;
 mod settings;
@@ -11,10 +13,17 @@ mod settings;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-/// The class registration functions of the linked plugins. MINIT calls them in this order.
-static PLUGIN_REGISTERS: [unsafe extern "C" fn(); 2] = [
-    rapira_http::rapira_http_register_classes,
-    rapira_grpc::rapira_grpc_register_classes,
+/// The lifecycle hooks of the linked server plugins. MINIT, RSHUTDOWN, and request teardown call them in this order in `rapira serve`.
+const PLUGIN_HOOKS: &[rapira_sapi::PluginHooks] = &[
+    rapira_sapi::PluginHooks::classes(rapira_http::rapira_http_register_classes),
+    rapira_sapi::PluginHooks::classes(rapira_grpc::rapira_grpc_register_classes),
+    rapira_sapi::PluginHooks {
+        register_classes: Some(rapira_kv::rapira_kv_register_classes),
+        rshutdown: Some(rapira_kv::rapira_kv_rshutdown),
+        forget: Some(rapira_kv::rapira_kv_forget),
+    },
+    #[cfg(feature = "temporal")]
+    rapira_sapi::PluginHooks::classes(rapira_temporal::rapira_temporal_register_classes),
 ];
 
 #[derive(Parser)]
@@ -33,6 +42,8 @@ enum Commands {
     Serve(ServeArgs),
     /// Pack a PHP application directory into a standalone executable.
     Pack(pack::PackArgs),
+    /// Run a PHP script with the embedded interpreter.
+    Php(php::PhpArgs),
 }
 
 #[derive(Args)]
@@ -42,9 +53,13 @@ struct ServeArgs {
     config: PathBuf,
 }
 
-fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<ExitCode> {
     let cli = Cli::parse();
     match cli.command {
+        Some(Commands::Php(args)) => {
+            ensure!(cli.extract_dir.is_none(), "--extract-dir cannot be combined with php");
+            return php::run(args).map(ExitCode::from);
+        }
         Some(Commands::Serve(args)) => {
             if cli.extract_dir.is_some() {
                 bail!(
@@ -97,7 +112,7 @@ fn main() -> anyhow::Result<()> {
                 };
                 let settings = settings::resolve(&config_path)?;
                 logging::init(&settings.log);
-                return server::serve(settings, php_ini);
+                return server::serve(settings, php_ini).map(|()| ExitCode::SUCCESS);
             }
             if cli.extract_dir.is_some() {
                 bail!("--extract-dir requires an embedded application bundle");
@@ -107,4 +122,5 @@ fn main() -> anyhow::Result<()> {
             Ok(())
         }
     }
+    .map(|()| ExitCode::SUCCESS)
 }

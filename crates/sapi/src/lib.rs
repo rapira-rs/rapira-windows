@@ -1,12 +1,14 @@
 pub mod bindings;
 
 pub mod callbacks;
+mod cli;
 mod context;
 mod diagnostics;
 mod engine;
 mod env;
 pub mod exchange;
 pub mod exit;
+pub mod future;
 mod log;
 mod module;
 mod otel;
@@ -26,8 +28,9 @@ pub mod zend;
 use std::ffi::c_int;
 
 pub use bindings::*;
+pub use cli::{CliIniConfig, run_cli};
 pub use context::HttpIdentity;
-pub use engine::{Engine, PhpIni, linked_php_version};
+pub use engine::{Engine, PhpIni, PluginHooks, linked_php_version};
 pub use types::{Addr, CgiExchange, CgiResponder, Request};
 
 // Hardcode Zend status codes because bindgen names differ across PHP versions.
@@ -41,8 +44,7 @@ unsafe extern "C" {
     // Defer boot-registered shutdown functions until cycle teardown (module.c).
     pub(crate) fn rapira_stash_boot_shutdown_functions();
     pub(crate) fn rapira_request_activate() -> c_int;
-    // Install the post reader and activate hook after MINIT (module.c).
-    pub(crate) fn rapira_register_post_reader();
+    pub(crate) fn rapira_install_request_hooks();
     // Set the OPcache restart hook in PHP from C so MSVC links the import symbol directly.
     pub(crate) fn rapira_set_opcache_restart_hook(
         hook: Option<unsafe extern "C" fn(reason: c_int)>,
@@ -57,7 +59,10 @@ unsafe extern "C" {
         rv: *mut zval,
         ce: *mut zend_class_entry,
     ) -> *mut std::ffi::c_void;
-    // C shim over rapira_rs_ub_write so client-abort bailouts do not unwind across Rust.
+    pub(crate) fn rapira_clear_had_fatal();
+    pub(crate) fn rapira_take_had_fatal() -> bool;
+    // Keep PHP header callbacks and client aborts in C so bailouts cannot cross Rust frames.
+    pub(crate) fn rapira_flush(server_context: *mut std::ffi::c_void);
     pub(crate) fn rapira_ub_write(str_: *const std::os::raw::c_char, len: usize) -> usize;
 
     pub(crate) fn rapira_run_handler(

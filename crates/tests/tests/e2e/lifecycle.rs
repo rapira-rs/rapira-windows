@@ -1,91 +1,9 @@
 use crate::harness::*;
 use rapira_config::Mode;
-use std::io;
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tests::wire::submit;
 use tests::{StatusBody, drain_resp, drain_resp_deadline, poll, req, server_log};
-
-#[derive(Default)]
-struct Tally {
-    ok: u64,
-    failed: u64,
-    refused: u64,
-    dropped: u64,
-    last_err: Option<String>,
-}
-
-struct Storm {
-    stop: Arc<AtomicBool>,
-    threads: Vec<JoinHandle<Tally>>,
-}
-
-impl Storm {
-    fn halt(self) -> Tally {
-        self.stop.store(true, Ordering::Relaxed);
-        let mut total = Tally::default();
-        for thread in self.threads {
-            let part = thread.join().expect("storm client thread");
-            total.ok += part.ok;
-            total.failed += part.failed;
-            total.refused += part.refused;
-            total.dropped += part.dropped;
-            if total.last_err.is_none() {
-                total.last_err = part.last_err;
-            }
-        }
-        total
-    }
-}
-
-fn storm(addr: std::net::SocketAddr, threads: usize) -> Storm {
-    let stop = Arc::new(AtomicBool::new(false));
-    let handles = (0..threads)
-        .map(|_| {
-            let stop = Arc::clone(&stop);
-            std::thread::spawn(move || {
-                let mut tally = Tally::default();
-                while !stop.load(Ordering::Relaxed) {
-                    match http_get(addr, "/", Duration::from_secs(10)) {
-                        Ok(StatusBody { status: 200, .. }) => tally.ok += 1,
-                        Ok(StatusBody { status: code, .. }) => {
-                            tally.failed += 1;
-                            tally.last_err = Some(format!("status {code}"));
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
-                            tally.refused += 1;
-                            tally.last_err = Some(e.to_string());
-                        }
-                        Err(e)
-                            if matches!(
-                                e.kind(),
-                                io::ErrorKind::ConnectionReset
-                                    | io::ErrorKind::ConnectionAborted
-                                    | io::ErrorKind::UnexpectedEof
-                                    | io::ErrorKind::BrokenPipe
-                            ) =>
-                        {
-                            tally.dropped += 1;
-                            tally.last_err = Some(e.to_string());
-                        }
-                        Err(e) => {
-                            tally.failed += 1;
-                            tally.last_err = Some(e.to_string());
-                        }
-                    }
-                }
-                tally
-            })
-        })
-        .collect();
-    Storm {
-        stop,
-        threads: handles,
-    }
-}
 
 #[test]
 fn retained_spl_tempfile_survives_next_request() {
@@ -160,6 +78,58 @@ fn an_idle_server_stops_on_ctrl_break() {
         send_ctrl_break(srv.pid());
         assert_exit_code(srv.wait_exit(STOP_BUDGET), EXIT_OK, &srv);
     }
+}
+
+#[test]
+fn the_server_replaces_a_stale_pidfile() -> anyhow::Result<()> {
+    let dir = scratch_dir();
+    let pidfile = dir.join("rapira.pid");
+    std::fs::write(&pidfile, "1234567890\n")?;
+    let mut srv = Spawn::http(Mode::Dispatcher, fixture_path("shared/echo-worker.php"))
+        .toml(&format!(
+            "[server]\npidfile = {}",
+            toml_string(&pidfile.to_string_lossy())
+        ))
+        .spawn();
+    wait_serving(&srv, "http", 1);
+    assert_eq!(
+        std::fs::read_to_string(&pidfile)?.trim(),
+        srv.pid().to_string()
+    );
+    srv.stop();
+    assert!(!pidfile.try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn a_fatal_opcache_exit_removes_the_pidfile_and_spool() -> anyhow::Result<()> {
+    if php_version().starts_with("8.4.") && php_extension("php_opcache.dll").is_none() {
+        tests::assert_skip_allowed("opcache");
+        return Ok(());
+    }
+    let dir = scratch_dir();
+    let pidfile = dir.join("rapira.pid");
+    let uploads = dir.join("uploads");
+    let ini = std::fs::read_to_string(tests::fixture("ini/shared/php.ini"))?;
+    let Exited { status, log } =
+        Spawn::http(Mode::Dispatcher, fixture_path("shared/echo-worker.php"))
+            .toml(&format!(
+                "[server]\npidfile = {}",
+                toml_string(&pidfile.to_string_lossy())
+            ))
+            .http_extra(&format!(
+                "[http.uploads]\ndir = {}",
+                toml_string(&uploads.to_string_lossy())
+            ))
+            .php_ini(&format!(
+                "{ini}\nopcache.enable = 1\nopcache.file_cache_only = 1\n"
+            ))
+            .boot_failure();
+    assert_eq!(status.code(), Some(-2), "{log}");
+    assert!(log.contains("opcache.file_cache_only"), "{log}");
+    assert!(!pidfile.try_exists()?);
+    assert!(std::fs::read_dir(uploads)?.next().is_none());
+    Ok(())
 }
 
 /// The held request keeps the stop open. The pidfile names the server until it exits.
@@ -310,7 +280,7 @@ fn queued_clients_gone_do_not_use_the_max_requests_quota() -> anyhow::Result<()>
     Ok(())
 }
 
-/// max_requests = 2 is a quota of 3, so the storm recycles the app many times. Each recycle boots the app again in the same process, and no request fails.
+/// With max_requests = 2 the app restarts after three requests. Keep clients active across two restarts.
 #[test]
 fn max_requests_restarts_the_app_without_losing_requests() {
     struct Case {
@@ -336,8 +306,12 @@ fn max_requests_restarts_the_app_without_losing_requests() {
             .json_log()
             .spawn();
         wait_serving(&srv, "http", 1);
+        let log = srv.log_file();
         let storm = storm(srv.addr, 8);
-        std::thread::sleep(Duration::from_secs(2));
+        // Each request opens a socket. Stop after the third boot to limit port use on fast runners.
+        let restarted = poll(Duration::from_secs(2), || {
+            (server_log::app_contexts(&log, "booted").len() >= 3).then_some(())
+        });
         let tally = storm.halt();
         assert_eq!(
             (tally.failed, tally.refused, tally.dropped),
@@ -348,10 +322,9 @@ fn max_requests_restarts_the_app_without_losing_requests() {
             diagnostics(&srv)
         );
         assert!(tally.ok > 0, "{}: the storm got no response", case.name);
-        let log = srv.log_file();
         assert!(
-            server_log::app_contexts(&log, "booted").len() >= 2,
-            "{}: the app booted again\n{}",
+            restarted.is_some(),
+            "{}: the app did not restart twice\n{}",
             case.name,
             diagnostics(&srv)
         );
@@ -433,7 +406,6 @@ fn a_boot_failure_limit_in_one_worker_stops_a_pool_that_never_served() {
 /// One worker serves each request while the other retries past the boot failure limit.
 #[test]
 fn a_failing_worker_retries_next_to_a_serving_worker() {
-    let observability = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
     let srv = Spawn::http(
         Mode::Dispatcher,
         fixture_path("lifecycle/lock-boot-worker.php"),
@@ -441,10 +413,9 @@ fn a_failing_worker_retries_next_to_a_serving_worker() {
     .workers(2)
     .http_pool("max_boot_failures = 2")
     .json_log()
-    .toml(&format!(
-        "[observability]\nlisten = \"{observability}\"\n[observability.metrics]\n[observability.probes]"
-    ))
+    .observability("[observability.metrics]\n[observability.probes]")
     .spawn();
+    let observability = srv.observability_addr();
     wait_serving(&srv, "http", 1);
     poll(Duration::from_secs(10), || {
         (server_log::app_contexts(&srv.log_file(), "boot lock held").len() >= 3).then_some(())
@@ -634,27 +605,30 @@ fn chunked_body_over_the_cap_answers_413() {
     assert_eq!(status, 413, "\n{}", diagnostics(&srv));
 }
 
-/// An under-cap chunked body dispatches normally. This shows that the cap check is not too strict.
+/// PHP gets the body bytes and the original fields. Request trailers stay separate.
 #[test]
-fn chunked_body_under_the_cap_is_served() {
+fn chunked_body_under_the_cap_keeps_data_and_ignores_trailers() {
     let srv = Spawn::http(
         Mode::Dispatcher,
-        fixture_path("lifecycle/fidelity-worker.php"),
+        tests::fixture("dispatcher/request-worker.php"),
     )
     .http_extra("max_body_size_mb = 1")
     .spawn();
-    wait_serving(&srv, "http", 1);
-
-    let mut c = Conn::open(srv.addr, Duration::from_secs(10)).expect("connect");
-    c.send(
-        b"POST / HTTP/1.1\r\nHost: e2e\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+    let response = http_raw(
+        srv.addr,
+        b"POST / HTTP/1.1\r\nHost: e2e\r\nTransfer-Encoding: chunked\r\n\
+          X-Probe: first\r\nTrailer: X-Probe\r\nConnection: close\r\n\r\n\
+          2\r\nhe\r\n3\r\nllo\r\n0\r\nX-Probe: last\r\n\r\n",
+        Duration::from_secs(10),
     )
-    .expect("head");
-    c.send(b"5\r\nhello\r\n0\r\n\r\n").expect("body");
-    let status = c.read_head(Duration::from_secs(10)).expect("head").status;
-    assert_eq!(status, 200, "\n{}", diagnostics(&srv));
-    c.read_body_until(b"ok", Duration::from_secs(10))
-        .expect("body");
+    .expect("chunked request");
+    assert_eq!(response.status, 200, "{}", diagnostics(&srv));
+    let body = std::str::from_utf8(&response.body).unwrap();
+    assert!(body.split('\n').any(|line| line == "body=hello"), "{body}");
+    assert!(
+        body.split('\n').any(|line| line == "x-probe=first"),
+        "{body}"
+    );
 }
 
 /// A chunked body that does not decode answers 400 before dispatch. The fixture answers 200 to each request it gets, so a 400 shows that PHP did not get the request.

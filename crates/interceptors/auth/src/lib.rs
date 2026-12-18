@@ -91,7 +91,7 @@ fn token_digest(token: &[u8]) -> [u8; 32] {
 }
 
 /// Reads one token per line and skips blank lines and `#` lines. Strips a leading UTF-8 BOM. An error names the line, never its text.
-fn parse(text: &str) -> anyhow::Result<Vec<String>> {
+fn parse(text: &str) -> anyhow::Result<Vec<&str>> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut tokens = Vec::new();
     for (i, line) in text.lines().enumerate() {
@@ -102,7 +102,7 @@ fn parse(text: &str) -> anyhow::Result<Vec<String>> {
         if !is_b64token(line) {
             bail!("line {} is not a valid bearer token", i + 1);
         }
-        tokens.push(line.to_owned());
+        tokens.push(line);
     }
     if tokens.is_empty() {
         bail!("the file has no token");

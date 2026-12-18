@@ -24,6 +24,9 @@ members = [
     "crates/bundle",
     "crates/config",
     "crates/http_middleware",
+    "crates/kv_driver",
+    "crates/kv/memory",
+    "crates/kv/redis",
     "crates/tests",
     "crates/observability",
     "crates/php_build",
@@ -35,6 +38,8 @@ members = [
     "crates/otel",
     "crates/plugins/http",
     "crates/plugins/grpc",
+    "crates/plugins/kv",
+    "crates/plugins/temporal",
 ]
 
 [workspace.dependencies]
@@ -47,16 +52,23 @@ rapira_sapi = { path = "crates/sapi" }
 rapira_php_build = { path = "crates/php_build" }
 rapira_config = { path = "crates/config" }
 rapira_http_middleware = { path = "crates/http_middleware" }
+rapira_kv_driver = { path = "crates/kv_driver" }
+rapira_kv_memory = { path = "crates/kv/memory" }
+rapira_kv_redis = { path = "crates/kv/redis" }
 rapira_compress = { path = "crates/middleware/compress" }
 rapira_static_files = { path = "crates/middleware/static_files" }
 rapira_grpc_auth = { path = "crates/interceptors/auth" }
 rapira_http = { path = "crates/plugins/http" }
 rapira_grpc = { path = "crates/plugins/grpc" }
+rapira_kv = { path = "crates/plugins/kv" }
+rapira_temporal = { path = "crates/plugins/temporal" }
 rapira_net = { path = "crates/net" }
 rapira_otel = { path = "crates/otel" }
 rapira_observability = { path = "crates/observability" }
 serde = { version = "1", features = ["derive"] }
-toml = "1.1"
+toml = { version = "1.1", features = ["preserve_order"] }
+quick_cache = "0.8"
+redis = { version = "1.8", default-features = false, features = ["tokio-comp", "connection-manager", "cluster-async", "sentinel", "tokio-rustls-comp", "tls-rustls-webpki-roots"] }
 tokio = { version = "1", features = ["sync"] }
 tokio-util = { version = "0.7", default-features = false }
 bytes = "1"
@@ -76,16 +88,15 @@ subtle = "2"
 windows-sys = "0.101"
 buffa = { version = "0.9.2", default-features = false, features = ["std"] }
 buffa-descriptor = { version = "0.9.2", features = ["reflect", "json"] }
-connectrpc = { git = "https://github.com/connectrpc/connect-rust", rev = "bd2ab674786971ca10cc2c23e4808c8d56b6a458", default-features = false, features = ["server", "json", "gzip"] }
-connectrpc-health = { git = "https://github.com/connectrpc/connect-rust", rev = "bd2ab674786971ca10cc2c23e4808c8d56b6a458", default-features = false }
-connectrpc-reflection = { git = "https://github.com/connectrpc/connect-rust", rev = "bd2ab674786971ca10cc2c23e4808c8d56b6a458", default-features = false }
+connectrpc = { version = "0.10.0", default-features = false, features = ["server", "json", "gzip"] }
+connectrpc-health = { version = "0.10.0", default-features = false }
+connectrpc-reflection = { version = "0.10.0", default-features = false }
 ureq = { version = "3.5", default-features = false, features = ["rustls", "platform-verifier"] }
 opentelemetry = { version = "0.33.1", default-features = false, features = ["trace"] }
 opentelemetry-semantic-conventions = { version = "0.33.1", features = ["semconv_experimental"] }
 opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace", "rt-tokio", "experimental_trace_batch_span_processor_with_async_runtime", "internal-logs"] }
-opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["trace", "http-proto", "http-json", "reqwest-client", "gzip-http", "zstd-http", "grpc-tonic", "gzip-tonic", "zstd-tonic", "tls-ring", "tls-roots", "internal-logs"] }
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2", "charset", "system-proxy"] }
-rustls = { version = "0.23", default-features = false, features = ["ring"] }
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["trace", "http-proto", "http-json", "reqwest-client", "gzip-http", "zstd-http", "grpc-tonic", "gzip-tonic", "zstd-tonic", "tls-aws-lc", "tls-roots", "internal-logs"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "charset", "system-proxy"] }
 url = "2"
 
 [workspace.lints.clippy]
@@ -95,6 +106,9 @@ all = "warn"
 lto = "thin"
 codegen-units = 1
 
+[features]
+temporal = ["dep:rapira_temporal", "rapira_temporal/temporal"]
+
 [dependencies]
 anyhow = { workspace = true }
 clap = { version = "4", features = ["derive"] }
@@ -103,9 +117,14 @@ rapira_sapi = { workspace = true }
 rapira_config = { workspace = true }
 rapira_http = { workspace = true }
 rapira_grpc = { workspace = true }
+rapira_kv = { workspace = true }
+rapira_kv_memory = { workspace = true }
+rapira_kv_driver = { workspace = true }
+rapira_kv_redis = { workspace = true }
+rapira_temporal = { workspace = true, optional = true }
 rapira_otel = { workspace = true }
 rapira_observability = { workspace = true }
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_Threading"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_Threading", "Win32_Storage_FileSystem"] }
 mimalloc = "0.1"
 serde = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread"] }

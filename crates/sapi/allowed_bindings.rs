@@ -11,21 +11,24 @@
     // The linked PHP minor version check and the runtime version string.
     "PHP_VERSION_ID", "php_version_id", "php_version",
     "rapira_thread_start", "rapira_thread_end",
-    "rapira_sapi_getenv",
+    "rapira_sapi_getenv", "rapira_flush_failed", "MAXPATHLEN",
     "rapira_vfs_set_cwd_from_script", "rapira_vfs_get_stat",
     "rapira_zend_string_init_interned",
     // Class entries set during MINIT.
     "rapira_ce_inet_address",
     "rapira_ce_unix_address", "rapira_ce_already_finalized_error",
     "rapira_ce_timeout_exception", "rapira_ce_closed_exception",
+    "RAPIRA_FUTURE_AWAIT_RESOLVED", "RAPIRA_FUTURE_AWAIT_REJECTED",
+    "RAPIRA_FUTURE_AWAIT_TIMEOUT", "RAPIRA_FUTURE_AWAIT_INTERRUPTED",
+    "rapira_future_init_pending", "rapira_future_init_resolved",
     "zend_argument_type_error",
     "rapira_ce_work_discarded_exception",
     "rapira_ce_otel_scope", "rapira_ce_otel_span_kind", "rapira_ce_otel_status_code",
     "rapira_ce_otel_status", "rapira_ce_otel_event", "rapira_ce_otel_link",
     "rapira_ce_otel_span",
-    // Each worker reads its dispatcher record. The engine writes the register functions before MINIT.
-    "rapira_plugin",
-    "rapira_plugin_registers", "rapira_plugin_register_count",
+    // Each worker reads its dispatcher record. The engine writes the plugin hooks before MINIT.
+    "rapira_plugin", "rapira_plugin_hooks",
+    "rapira_plugins", "rapira_plugin_count",
     // The array walk uses the exported position API.
     "zend_hash_internal_pointer_reset_ex", "zend_hash_get_current_key_ex",
     "zend_hash_get_current_data_ex", "zend_hash_move_forward_ex", "HashPosition",
@@ -33,9 +36,7 @@
     "zend_throw_error", "zend_value_error", "zend_type_error", "zend_throw_exception",
     // instanceof_function is inline; only its slow path is exported.
     "instanceof_function_slow", "zend_zval_value_name", "IS_OBJECT",
-    "zend_read_property", "zend_get_exception_base", "zend_ce_throwable", "php_json_encode",
-    "smart_str", "PHP_JSON_PARTIAL_OUTPUT_ON_ERROR",
-    "add_assoc_stringl_ex", "zend_hash_index_update", "rapira_smart_str_free",
+    "zend_hash_index_update",
     "object_init_ex", "zend_update_property",
     // SG, EG, PG and CG use thread-local accessors in wrapper.c.
     "rapira_sg", "rapira_eg", "rapira_pg", "rapira_cg",
