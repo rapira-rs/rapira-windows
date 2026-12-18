@@ -1,5 +1,37 @@
 # Changelog
 
+## [0.12.0](https://github.com/rapira-rs/rapira-windows/compare/v0.11.0...v0.12.0) (2026-12-18)
+
+
+### Features
+
+* **bundle:** align packed paths and glob results with PHP on Windows ([ddc050c](https://github.com/rapira-rs/rapira-windows/commit/ddc050c8b7d67c1cbdc1a87faaf07dba2b84d095))
+* **cli:** run PHP scripts with the embedded ZTS interpreter ([ad970a4](https://github.com/rapira-rs/rapira-windows/commit/ad970a480db4bf2def72b120a447f28c79f4b738))
+* **http:** stream classic and worker responses on PHP flush() ([acbcba1](https://github.com/rapira-rs/rapira-windows/commit/acbcba1878b56dc127f256a1c8bf0c741166dfb6))
+* **kv:** add the storage driver interface and memory and Redis drivers ([dbb98e0](https://github.com/rapira-rs/rapira-windows/commit/dbb98e091945bb2a339cf23b129fd48bec378e7d))
+* **kv:** expose shared storage and PHP futures to server workers ([a7e592a](https://github.com/rapira-rs/rapira-windows/commit/a7e592a8caf2ba6ab9fb37303394d226c2b88bea))
+* sync Rapira server and PHP CLI changes for Windows ([fc88e84](https://github.com/rapira-rs/rapira-windows/commit/fc88e8479fa47fb49fca9c1278a2885d21022601))
+* **temporal:** add the optional server runtime and bridge exceptions ([6b49ac6](https://github.com/rapira-rs/rapira-windows/commit/6b49ac66f56ff159738628f1bd05989b73f50568))
+
+
+### Bug Fixes
+
+* **grpc:** enforce deadlines through encoding and stream completion ([e75a221](https://github.com/rapira-rs/rapira-windows/commit/e75a2218291d0da749337c6ea42acfe902e3f58f))
+* **http:** keep errors out of partial downloads and preserve explicit flushes ([07af20f](https://github.com/rapira-rs/rapira-windows/commit/07af20f09426a28291425e998983a770d43716d4))
+* **kv:** cancel Redis startup, verify readiness and rediscover the Sentinel primary ([1372a88](https://github.com/rapira-rs/rapira-windows/commit/1372a888b317ec5ff4500b841c645a9ba4ddad6a))
+* **kv:** preserve renewed memory entries and honor the shard count ([c6c432d](https://github.com/rapira-rs/rapira-windows/commit/c6c432d40ea552c7b29884a42d1bd765b790cddd))
+* **otel:** reserve shutdown capacity and wait for active exports ([8e294fe](https://github.com/rapira-rs/rapira-windows/commit/8e294fe225cfead542dfea088a2fc5b0c7d670e5))
+* **sapi:** isolate PHP log serialization and preserve valid context fields ([f25b19a](https://github.com/rapira-rs/rapira-windows/commit/f25b19ae33d6de11e9141bb2912e35877a7c6012))
+* **sapi:** match Rapira blocking waits inside PHP Fibers ([ba1ecf6](https://github.com/rapira-rs/rapira-windows/commit/ba1ecf60dbc68bc9a9dac06385ee02e67258d96e))
+* **sapi:** preserve PHP execution limits and Future wait deadlines ([cee5c60](https://github.com/rapira-rs/rapira-windows/commit/cee5c605d20a7cf100e8d040bc4fde8ec91a8959))
+* **server:** claim the PID file before PHP startup and clean up on exit ([94da79c](https://github.com/rapira-rs/rapira-windows/commit/94da79c1e028d737f8f50dd2c3e273535a1f72ee))
+
+
+### Performance Improvements
+
+* **http:** share request buffers and serve negotiated static responses directly ([11d0dc2](https://github.com/rapira-rs/rapira-windows/commit/11d0dc2dd2c225236cda3ddd229ec5919d4471a1))
+* **kv:** format integer keys without a temporary string ([1a1a9b5](https://github.com/rapira-rs/rapira-windows/commit/1a1a9b5479006b8ab129430e0ed3478e6d6bfb81))
+
 ## [0.11.0](https://github.com/rapira-rs/rapira-windows/compare/v0.10.0...v0.11.0) (2026-12-07)
 
 ### ⚠️ Breaking Changes
