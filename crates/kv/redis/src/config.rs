@@ -202,6 +202,22 @@ pub fn resolve(storage_name: &str, section: Section) -> Result<Settings> {
             let info = parse_url(&table, &format!("cluster[{idx}]"), raw)?;
             nodes.push(apply_redis_overrides(info, &section));
         }
+        // redis-rs skips a credential check when the first seed omits that field.
+        // https://docs.rs/redis/1.8.5/src/redis/cluster_handling/client.rs.html#458-539
+        let first = nodes[0].redis_settings();
+        for node in &nodes[1..] {
+            ensure!(
+                node.redis_settings().username() == first.username(),
+                "invalid {table}.cluster: Cannot use different username among initial nodes"
+            );
+            ensure!(
+                node.redis_settings().password() == first.password(),
+                "invalid {table}.cluster: Cannot use different password among initial nodes"
+            );
+        }
+        redis::cluster::ClusterClientBuilder::new(nodes.clone())
+            .build()
+            .with_context(|| format!("invalid {table}.cluster"))?;
         Topology::Cluster(nodes)
     } else {
         let sentinel = section.sentinel.expect("checked mode_count == 1");
@@ -243,7 +259,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cluster_protocol_overrides_apply_to_every_seed() {
+    fn cluster_applies_overrides_and_accepts_matching_seeds() {
         struct Case {
             toml: &'static str,
             want: ProtocolVersion,
@@ -261,6 +277,18 @@ mod tests {
                 toml: "cluster = [\"redis://a/?protocol=resp3\"]",
                 want: ProtocolVersion::RESP3,
             },
+            Case {
+                toml: "cluster = [\"rediss://a/4\", \"rediss://b\"]",
+                want: ProtocolVersion::RESP2,
+            },
+            Case {
+                toml: "cluster = [\"redis://a/?protocol=resp3\", \"redis://b/?protocol=resp3\"]",
+                want: ProtocolVersion::RESP3,
+            },
+            Case {
+                toml: "cluster = [\"redis://u1:p1@a\", \"redis://u2:p2@b\"]\nusername = \"app\"\npassword = \"pw\"",
+                want: ProtocolVersion::RESP2,
+            },
         ];
         for case in cases {
             let settings = resolve("sessions", toml::from_str(case.toml).unwrap()).unwrap();
@@ -274,9 +302,6 @@ mod tests {
                 "{}",
                 case.toml
             );
-            redis::cluster::ClusterClientBuilder::new(nodes)
-                .build()
-                .unwrap();
         }
     }
 
@@ -406,6 +431,66 @@ mod tests {
                 name: "empty cluster",
                 toml: "cluster = []",
                 want_err: "kv.sessions.cluster must not be empty",
+            },
+            Case {
+                name: "cluster rejects mixed plain and tls seeds",
+                toml: "cluster = [\"redis://127.0.0.1:7001\", \"rediss://127.0.0.1:7002\"]\n",
+                want_err: "Cannot use different TLS modes among initial nodes",
+            },
+            Case {
+                name: "cluster rejects mixed secure and insecure tls seeds",
+                toml: "cluster = [\"rediss://127.0.0.1:7001\", \"rediss://127.0.0.1:7002/#insecure\"]\n",
+                want_err: "Cannot use different TLS modes among initial nodes",
+            },
+            Case {
+                name: "cluster rejects mixed url protocols when resp3 is unset",
+                toml: "cluster = [\"redis://127.0.0.1:7001/?protocol=resp3\", \"redis://127.0.0.1:7002\"]\n",
+                want_err: "Cannot use different protocol among initial nodes",
+            },
+            Case {
+                name: "cluster rejects unix socket seed",
+                toml: "cluster = [\"redis+unix:///run/redis.sock\"]\n",
+                want_err: "invalid kv.sessions.cluster[0]",
+            },
+            Case {
+                name: "cluster rejects mixed usernames when unset",
+                toml: "cluster = [\"redis://u1@127.0.0.1:7001\", \"redis://u2@127.0.0.1:7002\"]\n",
+                want_err: "Cannot use different username among initial nodes",
+            },
+            Case {
+                name: "cluster rejects username only on first seed when unset",
+                toml: "cluster = [\"redis://u1@127.0.0.1:7001\", \"redis://127.0.0.1:7002\"]\n",
+                want_err: "Cannot use different username among initial nodes",
+            },
+            Case {
+                name: "cluster rejects username only on later seed when unset",
+                toml: "cluster = [\"redis://127.0.0.1:7001\", \"redis://u2@127.0.0.1:7002\"]\n",
+                want_err: "Cannot use different username among initial nodes",
+            },
+            Case {
+                name: "cluster rejects mixed passwords when unset",
+                toml: "cluster = [\"redis://app:p1@127.0.0.1:7001\", \"redis://app:p2@127.0.0.1:7002\"]\n",
+                want_err: "Cannot use different password among initial nodes",
+            },
+            Case {
+                name: "cluster rejects password only on first seed when unset",
+                toml: "cluster = [\"redis://app:p1@127.0.0.1:7001\", \"redis://app@127.0.0.1:7002\"]\n",
+                want_err: "Cannot use different password among initial nodes",
+            },
+            Case {
+                name: "cluster rejects password only on later seed when unset",
+                toml: "cluster = [\"redis://app@127.0.0.1:7001\", \"redis://app:p2@127.0.0.1:7002\"]\n",
+                want_err: "Cannot use different password among initial nodes",
+            },
+            Case {
+                name: "cluster rejects db only on later seed",
+                toml: "cluster = [\"redis://a:7001\", \"redis://b:7002/4\"]\n",
+                want_err: "Cannot use different database among initial nodes",
+            },
+            Case {
+                name: "cluster rejects different seed databases",
+                toml: "cluster = [\"redis://a:7001/4\", \"redis://b:7002/5\"]\n",
+                want_err: "Cannot use different database among initial nodes",
             },
             Case {
                 name: "empty sentinel",

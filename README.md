@@ -48,6 +48,12 @@ In classic and worker modes, call `flush()` to send HTTP headers and output befo
 
 Server workers can share key-value storage in memory or through Redis or Valkey. For an in-memory cache, add the `[kv.cache]` table from [examples/rapira.toml](examples/rapira.toml) to your configuration. Get the cache with `\Rapira\Kv\get_client()->getStorage('cache')`. Each read or write returns a `Rapira\Future`. Call `await()` on the write before you read the same key.
 
+Memory storage completes each operation inline and ignores the timeout.
+
+For Redis and Valkey, use `withTimeout()` to set a timeout in microseconds on a new storage handle. For example, `withTimeout(60_000)` limits each operation to 60 ms. The original handle keeps its timeout. Pass `null` to restore the configured timeout. The limit starts when you call the operation. It includes command preparation, connection attempts and the reply. If the operation times out, `await()` throws `Rapira\Kv\Exception\StorageException`. A write can still take effect.
+
+The timeout in `await(20_000)` limits only that wait to 20 ms. If the wait expires, the operation continues. You can call `await()` again.
+
 While a result is pending, `await()` blocks the worker thread even inside a PHP Fiber. Use `isComplete()` to check for a result without waiting.
 
 ## Run a PHP script

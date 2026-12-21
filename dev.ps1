@@ -47,7 +47,7 @@ if ($Task -eq 'grpc_fixtures') {
     if ((& $go env GOHOSTARCH) -ne $expected) { throw "Go must run natively on $expected." }
     Push-Location (Join-Path $PSScriptRoot 'crates\tests')
     try {
-        $buf = @('run', 'github.com/bufbuild/buf/cmd/buf@v1.73.0', 'build')
+        $buf = @('run', 'github.com/bufbuild/buf/cmd/buf@v1.76.0', 'build')
         Invoke-Tool $go ($buf + @('fixtures/grpc', '--as-file-descriptor-set', '-o', 'fixtures/grpc/echo.binpb'))
         Invoke-Tool $go ($buf + @('fixtures/grpc', '--as-file-descriptor-set', '--exclude-imports', '-o', 'fixtures/grpc/echo-no-imports.binpb'))
         Invoke-Tool $go ($buf + @('fixtures/grpc_options', '--as-file-descriptor-set', '--path', 'fixtures/grpc_options/ping.proto', '--exclude-imports', '-o', 'fixtures/grpc_options/ping-no-imports.binpb'))

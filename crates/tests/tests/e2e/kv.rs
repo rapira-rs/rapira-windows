@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rapira_config::Mode;
@@ -7,6 +8,8 @@ use tests::wire::{submit, submit_async};
 use tests::{StatusBody, drain, drain_async, fixture, poll, req, server_log};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Notify, watch};
+use tokio::time::{sleep, timeout};
 
 use crate::harness::{
     Server, Spawn, assert_exit_code, send_ctrl_break, toml_string, wait_log_contains,
@@ -85,7 +88,54 @@ fn memory_kv_contract_and_shared_state_in_dispatcher_mode() -> anyhow::Result<()
     assert_eq!(json["expired_set_ttl_absent"], Value::Null);
     assert_eq!(json["after_clear_zeta"], Value::Null);
     assert_eq!(json["after_clear_alpha"], "alive");
-    assert_eq!(json["clone_blocked"], 3);
+    let signature = json!({
+        "count": 1, "name": "timeout", "type": "?int", "optional": false, "return": "static"
+    });
+    assert_eq!(json["signature"]["interface"], signature);
+    assert_eq!(json["signature"]["implementation"], signature);
+    assert_eq!(
+        json["wt_immutability"],
+        json!({
+            "timed_differs": true,
+            "base_unchanged": true,
+            "timed_name": "alpha",
+            "chained_name": "alpha",
+            "min_name": "alpha",
+            "reset_differs_timed": true,
+            "reset_differs_base": true,
+            "reset_name": "alpha",
+            "max_differs": true,
+        })
+    );
+    assert_eq!(
+        json["wt_crud"],
+        json!({
+            "timed_get": "yes",
+            "alpha_get": "yes",
+            "reset_get": "yes",
+            "max_get": "yes",
+            "zeta_isolated": Value::Null,
+            "timed_has": true,
+            "timed_get_many": {"m1": "v1", "m2": "v2"},
+            "timed_set_ttl": true,
+        })
+    );
+    assert_eq!(
+        json["wt_after_del"],
+        json!({
+            "alpha_has_deleted": false,
+            "alpha_get_many_deleted": [],
+        })
+    );
+    assert_eq!(
+        json["wt_after_clear"],
+        json!({
+            "alpha_cleared": Value::Null,
+            "zeta_preserved": "alive",
+        })
+    );
+    assert_eq!(json["wt_missing_arg"], "ArgumentCountError");
+    assert_eq!(json["clone_blocked"], 4);
 
     for (label, val) in json["value_errors"].as_object().unwrap() {
         assert_eq!(val, "ValueError", "expected ValueError for {label}");
@@ -130,8 +180,10 @@ async fn redis_peer() -> std::io::Result<SocketAddr> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            tokio::spawn(reply_to_redis_commands(stream));
+        if let Ok((stream, _)) = listener.accept().await {
+            reply_to_redis_commands(stream).await;
+            // Keep the listener open. A reconnect can start but the handshake cannot finish.
+            std::future::pending::<()>().await;
         }
     });
     Ok(addr)
@@ -157,27 +209,131 @@ async fn read_command(reader: &mut BufReader<TcpStream>) -> Option<Vec<String>> 
 async fn reply_to_redis_commands(stream: TcpStream) {
     let mut reader = BufReader::new(stream);
     while let Some(args) = read_command(&mut reader).await {
-        let reply: &[u8] = match args.first().map(String::as_str) {
-            Some("PING") => b"+PONG\r\n",
-            Some("GET") => match args.get(1).map(String::as_str) {
+        let cmd = args[0].as_str();
+        let key = args.get(1).map(String::as_str);
+        let body;
+        let reply: &[u8] = match cmd {
+            "PING" => b"+PONG\r\n",
+            "GET" => match key {
                 Some("delayed") => {
-                    tokio::time::sleep(Duration::from_millis(450)).await;
+                    sleep(Duration::from_millis(450)).await;
                     b"$80\r\n01234567890123456789012345678901234567890123456789012345678901234567890123456789\r\n"
                 }
                 Some("slow-err") => {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    sleep(Duration::from_millis(100)).await;
                     b"-ERR simulated backend failure\r\n"
                 }
+                Some(key) if key.starts_with("slow-") => {
+                    sleep(Duration::from_millis(180)).await;
+                    body = format!("${}\r\nreply:{key}\r\n", key.len() + 6);
+                    body.as_bytes()
+                }
+                Some("sync") => b"$4\r\nsync\r\n",
+                Some("drop-and-stall") => break,
                 Some("hang" | "drain-hang") => continue,
                 Some("unawaited-fail") => b"-ERR unawaited boom\r\n",
                 _ => b"$-1\r\n",
             },
+            "SET"
+                if matches!(key, Some("slow-set" | "slow-mset")) && args[3..] != ["PX", "500"] =>
+            {
+                b"-ERR unexpected TTL\r\n"
+            }
+            "SET" if key == Some("slow-set-no-ttl") && args.len() != 3 => {
+                b"-ERR unexpected TTL\r\n"
+            }
+            "PEXPIRE" if args[2] != "500" => b"-ERR unexpected TTL\r\n",
+            // setTtl(key, null) sends EXISTS and PERSIST in a transaction.
+            "EXISTS" | "PERSIST" if key == Some("slow-persist") => b"+QUEUED\r\n",
+            "MGET" | "EXISTS" | "MSET" | "SET" | "UNLINK" | "PEXPIRE" | "EXEC" | "FLUSHDB" => {
+                sleep(Duration::from_millis(180)).await;
+                match cmd {
+                    "MGET" => b"*1\r\n$-1\r\n",
+                    "EXISTS" | "UNLINK" | "PEXPIRE" => b":1\r\n",
+                    "EXEC" => b"*2\r\n:1\r\n:1\r\n",
+                    _ => b"+OK\r\n",
+                }
+            }
             _ => b"+OK\r\n",
         };
         if reader.get_mut().write_all(reply).await.is_err() {
             break;
         }
     }
+}
+
+async fn request(srv: &Server, path: &str) -> anyhow::Result<String> {
+    let response = drain_async(submit_async(srv.addr, req(path)).await?).await;
+    assert_eq!(response.status, 200, "{path}: {}", response.body);
+    Ok(response.body)
+}
+
+async fn timeout_case(timeout_ms: u64, path: &str) -> anyhow::Result<Value> {
+    let addr = redis_peer().await?;
+    let srv = Spawn::http(Mode::Worker, fixture("kv/async_future.php"))
+        .toml(&format!(
+            "[kv.mock]\ndriver = \"redis\"\nurl = \"redis://{addr}\"\ntimeout_ms = {timeout_ms}\nconnect_timeout_ms = 2000\n"
+        ))
+        .spawn();
+    Ok(serde_json::from_str(&request(&srv, path).await?)?)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn longer_timeout_keeps_the_base_handle_and_wait_deadlines_independent() -> anyhow::Result<()>
+{
+    let result = timeout_case(80, "/timeout-longer").await?;
+    assert_eq!(
+        result,
+        json!({
+            "base_msg": "Redis operation timed out after 80ms",
+            "long_val": "reply:slow-2",
+            "base_after_long": "Redis operation timed out after 80ms",
+            "reset_msg": "Redis operation timed out after 80ms",
+            "max_val": "reply:slow-5",
+            "await_short_timed_out": true,
+            "await_after_short": "reply:slow-6",
+            "chained_differs": true,
+            "chained_short_msg": "Redis operation timed out after 60ms",
+            "long_after_chained": "reply:slow-8",
+        })
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn shorter_timeout_bounds_every_operation_from_the_call() -> anyhow::Result<()> {
+    let result = timeout_case(5000, "/timeout-shorter").await?;
+    let expected = "Redis operation timed out after 60ms";
+    assert_eq!(result["read_msg"], expected);
+    assert!(result["read_ms"].as_f64().unwrap() < 1000.0, "{result}");
+    let verbs = result["verbs"].as_object().unwrap();
+    assert_eq!(verbs.len(), 11);
+    for (verb, msg) in verbs {
+        assert_eq!(msg, expected, "{verb}");
+    }
+    assert_eq!(
+        result["sub_ms_msg"],
+        "Redis operation timed out after 500us"
+    );
+    assert_eq!(result["call_time_complete"], true);
+    assert_eq!(result["call_time_await_zero"], expected);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn shorter_timeout_includes_the_reconnect() -> anyhow::Result<()> {
+    let result = timeout_case(5000, "/timeout-reconnect").await?;
+    let disconnect = result["disconnect_msg"].as_str().unwrap();
+    assert!(!disconnect.contains("timed out"), "{disconnect}");
+    assert_eq!(
+        result["reconnect_msg"],
+        "Redis operation timed out after 80ms"
+    );
+    assert!(
+        result["reconnect_ms"].as_f64().unwrap() < 1000.0,
+        "{result}"
+    );
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -190,9 +346,7 @@ async fn pending_future_timeout_error_identity_and_unawaited_logging() -> anyhow
         ))
         .spawn();
 
-    let slow = drain_async(submit_async(srv.addr, req("/slow-error")).await?).await;
-    assert_eq!(slow.status, 200, "body: {:?}", slow.body);
-    let json: Value = serde_json::from_str(&slow.body)?;
+    let json: Value = serde_json::from_str(&request(&srv, "/slow-error").await?)?;
     assert_eq!(json["not_complete_initially"], true);
     assert_eq!(json["await_zero_timed_out"], true);
     assert_eq!(json["fiber_completed"], true);
@@ -200,9 +354,7 @@ async fn pending_future_timeout_error_identity_and_unawaited_logging() -> anyhow
     assert_eq!(json["backend_failure"], true);
     assert_eq!(json["same_exception_instance"], true);
 
-    let unawaited = drain_async(submit_async(srv.addr, req("/unawaited-error")).await?).await;
-    assert_eq!(unawaited.status, 200);
-    assert_eq!(unawaited.body, "dropped");
+    assert_eq!(request(&srv, "/unawaited-error").await?, "dropped");
 
     let found = poll(Duration::from_secs(3), || {
         server_log::records(&srv.log_file())
@@ -215,9 +367,10 @@ async fn pending_future_timeout_error_identity_and_unawaited_logging() -> anyhow
     });
     assert!(found.is_some(), "expected unawaited failure in host log");
 
-    let timeout = drain_async(submit_async(srv.addr, req("/backend-timeout")).await?).await;
-    assert_eq!(timeout.status, 200, "body: {:?}", timeout.body);
-    assert_eq!(timeout.body, "wait-timeout,storage-timeout:yes");
+    assert_eq!(
+        request(&srv, "/backend-timeout").await?,
+        "wait-timeout,storage-timeout:yes"
+    );
 
     srv.stop();
     Ok(())
@@ -231,9 +384,7 @@ async fn pending_future_keeps_the_result_after_a_wait_timeout() -> anyhow::Resul
             "[kv.mock]\ndriver = \"redis\"\nurl = \"redis://{addr}\"\n"
         ))
         .spawn();
-    let reply = drain_async(submit_async(srv.addr, req("/success")).await?).await;
-    assert_eq!(reply.status, 200);
-    assert_eq!(reply.body, "0123456789".repeat(16));
+    assert_eq!(request(&srv, "/success").await?, "0123456789".repeat(16));
     Ok(())
 }
 
@@ -271,11 +422,438 @@ async fn watchdog_interrupts_a_pending_future_and_the_next_request_succeeds() ->
         ))
         .spawn();
     let response = submit_async(srv.addr, req("/watchdog")).await?;
-    let interrupted = tokio::time::timeout(Duration::from_secs(6), drain_async(response)).await?;
+    let interrupted = timeout(Duration::from_secs(6), drain_async(response)).await?;
     assert_eq!(interrupted.status, 500, "{interrupted:?}");
-    let next = drain_async(submit_async(srv.addr, req("/")).await?).await;
-    assert_eq!(next.status, 200);
-    assert_eq!(next.body, "ok");
+    assert_eq!(request(&srv, "/").await?, "ok");
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NodeMode {
+    Ready,
+    DenyPing,
+    PauseDiscovery,
+    Stall,
+    Disconnect,
+}
+
+struct RedisNode {
+    addr: SocketAddr,
+    mode: watch::Sender<NodeMode>,
+    slots: watch::Sender<String>,
+    role: Arc<Notify>,
+}
+
+impl RedisNode {
+    async fn start(marker: &'static str) -> std::io::Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let (mode, state) = watch::channel(NodeMode::Ready);
+        let (slots, topology) = watch::channel(single_shard(addr));
+        let role = Arc::new(Notify::new());
+        let requested = Arc::clone(&role);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(serve_node(
+                    stream,
+                    marker,
+                    state.clone(),
+                    topology.clone(),
+                    Arc::clone(&requested),
+                ));
+            }
+        });
+        Ok(Self {
+            addr,
+            mode,
+            slots,
+            role,
+        })
+    }
+}
+
+fn single_shard(addr: SocketAddr) -> String {
+    format!(
+        "*1\r\n*3\r\n:0\r\n:16383\r\n*2\r\n$9\r\n127.0.0.1\r\n:{}\r\n",
+        addr.port()
+    )
+}
+
+async fn serve_node(
+    stream: TcpStream,
+    marker: &'static str,
+    mut state: watch::Receiver<NodeMode>,
+    topology: watch::Receiver<String>,
+    role: Arc<Notify>,
+) -> std::io::Result<()> {
+    // The client port tells PHP if a lookup kept the same data socket.
+    let port = stream.peer_addr()?.port().to_string();
+    let mut db = String::from("0");
+    let mut reader = BufReader::new(stream);
+    while let Some(args) = read_command(&mut reader).await {
+        let cmd = args[0].as_str();
+        let mode = *state.borrow();
+        match mode {
+            NodeMode::Disconnect => break,
+            // A stalled connection never resumes. Only new connections can recover.
+            NodeMode::Stall if matches!(cmd, "GET" | "PING" | "CLUSTER") => {
+                std::future::pending().await
+            }
+            _ => {}
+        }
+        if cmd == "ROLE" {
+            role.notify_one();
+        }
+        if matches!(cmd, "ROLE" | "CLUSTER")
+            && state
+                .wait_for(|mode| *mode != NodeMode::PauseDiscovery)
+                .await
+                .is_err()
+        {
+            break;
+        }
+        let body;
+        let reply = match cmd {
+            "PING" if mode == NodeMode::DenyPing => "-NOPERM no permission for 'ping'\r\n",
+            "PING" => "+PONG\r\n",
+            "GET" if args[1] == "denied" => "-NOPERM no permission for this key\r\n",
+            "ROLE" => "*3\r\n$6\r\nmaster\r\n:0\r\n*0\r\n",
+            "CLUSTER" => {
+                body = topology.borrow().clone();
+                &body
+            }
+            "SELECT" => {
+                db.clone_from(&args[1]);
+                "+OK\r\n"
+            }
+            "GET" => {
+                let value = match args[1].as_str() {
+                    "disconnect" => break,
+                    "peer" => &port,
+                    "db" => &db,
+                    "slow" => {
+                        sleep(Duration::from_millis(300)).await;
+                        marker
+                    }
+                    _ => marker,
+                };
+                body = format!("${}\r\n{value}\r\n", value.len());
+                &body
+            }
+            _ => "+OK\r\n",
+        };
+        reader.get_mut().write_all(reply.as_bytes()).await?;
+    }
+    Ok(())
+}
+
+struct Sentinel {
+    srv: Server,
+    active: watch::Sender<SocketAddr>,
+}
+
+async fn sentinel_server(primary: &RedisNode, timeout_ms: u64) -> anyhow::Result<Sentinel> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let (active, target) = watch::channel(primary.addr);
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let target = target.clone();
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stream);
+                while let Some(args) = read_command(&mut reader).await {
+                    let body;
+                    let reply = match args[0].as_str() {
+                        "PING" => "+PONG\r\n",
+                        "ROLE" => "*2\r\n$8\r\nsentinel\r\n*1\r\n$8\r\nmymaster\r\n",
+                        "SENTINEL" => {
+                            let port = target.borrow().port().to_string();
+                            body = format!(
+                                "*1\r\n*8\r\n$4\r\nname\r\n$8\r\nmymaster\r\n\
+                                 $2\r\nip\r\n$9\r\n127.0.0.1\r\n\
+                                 $4\r\nport\r\n${}\r\n{port}\r\n\
+                                 $5\r\nflags\r\n$6\r\nmaster\r\n",
+                                port.len()
+                            );
+                            &body
+                        }
+                        _ => "+OK\r\n",
+                    };
+                    if reader.get_mut().write_all(reply.as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    let srv = Spawn::http(Mode::Worker, fixture("kv/async_future.php"))
+        .toml(&format!(
+            "[kv.mock]\ndriver = \"redis\"\nsentinel = [\"redis://{addr}\"]\nservice_name = \"mymaster\"\ntimeout_ms = {timeout_ms}\nconnect_timeout_ms = 1000\n"
+        ))
+        .spawn();
+    timeout(Duration::from_secs(2), primary.role.notified()).await?;
+    Ok(Sentinel { srv, active })
+}
+
+async fn wait_for_reply(srv: &Server, path: &str, expected: &str) -> anyhow::Result<()> {
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        let body = request(srv, path).await?;
+        if body == expected {
+            return Ok(());
+        }
+        assert!(
+            Instant::now() < until,
+            "{path}: expected {expected}, got {body}"
+        );
+        sleep(Duration::from_millis(50)).await;
+    }
+}
+
+const SHORT_GET: &str = "/kv-get?key=slow&timeout=60000";
+const SHORT_ERROR: &str = "err:Redis operation timed out after 60ms";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn sentinel_reuses_a_healthy_connection_and_switches_to_a_new_primary() -> anyhow::Result<()>
+{
+    let first = RedisNode::start("first").await?;
+    let second = RedisNode::start("second").await?;
+    let Sentinel { srv, active } = sentinel_server(&first, 5000).await?;
+    let original = request(&srv, "/kv-get?key=peer").await?;
+    assert!(original.starts_with("ok:"), "{original}");
+
+    assert_eq!(request(&srv, SHORT_GET).await?, SHORT_ERROR);
+    timeout(Duration::from_secs(2), first.role.notified()).await?;
+    assert_eq!(request(&srv, "/kv-get").await?, "ok:first");
+    assert_eq!(request(&srv, "/kv-get?key=peer").await?, original);
+
+    active.send_replace(second.addr);
+    // A short timeout during the lookup cooldown does not start another lookup.
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert_eq!(request(&srv, SHORT_GET).await?, SHORT_ERROR);
+        if timeout(Duration::from_millis(200), second.role.notified())
+            .await
+            .is_ok()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "Sentinel did not check the new primary"
+        );
+    }
+    wait_for_reply(&srv, "/kv-get", "ok:second").await?;
+
+    active.send_replace(first.addr);
+    let disconnected = request(&srv, "/kv-get?key=disconnect").await?;
+    assert!(disconnected.starts_with("err:"), "{disconnected}");
+    wait_for_reply(&srv, "/kv-get", "ok:first").await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn sentinel_reconnects_after_a_pending_lookup_and_a_stalled_data_socket() -> anyhow::Result<()>
+{
+    let primary = RedisNode::start("first").await?;
+    let sentinel = sentinel_server(&primary, 200).await?;
+    let srv = &sentinel.srv;
+    let original = request(srv, "/kv-get?key=peer").await?;
+    assert!(original.starts_with("ok:"), "{original}");
+
+    primary.mode.send_replace(NodeMode::PauseDiscovery);
+    assert_eq!(request(srv, SHORT_GET).await?, SHORT_ERROR);
+    timeout(Duration::from_secs(2), primary.role.notified()).await?;
+    assert_eq!(
+        request(srv, "/kv-get?key=slow").await?,
+        "err:Redis operation timed out after 200ms"
+    );
+    primary.mode.send_replace(NodeMode::Ready);
+    timeout(Duration::from_secs(2), primary.role.notified()).await?;
+
+    // Use a long deadline so the probe cannot trigger a new lookup.
+    let until = Instant::now() + Duration::from_secs(2);
+    loop {
+        let peer = request(srv, "/kv-get?key=peer&timeout=2000000").await?;
+        if peer.starts_with("ok:") && peer != original {
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "the forced reconnect failed: {peer}"
+        );
+        sleep(Duration::from_millis(50)).await;
+    }
+    primary.mode.send_replace(NodeMode::Stall);
+    assert_eq!(request(srv, SHORT_GET).await?, SHORT_ERROR);
+    primary.mode.send_replace(NodeMode::Ready);
+    wait_for_reply(srv, "/kv-get?timeout=60000", "ok:first").await
+}
+
+fn cluster_server(seeds: &str, connect_timeout_ms: u64, timeout_ms: u64) -> Server {
+    Spawn::http(Mode::Worker, fixture("kv/async_future.php"))
+        .toml(&format!(
+            "[kv.mock]\ndriver = \"redis\"\ncluster = [{seeds}]\nconnect_timeout_ms = {connect_timeout_ms}\ntimeout_ms = {timeout_ms}\n"
+        ))
+        .spawn()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn cluster_accepts_subsecond_and_maximum_connect_timeouts() -> anyhow::Result<()> {
+    let node = RedisNode::start("node").await?;
+    let seeds = format!("\"redis://{}\"", node.addr);
+    for connect_timeout_ms in [300, 86_400_000] {
+        let srv = cluster_server(&seeds, connect_timeout_ms, 2000);
+        assert_eq!(
+            request(&srv, "/kv-get").await?,
+            "ok:node",
+            "connect_timeout_ms={connect_timeout_ms}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn cluster_keeps_the_database_from_a_silent_seed() -> anyhow::Result<()> {
+    let silent = TcpListener::bind("127.0.0.1:0").await?;
+    let healthy = RedisNode::start("healthy").await?;
+    let seeds = format!(
+        "\"redis://{}/4\", \"redis://{}\"",
+        silent.local_addr()?,
+        healthy.addr
+    );
+    let srv = cluster_server(&seeds, 500, 2000);
+    assert_eq!(request(&srv, "/kv-get?key=db").await?, "ok:4");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn cluster_keeps_the_healthy_shard_during_recovery() -> anyhow::Result<()> {
+    check_shard_recovery(NodeMode::Ready).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn cluster_keeps_the_healthy_shard_without_ping_permission() -> anyhow::Result<()> {
+    check_shard_recovery(NodeMode::DenyPing).await
+}
+
+async fn check_shard_recovery(mode: NodeMode) -> anyhow::Result<()> {
+    let first = RedisNode::start("first").await?;
+    let second = RedisNode::start("second").await?;
+    first.mode.send_replace(mode);
+    second.mode.send_replace(mode);
+    let slots = format!(
+        "*2\r\n\
+         *3\r\n:0\r\n:8191\r\n*2\r\n$9\r\n127.0.0.1\r\n:{}\r\n\
+         *3\r\n:8192\r\n:16383\r\n*2\r\n$9\r\n127.0.0.1\r\n:{}\r\n",
+        first.addr.port(),
+        second.addr.port()
+    );
+    first.slots.send_replace(slots.clone());
+    second.slots.send_replace(slots);
+    let seeds = format!("\"redis://{}\", \"redis://{}\"", first.addr, second.addr);
+    let srv = cluster_server(&seeds, 300, 250);
+    assert_eq!(
+        request(&srv, "/kv-get?key=denied").await?,
+        "err:NoPerm: no permission for this key"
+    );
+    // Redis assigns b to slot 3300 and a to slot 15495.
+    assert_eq!(request(&srv, "/kv-get?key=b").await?, "ok:first");
+    assert_eq!(request(&srv, "/kv-get?key=a").await?, "ok:second");
+
+    first.mode.send_replace(NodeMode::Stall);
+    assert_eq!(
+        request(&srv, "/kv-get?key=b").await?,
+        "err:Redis operation timed out after 250ms"
+    );
+    assert!(wait_log_contains(
+        &srv,
+        "redis cluster connection refresh",
+        Duration::from_secs(5),
+    ));
+    assert_eq!(request(&srv, "/kv-get?key=a").await?, "ok:second");
+
+    first.mode.send_replace(mode);
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert_eq!(request(&srv, "/kv-get?key=a").await?, "ok:second");
+        let body = request(&srv, "/kv-get?key=b&timeout=60000").await?;
+        if body == "ok:first" {
+            return Ok(());
+        }
+        assert!(
+            Instant::now() < until,
+            "first shard failed to recover: {body}"
+        );
+        sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn cluster_waiters_keep_their_own_deadlines_during_a_rebuild() -> anyhow::Result<()> {
+    let node = RedisNode::start("node").await?;
+    let seeds = format!("\"redis://{}\"", node.addr);
+    let srv = cluster_server(&seeds, 1000, 2000);
+    assert_eq!(request(&srv, "/kv-get").await?, "ok:node");
+
+    node.mode.send_replace(NodeMode::Stall);
+    let short = "/kv-get?timeout=60000";
+    assert_eq!(request(&srv, short).await?, SHORT_ERROR);
+    wait_for_reply(
+        &srv,
+        short,
+        "err:Redis cluster connection recovery in progress",
+    )
+    .await?;
+
+    // Keep discovery pending after the retry delay. The first caller times out.
+    node.mode.send_replace(NodeMode::PauseDiscovery);
+    wait_for_reply(&srv, short, SHORT_ERROR).await?;
+    let long = request(&srv, "/kv-get");
+    tokio::pin!(long);
+    assert!(
+        timeout(Duration::from_millis(100), &mut long)
+            .await
+            .is_err()
+    );
+    node.mode.send_replace(NodeMode::Ready);
+    assert_eq!(long.await?, "ok:node");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn cluster_recovers_through_the_second_seed_after_the_first_disconnects() -> anyhow::Result<()>
+{
+    let first = RedisNode::start("first").await?;
+    let second = RedisNode::start("second").await?;
+    second.mode.send_replace(NodeMode::PauseDiscovery);
+    let seeds = format!("\"redis://{}\", \"redis://{}\"", first.addr, second.addr);
+    let srv = cluster_server(&seeds, 500, 1000);
+    assert_eq!(request(&srv, "/kv-get").await?, "ok:first");
+    first.mode.send_replace(NodeMode::Disconnect);
+    second.mode.send_replace(NodeMode::Ready);
+    wait_for_reply(&srv, "/kv-get", "ok:second").await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn cluster_starts_through_a_second_seed_when_the_first_reports_a_stalled_shard()
+-> anyhow::Result<()> {
+    let stalled = TcpListener::bind("127.0.0.1:0").await?;
+    let first = RedisNode::start("first").await?;
+    let second = RedisNode::start("second").await?;
+    first
+        .slots
+        .send_replace(single_shard(stalled.local_addr()?));
+    second.mode.send_replace(NodeMode::PauseDiscovery);
+    let mode = second.mode.clone();
+    tokio::spawn(async move {
+        if let Ok((_stream, _)) = stalled.accept().await {
+            mode.send_replace(NodeMode::Ready);
+            std::future::pending::<()>().await;
+        }
+    });
+    let seeds = format!("\"redis://{}\", \"redis://{}\"", first.addr, second.addr);
+    let srv = cluster_server(&seeds, 1000, 2000);
+    assert_eq!(request(&srv, "/kv-get").await?, "ok:second");
     Ok(())
 }
 
@@ -347,7 +925,7 @@ async fn ctrl_break_cancels_a_stalled_redis_startup() -> anyhow::Result<()> {
              [kv.mock]\ndriver = \"redis\"\nurl = \"redis://{addr}\"\nconnect_timeout_ms = 30000\n"
         ))
         .start_server();
-    let (_stream, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept()).await??;
+    let (_stream, _) = timeout(Duration::from_secs(10), listener.accept()).await??;
     send_ctrl_break(srv.pid());
     let status = srv.wait_exit(Duration::from_secs(5));
     assert_exit_code(status, 0, &srv);
@@ -363,9 +941,7 @@ async fn stop_with_pending_future(budget: u64) -> anyhow::Result<Server> {
              [kv.mock]\ndriver = \"redis\"\nurl = \"redis://{addr}\"\ntimeout_ms = 10000\n"
         ))
         .spawn();
-    let res = drain_async(submit_async(srv.addr, req("/unawaited-hang")).await?).await;
-    assert_eq!(res.status, 200);
-    assert_eq!(res.body, "spawned");
+    assert_eq!(request(&srv, "/unawaited-hang").await?, "spawned");
     send_ctrl_break(srv.pid());
     Ok(srv)
 }
@@ -440,6 +1016,8 @@ fn redis_kv_end_to_end_when_configured() -> anyhow::Result<()> {
     assert_eq!(json["set_ttl_null_on_volatile"], true);
     assert_eq!(json["volatile_survived"], "v");
     assert_eq!(json["after_del"], json!([false, false, true]));
+    assert_eq!(json["wt_get"], "ok");
+    assert_eq!(json["wt_reset_get"], "ok");
     assert_eq!(json["s1_cleared"], Value::Null);
     assert_eq!(json["s2_preserved"], "v2");
     if allow_flushdb {

@@ -165,20 +165,50 @@ impl fmt::Display for KvError {
 
 impl std::error::Error for KvError {}
 
+/// The host starts the operation before it copies PHP keys and values.
+pub struct KvTimeout {
+    pub started_at: tokio::time::Instant,
+    pub duration: Option<Duration>,
+}
+
+impl KvTimeout {
+    pub fn start(duration: Option<Duration>) -> Self {
+        Self {
+            started_at: tokio::time::Instant::now(),
+            duration,
+        }
+    }
+}
+
 /// One configured key-value storage backend.
+///
+/// A timeout replaces the configured duration for one operation. A pending operation
+/// includes argument and command preparation, connection setup, retries and the reply.
+/// An inline operation can ignore the timeout. A failed write can still take effect.
 pub trait KvDriver: Send + Sync + 'static {
     /// Maximum key and value byte lengths accepted by this storage.
     fn limits(&self) -> StorageLimits;
 
-    fn get(&self, key: &[u8]) -> KvStep<Option<KvBytes>>;
-    fn get_many(&self, keys: Vec<KvKey>) -> KvStep<Vec<KvEntry>>;
-    fn has(&self, key: &[u8]) -> KvStep<bool>;
-    fn set(&self, key: &[u8], value: &[u8], ttl: Option<Duration>) -> KvStep<()>;
-    fn set_many(&self, entries: Vec<KvEntry>, ttl: Option<Duration>) -> KvStep<()>;
-    fn delete(&self, key: &[u8]) -> KvStep<()>;
-    fn delete_many(&self, keys: Vec<KvKey>) -> KvStep<()>;
-    fn set_ttl(&self, key: &[u8], ttl: Option<Duration>) -> KvStep<bool>;
-    fn clear(&self) -> KvStep<()>;
+    fn get(&self, timeout: KvTimeout, key: &[u8]) -> KvStep<Option<KvBytes>>;
+    fn get_many(&self, timeout: KvTimeout, keys: Vec<KvKey>) -> KvStep<Vec<KvEntry>>;
+    fn has(&self, timeout: KvTimeout, key: &[u8]) -> KvStep<bool>;
+    fn set(
+        &self,
+        timeout: KvTimeout,
+        key: &[u8],
+        value: &[u8],
+        ttl: Option<Duration>,
+    ) -> KvStep<()>;
+    fn set_many(
+        &self,
+        timeout: KvTimeout,
+        entries: Vec<KvEntry>,
+        ttl: Option<Duration>,
+    ) -> KvStep<()>;
+    fn delete(&self, timeout: KvTimeout, key: &[u8]) -> KvStep<()>;
+    fn delete_many(&self, timeout: KvTimeout, keys: Vec<KvKey>) -> KvStep<()>;
+    fn set_ttl(&self, timeout: KvTimeout, key: &[u8], ttl: Option<Duration>) -> KvStep<bool>;
+    fn clear(&self, timeout: KvTimeout) -> KvStep<()>;
 
     /// Optional graceful shutdown hook (for example flushing local disk storage or closing pools).
     fn shutdown(&self) -> KvStep<()> {

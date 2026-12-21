@@ -292,7 +292,7 @@ $tempRoot = [IO.Path]::GetFullPath($tempRoot).TrimEnd('\', '/')
 $InstallDirectory = Assert-ManagedPath -Path $InstallDirectory -Root $tempRoot -Name 'InstallDirectory'
 $flagFile = Join-Path $PSScriptRoot 'php-configure-flags.txt'
 $buildInputs = @(Get-Item $PSCommandPath) + @(Get-ChildItem $PSScriptRoot -File |
-    Where-Object { $_.Name -like 'php-*' -or $_.Name -like '*dependencies*' -or $_.Name -in @('build-common.ps1', 'windows-extensions.txt') } |
+    Where-Object { $_.Name -like 'php-*' -or $_.Name -in @('build-common.ps1', 'windows-extensions.txt') } |
     Sort-Object Name)
 $buildScriptSha256 = (($buildInputs | Get-FileHash -Algorithm SHA256).Hash -join '').ToLowerInvariant()
 $configureFlagsSha256 = (Get-FileHash -LiteralPath $flagFile -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -322,30 +322,21 @@ Get-VerifiedSource -Uri $sourceUri -Path $sourceArchive -ExpectedSha256 $SourceS
 
 $workRoot = Join-Path $workParent "$PhpVersion-$($architecture.Name)-$([Guid]::NewGuid().ToString('N'))"
 $extractRoot = Join-Path $workRoot 'extract'
-$dependencyRoot = if ($architecture.Name -eq 'arm64' -and -not $isPhp86) {
-    Join-Path $tempRoot 'rapira-php-dependencies\arm64'
-} else {
-    Join-Path $workRoot 'dependencies'
-}
+$dependencyRoot = Join-Path $workRoot 'dependencies'
 $stageRoot = Join-Path $workRoot 'install'
 New-Item -ItemType Directory -Path $extractRoot, $dependencyRoot, $stageRoot -Force | Out-Null
 $buildSucceeded = $false
 
 try {
-    if ($isPhp86 -or $architecture.Name -eq 'x86_64') {
-        $depSeries = if ($isPhp86) { 'vs18' } else { 'vs17' }
-        $vsArch = if ($architecture.Name -eq 'arm64') { 'arm64' } else { 'x64' }
-        $manifestName = if ($isPhp86) { "php-dependencies-vs18-$vsArch.json" } else { 'php-dependencies-x64.json' }
-        $dependencies = Get-Content (Join-Path $PSScriptRoot $manifestName) -Raw | ConvertFrom-Json -AsHashtable
-        foreach ($entry in $dependencies.GetEnumerator()) {
-            $archive = Join-Path $archiveDirectory $entry.Key
-            Get-VerifiedSource -Uri "https://downloads.php.net/~windows/php-sdk/deps/$depSeries/$vsArch/$($entry.Key)" -Path $archive -ExpectedSha256 $entry.Value
-            & $nativeTar -xf $archive -C $dependencyRoot
-            if ($LASTEXITCODE) { throw "Cannot extract $archive" }
-        }
-    } else {
-        & (Join-Path $PSHOME 'pwsh.exe') -NoProfile -File (Join-Path $PSScriptRoot 'build-dependencies.ps1') -InstallDirectory $dependencyRoot
-        if ($LASTEXITCODE) { throw "ARM64 dependency build failed with exit code $LASTEXITCODE." }
+    $depSeries = if ($isPhp86) { 'vs18' } else { 'vs17' }
+    $vsArch = $architecture.VcVars
+    $manifestName = "php-dependencies-$depSeries-$vsArch.json"
+    $dependencies = Get-Content (Join-Path $PSScriptRoot $manifestName) -Raw | ConvertFrom-Json -AsHashtable
+    foreach ($entry in $dependencies.GetEnumerator()) {
+        $archive = Join-Path $archiveDirectory $entry.Key
+        Get-VerifiedSource -Uri "https://downloads.php.net/~windows/php-sdk/deps/$depSeries/$vsArch/$($entry.Key)" -Path $archive -ExpectedSha256 $entry.Value
+        & $nativeTar -xf $archive -C $dependencyRoot
+        if ($LASTEXITCODE) { throw "Cannot extract $archive" }
     }
     Write-Host "Extracting PHP $PhpVersion source with native $($architecture.Name) tar."
     & $nativeTar -xf $sourceArchive -C $extractRoot
@@ -406,10 +397,6 @@ try {
     }
 
     if ($architecture.Name -eq 'arm64') {
-        if (-not $isPhp86) {
-            Replace-RequiredText (Join-Path $sourceRoot 'ext\ffi\config.w32') `
-                '/DZEND_ENABLE_STATIC_TSRMLS_CACHE=1' '/DZEND_ENABLE_STATIC_TSRMLS_CACHE=1 /DFFI_STATIC_BUILD' 'static ARM64 libffi linkage'
-        }
         # The ARM64 OpenSSL target does not use the Applink adapter.
         # https://docs.openssl.org/3.5/man3/OPENSSL_Applink/
         # PHP 8.4, 8.5, and 8.6 still include openssl/applink.c in php_cli.c.

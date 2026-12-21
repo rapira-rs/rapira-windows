@@ -10,7 +10,6 @@ General product documentation lives in [rapira-rs/rapira-rs.github.io](https://g
 - Native PowerShell 7
 - Visual Studio C++ Build Tools with the native x64 or ARM64 MSVC toolset and a Windows SDK
 - Native LLVM with `clang.exe`, `libclang.dll`, and `clang-cl.exe` on ARM64
-- Native CMake for ARM64 dependency builds
 - Rust stable; `rust-toolchain.toml` selects the stable channel
 - Network access to the official PHP 8.4, 8.5, or 8.6 release source
 - The [latest supported Microsoft Visual C++ Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist) for the native architecture
@@ -30,9 +29,9 @@ $install = Join-Path $tempRoot "rapira-php-$($php.php_version)-$architecture"
 .\dev.ps1 -Devel $env:PHP_DEVEL_DIR -Runtime $env:PHP_RUNTIME -Task build
 ```
 
-The PHP helper verifies source hashes, native tools and output binaries, ZTS headers, PHP identity, and required modules. It reuses a valid install at the same path. The profile is in `ci/php-configure-flags.txt`. x64 builds and PHP 8.6 ARM64 builds use pinned PHP SDK dependencies. PHP 8.4 and 8.5 ARM64 builds compile their dependencies from pinned source with native tools, including a native Perl build. Pass `-Llvm` to `dev.ps1` when LLVM is outside `C:\Program Files\LLVM\bin`.
+The PHP helper verifies source hashes, native tools and output binaries, ZTS headers, PHP identity, and required modules. It reuses a valid install at the same path. The profile is in `ci/php-configure-flags.txt`. Pass `-Llvm` to `dev.ps1` when LLVM is outside `C:\Program Files\LLVM\bin`.
 
-PHP 8.4 and 8.5 ARM64 dependencies have a separate cache below the temporary directory. Both versions use the same dependency profile. CI saves this cache before PHP compilation, so a PHP build failure retains the completed dependencies. The source manifest and dependency build scripts determine the cache key.
+Both architectures use the official [PHP SDK dependency archives](https://downloads.php.net/~windows/php-sdk/deps/series/). PHP 8.4 and 8.5 use the VS17 packages. PHP 8.6 uses the VS18 packages. The `ci/php-dependencies-*.json` files specify the archive names and SHA-256 hashes for each architecture and toolset.
 
 ## Optional Temporal bridge
 

@@ -134,27 +134,7 @@ jobs:
               uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
               with:
                   path: ${{ steps.php-path.outputs.install_dir }}
-                  key: ${{ fromJSON(matrix.spec).source_cache_key }}-${{ matrix.asset_arch }}-${{ hashFiles('ci/build-php.ps1', 'ci/build-common.ps1', 'ci/php-*', 'ci/*dependencies*', 'ci/windows-extensions.txt') }}
-
-            - name: Restore ARM64 dependencies
-              if: matrix.asset_arch == 'arm64' && matrix.php_branch != '8.6' && steps.sourcephpcache.outputs.cache-hit != 'true'
-              id: deps-cache
-              uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-              with:
-                  path: ${{ runner.temp }}/rapira-php-dependencies/arm64
-                  key: php-dependencies-arm64-${{ hashFiles('ci/build-dependencies.ps1', 'ci/build-common.ps1', 'ci/php-dependencies-arm64.json') }}
-
-            - name: Build ARM64 dependencies
-              if: matrix.asset_arch == 'arm64' && matrix.php_branch != '8.6' && steps.sourcephpcache.outputs.cache-hit != 'true'
-              shell: pwsh
-              run: ./ci/build-dependencies.ps1 -InstallDirectory "$env:RUNNER_TEMP\rapira-php-dependencies\arm64"
-
-            - name: Save ARM64 dependencies
-              if: matrix.asset_arch == 'arm64' && matrix.php_branch != '8.6' && steps.sourcephpcache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true'
-              uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-              with:
-                  path: ${{ runner.temp }}/rapira-php-dependencies/arm64
-                  key: ${{ steps.deps-cache.outputs.cache-primary-key }}
+                  key: ${{ fromJSON(matrix.spec).source_cache_key }}-${{ matrix.asset_arch }}-${{ hashFiles('ci/build-php.ps1', 'ci/build-common.ps1', 'ci/php-*', 'ci/windows-extensions.txt') }}
 
             - name: Build native PHP
               shell: pwsh
@@ -173,7 +153,7 @@ jobs:
                   path: ${{ steps.php-path.outputs.install_dir }}
                   key: ${{ steps.sourcephpcache.outputs.cache-primary-key }}
 
-            - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+            - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
               with:
                   targets: ${{ matrix.target }}
             - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
