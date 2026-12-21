@@ -18,7 +18,7 @@ use redis::aio::{
     ConnectionLike, ConnectionManager, ConnectionManagerConfig, MultiplexedConnection,
 };
 use redis::cluster::{ClusterClient, ClusterClientBuilder};
-use redis::cluster_async::ClusterConnection;
+use redis::cluster_async::Connect;
 use redis::cluster_routing::{
     MultipleNodeRoutingInfo, ResponsePolicy, RoutingInfo, SingleNodeRoutingInfo, Slot,
 };
@@ -26,7 +26,7 @@ use redis::io::tcp::{TcpSettings, socket2::TcpKeepalive};
 use redis::sentinel::{SentinelClient, SentinelNodeConnectionInfo, SentinelServerType};
 use redis::{
     AsyncConnectionConfig, Client, Cmd, ConnectionAddr, ErrorKind, ProtocolVersion,
-    RedisConnectionInfo, RedisError, RedisResult, ServerErrorKind, Value,
+    RedisConnectionInfo, RedisError, RedisFuture, RedisResult, ServerErrorKind, Value,
 };
 use tokio::runtime::Handle;
 use tokio::sync::watch;
@@ -259,6 +259,55 @@ impl SentinelConn {
     }
 }
 
+type ClusterConnection = redis::cluster_async::ClusterConnection<ClusterNode>;
+
+#[derive(Clone)]
+struct ClusterNode(MultiplexedConnection);
+
+impl Connect for ClusterNode {
+    fn connect_with_config<'a, T>(info: T, config: AsyncConnectionConfig) -> RedisFuture<'a, Self>
+    where
+        T: redis::IntoConnectionInfo + Send + 'a,
+    {
+        Box::pin(async move {
+            MultiplexedConnection::connect_with_config(info, config)
+                .await
+                .map(Self)
+        })
+    }
+}
+
+impl ConnectionLike for ClusterNode {
+    fn req_packed_command<'a>(&'a mut self, cmd: &'a Cmd) -> RedisFuture<'a, Value> {
+        Box::pin(async move {
+            let reply = self.0.send_packed_command(cmd).await?;
+            // A denied PING proves this node answered. Handle it before redis-rs combines replies
+            // so OneSucceeded can finish while another primary is silent.
+            // https://github.com/redis-rs/redis-rs/blob/2c10a590cc9ff91f5c9dfa23a37d2caa47e6df07/redis/src/cluster_handling/async_connection/mod.rs#L687-L722
+            if let Value::ServerError(err) = &reply
+                && err.kind() == Some(ServerErrorKind::NoPerm)
+                && matches!(cmd.args_iter().next(), Some(redis::Arg::Simple(b"PING")))
+            {
+                return Ok(Value::Okay);
+            }
+            Ok(reply)
+        })
+    }
+
+    fn req_packed_commands<'a>(
+        &'a mut self,
+        pipeline: &'a redis::Pipeline,
+        offset: usize,
+        count: usize,
+    ) -> RedisFuture<'a, Vec<Value>> {
+        self.0.req_packed_commands(pipeline, offset, count)
+    }
+
+    fn get_db(&self) -> i64 {
+        self.0.get_db()
+    }
+}
+
 struct ClusterConn {
     seeds: Vec<ClusterClient>,
     connect_timeout: Duration,
@@ -282,7 +331,7 @@ async fn connect_cluster(seeds: &[ClusterClient]) -> RedisResult<ClusterConnecti
     // Each attempt includes discovery of the shards. A seed can answer PING and then stall.
     let attempts = seeds
         .iter()
-        .map(|seed| Box::pin(seed.get_async_connection()));
+        .map(|seed| Box::pin(seed.get_async_generic_connection::<ClusterNode>()));
     select_ok(attempts).await.map(|(connection, _)| connection)
 }
 

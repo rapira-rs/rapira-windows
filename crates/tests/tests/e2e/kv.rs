@@ -431,6 +431,7 @@ async fn watchdog_interrupts_a_pending_future_and_the_next_request_succeeds() ->
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NodeMode {
     Ready,
+    DenyPing,
     PauseDiscovery,
     Stall,
     Disconnect,
@@ -513,7 +514,9 @@ async fn serve_node(
         }
         let body;
         let reply = match cmd {
+            "PING" if mode == NodeMode::DenyPing => "-NOPERM no permission for 'ping'\r\n",
             "PING" => "+PONG\r\n",
+            "GET" if args[1] == "denied" => "-NOPERM no permission for this key\r\n",
             "ROLE" => "*3\r\n$6\r\nmaster\r\n:0\r\n*0\r\n",
             "CLUSTER" => {
                 body = topology.borrow().clone();
@@ -725,8 +728,19 @@ async fn cluster_keeps_the_database_from_a_silent_seed() -> anyhow::Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn cluster_keeps_the_healthy_shard_during_recovery() -> anyhow::Result<()> {
+    check_shard_recovery(NodeMode::Ready).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn cluster_keeps_the_healthy_shard_without_ping_permission() -> anyhow::Result<()> {
+    check_shard_recovery(NodeMode::DenyPing).await
+}
+
+async fn check_shard_recovery(mode: NodeMode) -> anyhow::Result<()> {
     let first = RedisNode::start("first").await?;
     let second = RedisNode::start("second").await?;
+    first.mode.send_replace(mode);
+    second.mode.send_replace(mode);
     let slots = format!(
         "*2\r\n\
          *3\r\n:0\r\n:8191\r\n*2\r\n$9\r\n127.0.0.1\r\n:{}\r\n\
@@ -738,6 +752,10 @@ async fn cluster_keeps_the_healthy_shard_during_recovery() -> anyhow::Result<()>
     second.slots.send_replace(slots);
     let seeds = format!("\"redis://{}\", \"redis://{}\"", first.addr, second.addr);
     let srv = cluster_server(&seeds, 300, 250);
+    assert_eq!(
+        request(&srv, "/kv-get?key=denied").await?,
+        "err:NoPerm: no permission for this key"
+    );
     // Redis assigns b to slot 3300 and a to slot 15495.
     assert_eq!(request(&srv, "/kv-get?key=b").await?, "ok:first");
     assert_eq!(request(&srv, "/kv-get?key=a").await?, "ok:second");
@@ -754,7 +772,7 @@ async fn cluster_keeps_the_healthy_shard_during_recovery() -> anyhow::Result<()>
     ));
     assert_eq!(request(&srv, "/kv-get?key=a").await?, "ok:second");
 
-    first.mode.send_replace(NodeMode::Ready);
+    first.mode.send_replace(mode);
     let until = Instant::now() + Duration::from_secs(5);
     loop {
         assert_eq!(request(&srv, "/kv-get?key=a").await?, "ok:second");
