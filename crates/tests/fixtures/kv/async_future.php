@@ -194,6 +194,17 @@ while (\Rapira\handle_request(static function () use ($store): bool {
         return true;
     }
 
+    if (str_starts_with($uri, '/kv-get')) {
+        $key = $_GET['key'] ?? 'k';
+        $target = isset($_GET['timeout']) ? $store->withTimeout((int) $_GET['timeout']) : $store;
+        try {
+            echo 'ok:' . ($target->get($key)->await() ?? 'null');
+        } catch (\Rapira\Kv\Exception\StorageException $e) {
+            echo 'err:' . $e->getMessage();
+        }
+        return true;
+    }
+
     if ($uri === '/timeout-reconnect') {
         $res = [];
         $res['disconnect_msg'] = storageFailure($store->get('drop-and-stall'));
