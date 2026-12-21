@@ -1,47 +1,47 @@
 {
   "zlib": {
-    "url": "https://codeload.github.com/winlibs/zlib/tar.gz/0089522e62e6b5d4950e62bd20f0cb06a9288413",
-    "sha256": "e2af9f28fcdf723e464b40af73fdeed07ce3e581a9ea110702c1ba733983f8a0"
+    "url": "https://codeload.github.com/winlibs/zlib/tar.gz/cf7eb981cf4fce56a88608c68fd3f255a2c452c9",
+    "sha256": "b8ea45d68986dcffe144024e27d19de2f00629ca17be46f059c6b741d3535d81"
   },
   "openssl": {
-    "url": "https://codeload.github.com/winlibs/openssl/tar.gz/5cc37af43ae0abd60363013536b678be5b54fb70",
-    "sha256": "28657481d983dafd34571b2ad252e4dae8f7c660adc7301eaf6ae526e780a963"
+    "url": "https://codeload.github.com/winlibs/openssl/tar.gz/558d278201cefd25a0691a5de4772deb103ccf65",
+    "sha256": "8c719fb71fcf0cb8c0323856675c17ec66f4fbe2b1f6d8f05a5968a30b6542be"
   },
   "libsodium": {
     "url": "https://codeload.github.com/winlibs/libsodium/tar.gz/1777bbc853d2aeb124e7b842a11b916193db7bdf",
     "sha256": "bf705a4170bab83fae69c06a374ecf6c2aeda6300f7bcd16aaa988092d8b090f"
   },
   "libpq": {
-    "url": "https://codeload.github.com/winlibs/postgresql/tar.gz/5cb6f940a63def19804e2f8c954bf985e4e30724",
-    "sha256": "48759f47c5e0101e5eeec7c3187bb832971527578650485fbc90a9efac8e3c66"
+    "url": "https://codeload.github.com/winlibs/postgresql/tar.gz/2789e51fad9d974b6eca23d62e1bdd2c01dbe3e5",
+    "sha256": "aa3f945a336067aefcdf10787ab941b5684262b694410f01b04edb3ea448385d"
   },
   "libiconv": {
-    "url": "https://codeload.github.com/winlibs/libiconv/tar.gz/8f55a0aa6532f30f947261d90e72b200f350a5df",
-    "sha256": "3d2aa028550a104ba513aa4b9e23f59994445cf31089de9a43eb2f791fb00230"
+    "url": "https://codeload.github.com/winlibs/libiconv/tar.gz/b2633f4be429132608522c2d958eb47fef7b60ad",
+    "sha256": "ad6d4641256718aaee2ef14c3cc7eaab0e1c05bc5f65f88c583ac784f89c9d3b"
   },
   "libffi": {
-    "url": "https://codeload.github.com/winlibs/libffi/tar.gz/30ae078e9dbf2cb36de5db54b9740e89d8ff52e1",
-    "sha256": "a88b10bf2471158cd863705956d1c2b3c182f32d04d21f3e7cc45a1b47b65cb6"
+    "url": "https://codeload.github.com/winlibs/libffi/tar.gz/34f0a85978a8c7b2da404b8e7201d442f944ce23",
+    "sha256": "ef4f18e882be0a25c39c56b9728db94e092c7bbbab1583e767ab7b28a5bade45"
   },
   "libcurl": {
-    "url": "https://codeload.github.com/winlibs/curl/tar.gz/e4dd89bce50940c78fd32c70ffe31c102a6ce69f",
-    "sha256": "1f9d860f987ba3369177305125c5c0b337c498b126ac177238db37d53d24a4da"
+    "url": "https://codeload.github.com/winlibs/curl/tar.gz/71b613fb0d19ae8f71c4bb1915cf48aadb2ad470",
+    "sha256": "f489eb7ac815114309706d38103dabfd29da93c6fb251be7ed16cfcb7128ea79"
   },
   "libssh2": {
     "url": "https://codeload.github.com/winlibs/libssh2/tar.gz/7817741ff29d52165b0e8c157acbe4c0ec582117",
     "sha256": "c08c3b964e6a2dac55d55d8dfdd106194b269fdcdae0a5e55309439383123cec"
   },
   "nghttp2": {
-    "url": "https://codeload.github.com/winlibs/nghttp2/tar.gz/50895b5f3cebeb2553a4e40a62561707a1a129e0",
-    "sha256": "b18755036852acd5b0cfcff34023894f8c1440c424076e48d18bf5fea8eefa93"
+    "url": "https://codeload.github.com/winlibs/nghttp2/tar.gz/eb764d2477037b11e7cc48806bcaabc0f0933be5",
+    "sha256": "fb8f946b414f5394593e751520d0047afacbde15169fcde0099271560fe370ed"
   },
   "libxml2": {
     "url": "https://codeload.github.com/winlibs/libxml2/tar.gz/c8797dc3b7964fabdb94d0b3176afb461afbd40b",
     "sha256": "e89cc6a0ce83cc94f247f5106f76fde8812dbef47142884b6b290f77b97274b6"
   },
   "sqlite3": {
-    "url": "https://codeload.github.com/winlibs/sqlite3/tar.gz/90771f2f145baf5b9a2e094ff9ad36d700079125",
-    "sha256": "ee8839ce8766407fb67069185d6241ce0bfff7e2bad4b3bf93880116c5efa081"
+    "url": "https://codeload.github.com/winlibs/sqlite3/tar.gz/9652784a43e2719e1ab71f3276b87e5be8a66696",
+    "sha256": "80e4e04e6052a3ab06adcab820b49714031a6ec552c1948ca01f9a9131ec6ca0"
   },
   "ICU": {
     "url": "https://codeload.github.com/winlibs/icu4c/tar.gz/11bca20cc331c2ad3d38e240e5921ebfad8fe523",
@@ -52,7 +52,7 @@
     "sha256": "c01c62b2eff06196409fd997ab3b71e57ff88ed6965211e70237e3f632298e49"
   },
   "perl": {
-    "url": "https://www.cpan.org/src/5.0/perl-5.42.2.tar.xz",
-    "sha256": "0a585eeb9e363c0f80482ddb3571625250c2c86aeb408853e8ea50805cfb14bb"
+    "url": "https://www.cpan.org/src/5.0/perl-5.44.0.tar.xz",
+    "sha256": "505cf43912e9480495c344c70260452e32aa2a73c546a026b3f100053b23ce91"
   }
 }

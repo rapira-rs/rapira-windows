@@ -5,8 +5,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'build-common.ps1')
 
-# The PHP SDK has no ARM64 dependency packages for PHP 8.4 and 8.5. Build them from source.
-# https://downloads.php.net/~windows/php-sdk/deps/
+# Build the shared PHP 8.4 and 8.5 dependency profile on native ARM64.
 function Build-Arm64Dependencies {
     param(
         [Parameter(Mandatory)] [string] $Root,
@@ -77,8 +76,8 @@ function Build-Arm64Dependencies {
     Assert-PeMachine -Path (Get-Command perl.exe).Source -Expected 0xaa64
 
     Cmake zlib @('-DZLIB_BUILD_SHARED=OFF', '-DZLIB_BUILD_TESTING=OFF')
-    Copy-Item (Join-Path $Root 'lib\zs.lib') (Join-Path $Root 'lib\zlib_a.lib')
-    Copy-Item (Join-Path $Root 'lib\zs.lib') (Join-Path $Root 'lib\zlib.lib')
+    Copy-Item (Join-Path $Root 'lib\libzs.lib') (Join-Path $Root 'lib\zlib_a.lib')
+    Copy-Item (Join-Path $Root 'lib\libzs.lib') (Join-Path $Root 'lib\zlib.lib')
     Push-Location (Join-Path $sources 'openssl')
     try {
         Replace-RequiredText (Join-Path $sources 'openssl\Configurations\windows-makefile.tmpl') `
@@ -130,7 +129,7 @@ function Build-Arm64Dependencies {
     } finally { Pop-Location }
 
     # Use the current Winlibs headers with the ARM64 ABI and assembler source.
-    # https://github.com/libffi/libffi/tree/v3.8.0/src/aarch64
+    # https://github.com/libffi/libffi/tree/v3.8.3/src/aarch64
     $ffi = Join-Path $sources 'libffi'
     $ffiHeader = Join-Path $ffi 'include\ffi.h'
     $text = [IO.File]::ReadAllText($ffiHeader).Replace('X86_WIN64', 'AARCH64')
@@ -155,12 +154,6 @@ function Build-Arm64Dependencies {
     } finally { Pop-Location }
 
     $pq = Join-Path $sources 'libpq'
-    $solution = Join-Path $pq 'src\tools\msvc\Solution.pm'
-    Replace-RequiredText $solution "(`$output =~ /^\/favor:<.+AMD64/m) ? 'x64' : 'Win32'" "'ARM64'" 'native PostgreSQL platform'
-    Replace-RequiredText $solution 'USE_SSE42_CRC32C_WITH_RUNTIME_CHECK => 1' 'USE_SSE42_CRC32C_WITH_RUNTIME_CHECK => undef' 'PostgreSQL x86 CRC'
-    Replace-RequiredText $solution 'USE_SLICING_BY_8_CRC32C => undef' 'USE_SLICING_BY_8_CRC32C => 1' 'PostgreSQL portable CRC'
-    Replace-RequiredText (Join-Path $pq 'src\tools\msvc\MSBuildProject.pm') "'MachineX64'" "'MachineARM64'" 'PostgreSQL linker machine'
-    Replace-RequiredText (Join-Path $pq 'src\tools\msvc\Mkvcbuild.pm') "if (`$vsVersion >= '9.00')" "if (`$solution->{platform} ne 'ARM64')" 'PostgreSQL CRC source selection'
     "`$config->{openssl} = '$($Root.Replace('\', '/').Replace("'", "\'"))';" | Set-Content (Join-Path $pq 'src\tools\msvc\config.pl')
     Push-Location $pq
     try {
