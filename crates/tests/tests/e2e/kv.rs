@@ -622,12 +622,24 @@ async fn sentinel_reuses_a_healthy_connection_and_switches_to_a_new_primary() ->
     assert_eq!(request(&srv, SHORT_GET).await?, SHORT_ERROR);
     timeout(Duration::from_secs(2), first.role.notified()).await?;
     assert_eq!(request(&srv, "/kv-get").await?, "ok:first");
-    // Allow the lookup cooldown to elapse after the slow reply.
-    sleep(Duration::from_millis(550)).await;
     assert_eq!(request(&srv, "/kv-get?key=peer").await?, original);
 
     active.send_replace(second.addr);
-    assert_eq!(request(&srv, SHORT_GET).await?, SHORT_ERROR);
+    // A short timeout during the lookup cooldown does not start another lookup.
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert_eq!(request(&srv, SHORT_GET).await?, SHORT_ERROR);
+        if timeout(Duration::from_millis(200), second.role.notified())
+            .await
+            .is_ok()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "Sentinel did not check the new primary"
+        );
+    }
     wait_for_reply(&srv, "/kv-get", "ok:second").await?;
 
     active.send_replace(first.addr);
@@ -735,7 +747,11 @@ async fn cluster_keeps_the_healthy_shard_during_recovery() -> anyhow::Result<()>
         request(&srv, "/kv-get?key=b").await?,
         "err:Redis operation timed out after 250ms"
     );
-    sleep(Duration::from_millis(700)).await;
+    assert!(wait_log_contains(
+        &srv,
+        "redis cluster connection refresh",
+        Duration::from_secs(5),
+    ));
     assert_eq!(request(&srv, "/kv-get?key=a").await?, "ok:second");
 
     first.mode.send_replace(NodeMode::Ready);
@@ -752,6 +768,38 @@ async fn cluster_keeps_the_healthy_shard_during_recovery() -> anyhow::Result<()>
         );
         sleep(Duration::from_millis(50)).await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn cluster_waiters_keep_their_own_deadlines_during_a_rebuild() -> anyhow::Result<()> {
+    let node = RedisNode::start("node").await?;
+    let seeds = format!("\"redis://{}\"", node.addr);
+    let srv = cluster_server(&seeds, 1000, 2000);
+    assert_eq!(request(&srv, "/kv-get").await?, "ok:node");
+
+    node.mode.send_replace(NodeMode::Stall);
+    let short = "/kv-get?timeout=60000";
+    assert_eq!(request(&srv, short).await?, SHORT_ERROR);
+    wait_for_reply(
+        &srv,
+        short,
+        "err:Redis cluster connection recovery in progress",
+    )
+    .await?;
+
+    // Keep discovery pending after the retry delay. The first caller times out.
+    node.mode.send_replace(NodeMode::PauseDiscovery);
+    wait_for_reply(&srv, short, SHORT_ERROR).await?;
+    let long = request(&srv, "/kv-get");
+    tokio::pin!(long);
+    assert!(
+        timeout(Duration::from_millis(100), &mut long)
+            .await
+            .is_err()
+    );
+    node.mode.send_replace(NodeMode::Ready);
+    assert_eq!(long.await?, "ok:node");
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
