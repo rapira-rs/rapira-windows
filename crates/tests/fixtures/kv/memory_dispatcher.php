@@ -82,11 +82,69 @@ while (true) {
         $checks['after_clear_zeta'] = $zeta->get('drop_me')->await();
         $checks['after_clear_alpha'] = $alpha->get('keep')->await();
 
+        foreach (['interface' => \Rapira\Kv\KvStorage::class, 'implementation' => $zeta] as $source => $storage) {
+            $method = new \ReflectionMethod($storage, 'withTimeout');
+            $param = $method->getParameters()[0];
+            $checks['signature'][$source] = [
+                'count' => $method->getNumberOfParameters(),
+                'name' => $param->getName(),
+                'type' => (string) $param->getType(),
+                'optional' => $param->isOptional(),
+                'return' => (string) $method->getReturnType(),
+            ];
+        }
+
+        $timed = $alpha->withTimeout(50_000);
+        $chained = $timed->withTimeout(10_000);
+        $minTimeout = $alpha->withTimeout(1);
+        $reset = $timed->withTimeout(null);
+        $maxTimeout = $alpha->withTimeout(PHP_INT_MAX);
+        $checks['wt_immutability'] = [
+            'timed_differs' => ($timed !== $alpha),
+            'base_unchanged' => ($alpha === $client->getStorage('alpha')),
+            'timed_name' => $timed->name(),
+            'chained_name' => $chained->name(),
+            'min_name' => $minTimeout->name(),
+            'reset_differs_timed' => ($reset !== $timed),
+            'reset_differs_base' => ($reset !== $alpha),
+            'reset_name' => $reset->name(),
+            'max_differs' => ($maxTimeout !== $alpha),
+        ];
+        $timed->set('only_alpha', 'yes')->await();
+        $timed->setMany(['m1' => 'v1', 'm2' => 'v2'], 500_000)->await();
+        $checks['wt_crud'] = [
+            'timed_get' => $timed->get('only_alpha')->await(),
+            'alpha_get' => $alpha->get('only_alpha')->await(),
+            'reset_get' => $reset->get('only_alpha')->await(),
+            'max_get' => $maxTimeout->get('only_alpha')->await(),
+            'zeta_isolated' => $zeta->get('only_alpha')->await(),
+            'timed_has' => $timed->has('m1')->await(),
+            'timed_get_many' => $timed->getMany(['m1', 'm2'])->await(),
+            'timed_set_ttl' => $timed->setTtl('m1', 500_000)->await(),
+        ];
+        $timed->delete('only_alpha')->await();
+        $timed->deleteMany(['m1', 'm2'])->await();
+        $checks['wt_after_del'] = [
+            'alpha_has_deleted' => $alpha->has('only_alpha')->await(),
+            'alpha_get_many_deleted' => $alpha->getMany(['m1', 'm2'])->await(),
+        ];
+        $timed->set('clear_me', 'gone')->await();
+        $zeta->set('keep', 'alive')->await();
+        $chained->clear()->await();
+        $checks['wt_after_clear'] = [
+            'alpha_cleared' => $alpha->get('clear_me')->await(),
+            'zeta_preserved' => $zeta->get('keep')->await(),
+        ];
+        $zeta->delete('keep')->await();
+
         $valErrors = [];
         foreach ([
             'empty_get' => static fn() => $zeta->get(''),
             'empty_set' => static fn() => $zeta->set('', 'v'),
             'zero_ttl' => static fn() => $zeta->set('k', 'v', 0),
+            'wt_zero' => static fn() => $zeta->withTimeout(0),
+            'wt_neg' => static fn() => $zeta->withTimeout(-1),
+            'wt_int_min' => static fn() => $zeta->withTimeout(PHP_INT_MIN),
             'neg_ttl' => static fn() => $zeta->set('k', 'v', -10),
             'bad_set_ttl' => static fn() => $zeta->setTtl('k', 0),
             'bad_set_many_ttl' => static fn() => $zeta->setMany(['k' => 'v'], 0),
@@ -108,6 +166,7 @@ while (true) {
         foreach ([
             'get_many_int' => static fn() => $zeta->getMany([123]),
             'set_many_int_val' => static fn() => $zeta->setMany(['k' => 123]),
+            'wt_string' => static fn() => $zeta->withTimeout('100'),
             'del_many_null' => static fn() => $zeta->deleteMany([null]),
         ] as $label => $fn) {
             try {
@@ -119,8 +178,15 @@ while (true) {
         }
         $checks['type_errors'] = $typeErrors;
 
+        try {
+            $zeta->withTimeout();
+            $checks['wt_missing_arg'] = 'none';
+        } catch (\ArgumentCountError) {
+            $checks['wt_missing_arg'] = 'ArgumentCountError';
+        }
+
         $cloneBlocked = 0;
-        foreach ([$client, $zeta, $fSet] as $obj) {
+        foreach ([$client, $zeta, $timed, $fSet] as $obj) {
             try {
                 clone $obj;
             } catch (\Error) {

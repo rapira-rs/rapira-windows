@@ -5,7 +5,7 @@ mod config;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
@@ -26,7 +26,7 @@ use redis::{
     RedisError, RedisResult, ServerErrorKind, Value,
 };
 use tokio::runtime::Handle;
-use tokio::sync::{Mutex, RwLock, watch};
+use tokio::sync::{Mutex, watch};
 
 pub use config::{Section, Settings, Topology};
 
@@ -150,12 +150,8 @@ fn should_skip_sentinel_refresh(
 }
 
 impl SentinelConn {
-    async fn get(&self) -> SentinelLease {
-        self.state.read().await.clone()
-    }
-
-    async fn generation(&self) -> u64 {
-        self.state.read().await.generation
+    fn get(&self) -> SentinelLease {
+        self.state.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn maybe_refresh(&self, failed_gen: u64, err: &RedisError) {
@@ -178,7 +174,7 @@ impl SentinelConn {
 
 impl SentinelRefresh {
     async fn refresh_primary(&mut self, state: &RwLock<SentinelLease>, failed_gen: u64) {
-        let current_gen = state.read().await.generation;
+        let current_gen = state.read().unwrap_or_else(|e| e.into_inner()).generation;
         let now = Instant::now();
         if should_skip_sentinel_refresh(current_gen, failed_gen, self.last_attempt, now) {
             return;
@@ -194,7 +190,7 @@ impl SentinelRefresh {
 
         match result {
             Ok(Ok(fresh)) => {
-                let mut state = state.write().await;
+                let mut state = state.write().unwrap_or_else(|e| e.into_inner());
                 state.connection = fresh;
                 state.generation = state.generation.wrapping_add(1);
             }
@@ -223,9 +219,10 @@ async fn connect_backend(settings: &Settings, io: Handle) -> Result<RedisBackend
     match &settings.topology {
         Topology::Standalone(info) => {
             let client = Client::open(info.clone()).context("building Redis client")?;
+            // A handle can extend the storage timeout. Only run_bounded sets a reply deadline.
             let config = ConnectionManagerConfig::new()
                 .set_connection_timeout(Some(settings.connect_timeout))
-                .set_response_timeout(Some(settings.timeout));
+                .set_response_timeout(None);
             let mut mgr = ConnectionManager::new_with_config(client, config)
                 .await
                 .context("opening Redis connection")?;
@@ -240,7 +237,6 @@ async fn connect_backend(settings: &Settings, io: Handle) -> Result<RedisBackend
         Topology::Cluster(nodes) => {
             let client = ClusterClientBuilder::new(nodes.clone())
                 .connection_timeout(settings.connect_timeout)
-                .response_timeout(settings.timeout)
                 .build()
                 .context("building Redis Cluster client")?;
             let conn = client
@@ -282,7 +278,7 @@ async fn connect_backend(settings: &Settings, io: Handle) -> Result<RedisBackend
             .context("building Redis Sentinel client")?;
             let config = AsyncConnectionConfig::new()
                 .set_connection_timeout(Some(settings.connect_timeout))
-                .set_response_timeout(Some(settings.timeout));
+                .set_response_timeout(None);
             let connection = sentinel
                 .get_async_connection_with_config(&config)
                 .await
@@ -312,35 +308,60 @@ pub struct RedisDriver {
     limits: StorageLimits,
 }
 
+enum RefreshTarget {
+    Sentinel { conn: SentinelConn, generation: u64 },
+}
+
+fn timeout_error(timeout: Duration) -> KvError {
+    let us = timeout.as_micros();
+    if us.is_multiple_of(1000) {
+        KvError::Timeout(format!("Redis operation timed out after {}ms", us / 1000))
+    } else {
+        KvError::Timeout(format!("Redis operation timed out after {us}us"))
+    }
+}
+
+fn run_bounded<T: Send + 'static>(
+    timeout: Duration,
+    refresh: Option<RefreshTarget>,
+    operation: impl Future<Output = Result<T, KvError>> + Send + 'static,
+) -> KvStep<T> {
+    // Start the deadline before the runtime polls the command. PHP_INT_MAX can exceed the clock range.
+    let deadline = tokio::time::Instant::now().checked_add(timeout);
+    KvStep::Pending(Box::pin(async move {
+        let Some(deadline) = deadline else {
+            return operation.await;
+        };
+        // Tokio polls the operation first, even if the timer is ready.
+        if tokio::time::Instant::now() >= deadline {
+            return Err(timeout_error(timeout));
+        }
+        if let Ok(result) = tokio::time::timeout_at(deadline, operation).await
+            && tokio::time::Instant::now() < deadline
+        {
+            return result;
+        }
+        if let Some(RefreshTarget::Sentinel { conn, generation }) = refresh {
+            conn.trigger_refresh(generation);
+        }
+        Err(timeout_error(timeout))
+    }))
+}
+
 impl RedisDriver {
-    fn run<T, F>(&self, fut: F) -> KvStep<T>
-    where
-        T: Send + 'static,
-        F: Future<Output = Result<T, KvError>> + Send + 'static,
-    {
-        let timeout = self.timeout;
-        let sentinel = match &self.backend {
-            RedisBackend::Sentinel(s) => Some(s.clone()),
+    fn run<T: Send + 'static>(
+        &self,
+        timeout: Option<Duration>,
+        operation: impl Future<Output = Result<T, KvError>> + Send + 'static,
+    ) -> KvStep<T> {
+        let refresh = match &self.backend {
+            RedisBackend::Sentinel(conn) => Some(RefreshTarget::Sentinel {
+                conn: conn.clone(),
+                generation: conn.get().generation,
+            }),
             _ => None,
         };
-        KvStep::Pending(Box::pin(async move {
-            let start_gen = match &sentinel {
-                Some(s) => Some(s.generation().await),
-                None => None,
-            };
-            match tokio::time::timeout(timeout, fut).await {
-                Ok(res) => res,
-                Err(_) => {
-                    if let (Some(s), Some(generation)) = (sentinel, start_gen) {
-                        s.trigger_refresh(generation);
-                    }
-                    Err(KvError::Timeout(format!(
-                        "Redis operation timed out after {}ms",
-                        timeout.as_millis()
-                    )))
-                }
-            }
-        }))
+        run_bounded(timeout.unwrap_or(self.timeout), refresh, operation)
     }
 }
 
@@ -442,7 +463,7 @@ where
             cmd.query_async(&mut conn).await.map_err(map_redis_error)
         }
         RedisBackend::Sentinel(s) => {
-            let mut lease = s.get().await;
+            let mut lease = s.get();
             match cmd.query_async(&mut lease.connection).await {
                 Ok(val) => Ok(val),
                 Err(err) => {
@@ -468,7 +489,7 @@ where
             pipe.query_async(&mut conn).await.map_err(map_redis_error)
         }
         RedisBackend::Sentinel(s) => {
-            let mut lease = s.get().await;
+            let mut lease = s.get();
             match pipe.query_async(&mut lease.connection).await {
                 Ok(val) => Ok(val),
                 Err(err) => {
@@ -751,19 +772,19 @@ impl KvDriver for RedisDriver {
         self.limits
     }
 
-    fn get(&self, key: &[u8]) -> KvStep<Option<KvBytes>> {
+    fn get(&self, timeout: Option<Duration>, key: &[u8]) -> KvStep<Option<KvBytes>> {
         let backend = self.backend.clone();
         let mut cmd = redis::cmd("GET");
         with_prefixed_key(&self.prefix, key, |pk| {
             cmd.arg(pk);
         });
-        self.run(async move {
+        self.run(timeout, async move {
             let val: Option<Vec<u8>> = exec_cmd(&backend, cmd).await?;
             Ok(val.map(KvBytes::from))
         })
     }
 
-    fn get_many(&self, keys: Vec<KvKey>) -> KvStep<Vec<KvEntry>> {
+    fn get_many(&self, timeout: Option<Duration>, keys: Vec<KvKey>) -> KvStep<Vec<KvEntry>> {
         if keys.is_empty() {
             return KvStep::Ready(Ok(Vec::new()));
         }
@@ -774,7 +795,7 @@ impl KvDriver for RedisDriver {
                 cmd.arg(pk);
             });
         }
-        self.run(async move {
+        self.run(timeout, async move {
             let values: Vec<Option<Vec<u8>>> = exec_cmd(&backend, cmd).await?;
             let mut out = Vec::with_capacity(values.len());
             for (key, maybe_val) in keys.into_iter().zip(values) {
@@ -789,19 +810,25 @@ impl KvDriver for RedisDriver {
         })
     }
 
-    fn has(&self, key: &[u8]) -> KvStep<bool> {
+    fn has(&self, timeout: Option<Duration>, key: &[u8]) -> KvStep<bool> {
         let backend = self.backend.clone();
         let mut cmd = redis::cmd("EXISTS");
         with_prefixed_key(&self.prefix, key, |pk| {
             cmd.arg(pk);
         });
-        self.run(async move {
+        self.run(timeout, async move {
             let count: i64 = exec_cmd(&backend, cmd).await?;
             Ok(count > 0)
         })
     }
 
-    fn set(&self, key: &[u8], value: &[u8], ttl: Option<Duration>) -> KvStep<()> {
+    fn set(
+        &self,
+        timeout: Option<Duration>,
+        key: &[u8],
+        value: &[u8],
+        ttl: Option<Duration>,
+    ) -> KvStep<()> {
         let backend = self.backend.clone();
         let mut cmd = redis::cmd("SET");
         with_prefixed_key(&self.prefix, key, |pk| {
@@ -811,13 +838,18 @@ impl KvDriver for RedisDriver {
         if let Some(ttl) = ttl {
             cmd.arg("PX").arg(ttl_to_px_ms(ttl));
         }
-        self.run(async move {
+        self.run(timeout, async move {
             let _: () = exec_cmd(&backend, cmd).await?;
             Ok(())
         })
     }
 
-    fn set_many(&self, entries: Vec<KvEntry>, ttl: Option<Duration>) -> KvStep<()> {
+    fn set_many(
+        &self,
+        timeout: Option<Duration>,
+        entries: Vec<KvEntry>,
+        ttl: Option<Duration>,
+    ) -> KvStep<()> {
         if entries.is_empty() {
             return KvStep::Ready(Ok(()));
         }
@@ -832,7 +864,7 @@ impl KvDriver for RedisDriver {
                         });
                         cmd.arg(entry.value.as_slice());
                     }
-                    self.run(async move {
+                    self.run(timeout, async move {
                         let _: () = exec_cmd(&backend, cmd).await?;
                         Ok(())
                     })
@@ -850,7 +882,7 @@ impl KvDriver for RedisDriver {
                                 .ignore();
                         });
                     }
-                    self.run(async move {
+                    self.run(timeout, async move {
                         let _: () = exec_pipeline(&backend, pipe).await?;
                         Ok(())
                     })
@@ -859,7 +891,7 @@ impl KvDriver for RedisDriver {
             RedisBackend::Cluster(cluster) => {
                 let cluster = cluster.clone();
                 let prefix = Arc::clone(&self.prefix);
-                self.run(async move {
+                self.run(timeout, async move {
                     let prefixed: Vec<KvEntry> = entries
                         .into_iter()
                         .map(|entry| KvEntry {
@@ -909,19 +941,19 @@ impl KvDriver for RedisDriver {
         }
     }
 
-    fn delete(&self, key: &[u8]) -> KvStep<()> {
+    fn delete(&self, timeout: Option<Duration>, key: &[u8]) -> KvStep<()> {
         let backend = self.backend.clone();
         let mut cmd = redis::cmd("UNLINK");
         with_prefixed_key(&self.prefix, key, |pk| {
             cmd.arg(pk);
         });
-        self.run(async move {
+        self.run(timeout, async move {
             let _: i64 = exec_cmd(&backend, cmd).await?;
             Ok(())
         })
     }
 
-    fn delete_many(&self, keys: Vec<KvKey>) -> KvStep<()> {
+    fn delete_many(&self, timeout: Option<Duration>, keys: Vec<KvKey>) -> KvStep<()> {
         if keys.is_empty() {
             return KvStep::Ready(Ok(()));
         }
@@ -934,7 +966,7 @@ impl KvDriver for RedisDriver {
                         cmd.arg(pk);
                     });
                 }
-                self.run(async move {
+                self.run(timeout, async move {
                     let _: i64 = exec_cmd(&backend, cmd).await?;
                     Ok(())
                 })
@@ -942,7 +974,7 @@ impl KvDriver for RedisDriver {
             RedisBackend::Cluster(cluster) => {
                 let cluster = cluster.clone();
                 let prefix = Arc::clone(&self.prefix);
-                self.run(async move {
+                self.run(timeout, async move {
                     let prefixed: Vec<KvKey> =
                         keys.iter().map(|k| prefix_key(&prefix, k)).collect();
                     unlink_cluster_keys(&cluster, prefixed)
@@ -954,7 +986,12 @@ impl KvDriver for RedisDriver {
         }
     }
 
-    fn set_ttl(&self, key: &[u8], ttl: Option<Duration>) -> KvStep<bool> {
+    fn set_ttl(
+        &self,
+        timeout: Option<Duration>,
+        key: &[u8],
+        ttl: Option<Duration>,
+    ) -> KvStep<bool> {
         let backend = self.backend.clone();
         match ttl {
             Some(ttl) => {
@@ -963,7 +1000,7 @@ impl KvDriver for RedisDriver {
                     cmd.arg(pk);
                 });
                 cmd.arg(ttl_to_px_ms(ttl));
-                self.run(async move {
+                self.run(timeout, async move {
                     let updated: i64 = exec_cmd(&backend, cmd).await?;
                     Ok(updated == 1)
                 })
@@ -975,7 +1012,7 @@ impl KvDriver for RedisDriver {
                 with_prefixed_key(&self.prefix, key, |pk| {
                     pipe.atomic().cmd("EXISTS").arg(pk).cmd("PERSIST").arg(pk);
                 });
-                self.run(async move {
+                self.run(timeout, async move {
                     let (exists, _persisted): (i64, i64) = exec_pipeline(&backend, pipe).await?;
                     Ok(exists > 0)
                 })
@@ -983,10 +1020,10 @@ impl KvDriver for RedisDriver {
         }
     }
 
-    fn clear(&self) -> KvStep<()> {
+    fn clear(&self, timeout: Option<Duration>) -> KvStep<()> {
         let backend = self.backend.clone();
         let prefix = Arc::clone(&self.prefix);
-        self.run(async move {
+        self.run(timeout, async move {
             match &backend {
                 RedisBackend::Standalone(mgr) => {
                     let mut conn = mgr.clone();
@@ -1004,7 +1041,7 @@ impl KvDriver for RedisDriver {
                     Ok(())
                 }
                 RedisBackend::Sentinel(s) => {
-                    let mut lease = s.get().await;
+                    let mut lease = s.get();
                     let res = if prefix.is_empty() {
                         redis::cmd("FLUSHDB")
                             .arg("ASYNC")
@@ -1217,5 +1254,73 @@ mod tests {
             Some(t0),
             t0 + SENTINEL_REFRESH_COOLDOWN
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn operation_deadline_includes_time_before_the_first_poll() {
+        let start = tokio::time::Instant::now();
+        let KvStep::Pending(fut) = run_bounded(
+            Duration::from_millis(50),
+            None,
+            std::future::pending::<Result<(), KvError>>(),
+        ) else {
+            panic!("expected pending operation")
+        };
+        tokio::time::advance(Duration::from_millis(30)).await;
+        assert_eq!(
+            fut.await,
+            Err(KvError::Timeout(
+                "Redis operation timed out after 50ms".into()
+            ))
+        );
+        assert_eq!(start.elapsed(), Duration::from_millis(50));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_operation_does_not_send_a_command() {
+        let KvStep::Pending(fut) = run_bounded::<()>(Duration::from_micros(500), None, async {
+            panic!("polled an expired command");
+        }) else {
+            panic!("expected pending operation")
+        };
+        tokio::time::advance(Duration::from_micros(501)).await;
+        assert_eq!(
+            fut.await,
+            Err(KvError::Timeout(
+                "Redis operation timed out after 500us".into()
+            ))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timeout_wins_when_the_reply_and_deadline_are_both_ready() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let KvStep::Pending(mut fut) = run_bounded(Duration::from_millis(5), None, async {
+            Ok(rx.await.unwrap())
+        }) else {
+            panic!("expected pending operation")
+        };
+        assert!(futures_util::FutureExt::now_or_never(&mut fut).is_none());
+        tokio::time::advance(Duration::from_millis(6)).await;
+        tx.send(7).unwrap();
+        assert_eq!(
+            fut.await,
+            Err(KvError::Timeout(
+                "Redis operation timed out after 5ms".into()
+            ))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn largest_php_timeout_allows_the_reply() {
+        let KvStep::Pending(fut) =
+            run_bounded(Duration::from_micros(i64::MAX as u64), None, async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                Ok(42)
+            })
+        else {
+            panic!("expected pending operation")
+        };
+        assert_eq!(fut.await, Ok(42));
     }
 }

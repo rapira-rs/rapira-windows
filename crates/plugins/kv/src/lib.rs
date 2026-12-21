@@ -231,8 +231,8 @@ fn check_value_len(len: usize, limits: StorageLimits) -> Result<(), String> {
     Ok(())
 }
 
-fn ttl_from_us(ttl_us: i64) -> Option<Duration> {
-    (ttl_us > 0).then(|| Duration::from_micros(ttl_us as u64))
+fn duration_from_us(us: i64) -> Option<Duration> {
+    (us > 0).then(|| Duration::from_micros(us as u64))
 }
 
 trait KvDispatch: FutureOutput + Sized {
@@ -449,6 +449,7 @@ pub unsafe extern "C" fn rapira_kv_rs_storage_name(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rapira_kv_rs_get(
     idx: u32,
+    timeout_us: i64,
     key: *const c_char,
     key_len: usize,
     rv: *mut zval,
@@ -461,7 +462,7 @@ pub unsafe extern "C" fn rapira_kv_rs_get(
             return unsafe { fail_value_error(msg) };
         }
         let key_slice = unsafe { std::slice::from_raw_parts(key.cast::<u8>(), key_len) };
-        let step = entry.driver.get(key_slice);
+        let step = entry.driver.get(duration_from_us(timeout_us), key_slice);
         unsafe { dispatch_step::<KvOptionBytes>(step, rv) }
     })
 }
@@ -530,6 +531,7 @@ unsafe fn read_kv_map(ht: *mut HashTable, limits: StorageLimits) -> Result<Vec<K
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rapira_kv_rs_get_many(
     idx: u32,
+    timeout_us: i64,
     keys_ht: *mut HashTable,
     rv: *mut zval,
 ) -> bool {
@@ -546,7 +548,7 @@ pub unsafe extern "C" fn rapira_kv_rs_get_many(
             unsafe { return_resolved(&KvPairs(Vec::new()), rv) };
             return true;
         }
-        let step = entry.driver.get_many(keys);
+        let step = entry.driver.get_many(duration_from_us(timeout_us), keys);
         unsafe { dispatch_step::<KvPairs>(step, rv) }
     })
 }
@@ -556,6 +558,7 @@ pub unsafe extern "C" fn rapira_kv_rs_get_many(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rapira_kv_rs_has(
     idx: u32,
+    timeout_us: i64,
     key: *const c_char,
     key_len: usize,
     rv: *mut zval,
@@ -568,7 +571,7 @@ pub unsafe extern "C" fn rapira_kv_rs_has(
             return unsafe { fail_value_error(msg) };
         }
         let key_slice = unsafe { std::slice::from_raw_parts(key.cast::<u8>(), key_len) };
-        let step = entry.driver.has(key_slice);
+        let step = entry.driver.has(duration_from_us(timeout_us), key_slice);
         unsafe { dispatch_step::<bool>(step, rv) }
     })
 }
@@ -578,6 +581,7 @@ pub unsafe extern "C" fn rapira_kv_rs_has(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rapira_kv_rs_set(
     idx: u32,
+    timeout_us: i64,
     key: *const c_char,
     key_len: usize,
     val: *const c_char,
@@ -597,7 +601,12 @@ pub unsafe extern "C" fn rapira_kv_rs_set(
         }
         let key_slice = unsafe { std::slice::from_raw_parts(key.cast::<u8>(), key_len) };
         let val_slice = unsafe { std::slice::from_raw_parts(val.cast::<u8>(), val_len) };
-        let step = entry.driver.set(key_slice, val_slice, ttl_from_us(ttl_us));
+        let step = entry.driver.set(
+            duration_from_us(timeout_us),
+            key_slice,
+            val_slice,
+            duration_from_us(ttl_us),
+        );
         unsafe { dispatch_step::<()>(step, rv) }
     })
 }
@@ -607,6 +616,7 @@ pub unsafe extern "C" fn rapira_kv_rs_set(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rapira_kv_rs_set_many(
     idx: u32,
+    timeout_us: i64,
     values_ht: *mut HashTable,
     ttl_us: i64,
     rv: *mut zval,
@@ -624,7 +634,11 @@ pub unsafe extern "C" fn rapira_kv_rs_set_many(
             unsafe { return_resolved(&(), rv) };
             return true;
         }
-        let step = entry.driver.set_many(pairs, ttl_from_us(ttl_us));
+        let step = entry.driver.set_many(
+            duration_from_us(timeout_us),
+            pairs,
+            duration_from_us(ttl_us),
+        );
         unsafe { dispatch_step::<()>(step, rv) }
     })
 }
@@ -634,6 +648,7 @@ pub unsafe extern "C" fn rapira_kv_rs_set_many(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rapira_kv_rs_delete(
     idx: u32,
+    timeout_us: i64,
     key: *const c_char,
     key_len: usize,
     rv: *mut zval,
@@ -646,7 +661,7 @@ pub unsafe extern "C" fn rapira_kv_rs_delete(
             return unsafe { fail_value_error(msg) };
         }
         let key_slice = unsafe { std::slice::from_raw_parts(key.cast::<u8>(), key_len) };
-        let step = entry.driver.delete(key_slice);
+        let step = entry.driver.delete(duration_from_us(timeout_us), key_slice);
         unsafe { dispatch_step::<()>(step, rv) }
     })
 }
@@ -656,6 +671,7 @@ pub unsafe extern "C" fn rapira_kv_rs_delete(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rapira_kv_rs_delete_many(
     idx: u32,
+    timeout_us: i64,
     keys_ht: *mut HashTable,
     rv: *mut zval,
 ) -> bool {
@@ -672,7 +688,7 @@ pub unsafe extern "C" fn rapira_kv_rs_delete_many(
             unsafe { return_resolved(&(), rv) };
             return true;
         }
-        let step = entry.driver.delete_many(keys);
+        let step = entry.driver.delete_many(duration_from_us(timeout_us), keys);
         unsafe { dispatch_step::<()>(step, rv) }
     })
 }
@@ -682,6 +698,7 @@ pub unsafe extern "C" fn rapira_kv_rs_delete_many(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rapira_kv_rs_set_ttl(
     idx: u32,
+    timeout_us: i64,
     key: *const c_char,
     key_len: usize,
     ttl_us: i64,
@@ -695,7 +712,11 @@ pub unsafe extern "C" fn rapira_kv_rs_set_ttl(
             return unsafe { fail_value_error(msg) };
         }
         let key_slice = unsafe { std::slice::from_raw_parts(key.cast::<u8>(), key_len) };
-        let step = entry.driver.set_ttl(key_slice, ttl_from_us(ttl_us));
+        let step = entry.driver.set_ttl(
+            duration_from_us(timeout_us),
+            key_slice,
+            duration_from_us(ttl_us),
+        );
         unsafe { dispatch_step::<bool>(step, rv) }
     })
 }
@@ -703,12 +724,12 @@ pub unsafe extern "C" fn rapira_kv_rs_set_ttl(
 /// # Safety
 /// Called on an active PHP thread and `rv` is writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rapira_kv_rs_clear(idx: u32, rv: *mut zval) -> bool {
+pub unsafe extern "C" fn rapira_kv_rs_clear(idx: u32, timeout_us: i64, rv: *mut zval) -> bool {
     guard(false, || {
         let Some(entry) = get_storage(idx) else {
             return false;
         };
-        let step = entry.driver.clear();
+        let step = entry.driver.clear(duration_from_us(timeout_us));
         unsafe { dispatch_step::<()>(step, rv) }
     })
 }
