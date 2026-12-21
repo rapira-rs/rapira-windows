@@ -1,5 +1,41 @@
 # Changelog
 
+## [0.12.0](https://github.com/rapira-rs/rapira-windows/compare/v0.11.0...v0.12.0) (2026-12-21)
+
+### 🎯 Core
+
+- ✨ **PHP CLI** support lets you run a script with `rapira php`. The command uses the bundled ZTS interpreter and returns the script's exit code [#45](https://github.com/rapira-rs/rapira-windows/pull/45).
+- 🐛 **PID File Locking** prevents a second server from claiming the same PID file before PHP starts. The server clears a stale PID, keeps the file readable during shutdown, and removes it on exit [#45](https://github.com/rapira-rs/rapira-windows/pull/45).
+- 🐛 **Packed Applications** now follow PHP's Windows path rules for `glob()` and `GlobIterator` under `/app` [#45](https://github.com/rapira-rs/rapira-windows/pull/45).
+
+### 📦 `kv` plugin
+
+- ✨ **Shared Storage** lets server workers use the same named stores in memory, Redis, or Valkey. Reads and writes return a `Rapira\Future`. Call `await()` on a write before you read the same key [#45](https://github.com/rapira-rs/rapira-windows/pull/45).
+- ✨ **Operation Timeouts** let you set a limit in microseconds on a new Redis or Valkey handle with `withTimeout()`. The limit includes time to prepare the command, connect, and wait for the reply. A write can still take effect after a timeout. Memory stores ignore this limit [#49](https://github.com/rapira-rs/rapira-windows/pull/49).
+- ✨ **Wait Timeouts** limit how long `await()` blocks the worker thread, even inside a PHP Fiber. PHP execution limits stay active. If the wait expires, the operation continues and you can wait again [#45](https://github.com/rapira-rs/rapira-windows/pull/45), [#49](https://github.com/rapira-rs/rapira-windows/pull/49).
+- 🐛 **Redis Clients** reconnect after stalls and find the new primary after Sentinel failover. Cluster clients keep serving reachable shards even when Redis denies `PING` [#45](https://github.com/rapira-rs/rapira-windows/pull/45), [#49](https://github.com/rapira-rs/rapira-windows/pull/49).
+
+### 📦 `http` plugin
+
+- ✨ **Response Streaming** sends headers and output when PHP calls `flush()` in classic and worker modes. Flush PHP output buffers first [#45](https://github.com/rapira-rs/rapira-windows/pull/45).
+- 🐛 **Partial Downloads** end without extra error messages or shutdown output if PHP fails [#45](https://github.com/rapira-rs/rapira-windows/pull/45).
+- 🐛 In dispatcher mode, the server rejects **Multipart Requests** with repeated header parameters. It returns HTTP 400. The server keeps uploaded files available until the exchange ends or PHP releases them [#45](https://github.com/rapira-rs/rapira-windows/pull/45).
+- ⚡ **Static File Responses** use the selected file representation for cache validation and byte ranges. The server ignores `Range` on `HEAD` requests [#45](https://github.com/rapira-rs/rapira-windows/pull/45).
+
+### 📦 `grpc` plugin
+
+- 🐛 **RPC Deadlines** apply while the server encodes the response and sends the last frame. This includes health watches and reflection streams [#45](https://github.com/rapira-rs/rapira-windows/pull/45).
+
+### 📦 `temporal` plugin
+
+- ✨ The **Optional Temporal Bridge** provides the runtime and exception classes for server workers. Use the [`-Temporal` build option](https://github.com/rapira-rs/rapira-windows/blob/v0.12.0/CONTRIBUTING.md#optional-temporal-bridge) to enable them [#45](https://github.com/rapira-rs/rapira-windows/pull/45).
+
+### 📊 Observability
+
+- 🐛 **PHP Log Context** retains valid fields if another field fails to serialize [#45](https://github.com/rapira-rs/rapira-windows/pull/45).
+- 🐛 **Trace Export** waits for active OpenTelemetry exports within the shutdown deadline [#45](https://github.com/rapira-rs/rapira-windows/pull/45).
+- 🐛 Each listener logs **Socket Limit Errors** at most once every five seconds until it accepts a connection [#49](https://github.com/rapira-rs/rapira-windows/pull/49).
+
 ## [0.11.0](https://github.com/rapira-rs/rapira-windows/compare/v0.10.0...v0.11.0) (2026-12-07)
 
 ### ⚠️ Breaking Changes
