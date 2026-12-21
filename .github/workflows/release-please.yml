@@ -72,3 +72,33 @@ jobs:
                     *-*) gh release edit "$TAG" --draft=false --prerelease ;;
                     *) gh release edit "$TAG" --draft=false --latest ;;
                   esac
+
+    winget:
+        name: Submit the WinGet manifest
+        needs: [release-please, publish]
+        if: github.repository == 'rapira-rs/rapira-windows' && !contains(needs.release-please.outputs.version, '-')
+        runs-on: windows-latest
+        timeout-minutes: 10
+        permissions: {}
+        steps:
+            - name: Download and verify WinGetCreate
+              shell: pwsh
+              run: |
+                  Invoke-WebRequest https://github.com/microsoft/winget-create/releases/download/v1.28.1.0/wingetcreate.exe -OutFile wingetcreate.exe
+                  if ((Get-FileHash wingetcreate.exe -Algorithm SHA256).Hash -ne '63D980BA79E97042395BD6EB5992C2DB9E01E9E7A8A22958A95C288F27310413') {
+                      throw 'WinGetCreate checksum mismatch.'
+                  }
+
+            - name: Submit the PHP 8.6 bundles for x64 and ARM64
+              shell: pwsh
+              env:
+                  TAG: ${{ needs.release-please.outputs.tag_name }}
+                  VERSION: ${{ needs.release-please.outputs.version }}
+                  WINGET_CREATE_GITHUB_TOKEN: ${{ secrets.WINGET_TOKEN }}
+              run: |
+                  if (!$env:WINGET_CREATE_GITHUB_TOKEN) { throw 'Set the WINGET_TOKEN secret to submit WinGet updates.' }
+                  $base = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$env:TAG/rapira-v$env:VERSION-php8.6-windows"
+                  # WinGetCreate uses the suffix after each pipe to match the installer architecture.
+                  # https://github.com/microsoft/winget-create/blob/v1.28.1.0/doc/update.md#override-architecture
+                  .\wingetcreate.exe update Rapira.Rapira --version $env:VERSION `
+                      --urls "$base-x86_64.zip|x64" "$base-arm64.zip|arm64" --submit --no-open
