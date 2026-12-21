@@ -12,7 +12,9 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context, anyhow};
-use rapira_kv_driver::{KvBytes, KvDriver, KvEntry, KvError, KvKey, KvStep, StorageLimits};
+use rapira_kv_driver::{
+    KvBytes, KvDriver, KvEntry, KvError, KvKey, KvStep, KvTimeout, StorageLimits,
+};
 use rapira_sapi::callbacks::guard;
 use rapira_sapi::future::{
     FutureError, FutureOutput, alloc_pending, attach_rejected, attach_spawned, return_resolved,
@@ -458,11 +460,12 @@ pub unsafe extern "C" fn rapira_kv_rs_get(
         let Some(entry) = get_storage(idx) else {
             return false;
         };
+        let timeout = KvTimeout::start(duration_from_us(timeout_us));
         if let Err(msg) = check_key_len(key_len, entry.limits) {
             return unsafe { fail_value_error(msg) };
         }
         let key_slice = unsafe { std::slice::from_raw_parts(key.cast::<u8>(), key_len) };
-        let step = entry.driver.get(duration_from_us(timeout_us), key_slice);
+        let step = entry.driver.get(timeout, key_slice);
         unsafe { dispatch_step::<KvOptionBytes>(step, rv) }
     })
 }
@@ -539,6 +542,7 @@ pub unsafe extern "C" fn rapira_kv_rs_get_many(
         let Some(entry) = get_storage(idx) else {
             return false;
         };
+        let timeout = KvTimeout::start(duration_from_us(timeout_us));
         let keys = match unsafe { read_key_list(keys_ht, entry.limits) } {
             Ok(keys) => keys,
             Err(err) => return unsafe { throw_arg_error(err) },
@@ -548,7 +552,7 @@ pub unsafe extern "C" fn rapira_kv_rs_get_many(
             unsafe { return_resolved(&KvPairs(Vec::new()), rv) };
             return true;
         }
-        let step = entry.driver.get_many(duration_from_us(timeout_us), keys);
+        let step = entry.driver.get_many(timeout, keys);
         unsafe { dispatch_step::<KvPairs>(step, rv) }
     })
 }
@@ -567,11 +571,12 @@ pub unsafe extern "C" fn rapira_kv_rs_has(
         let Some(entry) = get_storage(idx) else {
             return false;
         };
+        let timeout = KvTimeout::start(duration_from_us(timeout_us));
         if let Err(msg) = check_key_len(key_len, entry.limits) {
             return unsafe { fail_value_error(msg) };
         }
         let key_slice = unsafe { std::slice::from_raw_parts(key.cast::<u8>(), key_len) };
-        let step = entry.driver.has(duration_from_us(timeout_us), key_slice);
+        let step = entry.driver.has(timeout, key_slice);
         unsafe { dispatch_step::<bool>(step, rv) }
     })
 }
@@ -593,6 +598,7 @@ pub unsafe extern "C" fn rapira_kv_rs_set(
         let Some(entry) = get_storage(idx) else {
             return false;
         };
+        let timeout = KvTimeout::start(duration_from_us(timeout_us));
         if let Err(msg) = check_key_len(key_len, entry.limits) {
             return unsafe { fail_value_error(msg) };
         }
@@ -601,12 +607,9 @@ pub unsafe extern "C" fn rapira_kv_rs_set(
         }
         let key_slice = unsafe { std::slice::from_raw_parts(key.cast::<u8>(), key_len) };
         let val_slice = unsafe { std::slice::from_raw_parts(val.cast::<u8>(), val_len) };
-        let step = entry.driver.set(
-            duration_from_us(timeout_us),
-            key_slice,
-            val_slice,
-            duration_from_us(ttl_us),
-        );
+        let step = entry
+            .driver
+            .set(timeout, key_slice, val_slice, duration_from_us(ttl_us));
         unsafe { dispatch_step::<()>(step, rv) }
     })
 }
@@ -625,6 +628,7 @@ pub unsafe extern "C" fn rapira_kv_rs_set_many(
         let Some(entry) = get_storage(idx) else {
             return false;
         };
+        let timeout = KvTimeout::start(duration_from_us(timeout_us));
         let pairs = match unsafe { read_kv_map(values_ht, entry.limits) } {
             Ok(pairs) => pairs,
             Err(err) => return unsafe { throw_arg_error(err) },
@@ -634,11 +638,9 @@ pub unsafe extern "C" fn rapira_kv_rs_set_many(
             unsafe { return_resolved(&(), rv) };
             return true;
         }
-        let step = entry.driver.set_many(
-            duration_from_us(timeout_us),
-            pairs,
-            duration_from_us(ttl_us),
-        );
+        let step = entry
+            .driver
+            .set_many(timeout, pairs, duration_from_us(ttl_us));
         unsafe { dispatch_step::<()>(step, rv) }
     })
 }
@@ -657,11 +659,12 @@ pub unsafe extern "C" fn rapira_kv_rs_delete(
         let Some(entry) = get_storage(idx) else {
             return false;
         };
+        let timeout = KvTimeout::start(duration_from_us(timeout_us));
         if let Err(msg) = check_key_len(key_len, entry.limits) {
             return unsafe { fail_value_error(msg) };
         }
         let key_slice = unsafe { std::slice::from_raw_parts(key.cast::<u8>(), key_len) };
-        let step = entry.driver.delete(duration_from_us(timeout_us), key_slice);
+        let step = entry.driver.delete(timeout, key_slice);
         unsafe { dispatch_step::<()>(step, rv) }
     })
 }
@@ -679,6 +682,7 @@ pub unsafe extern "C" fn rapira_kv_rs_delete_many(
         let Some(entry) = get_storage(idx) else {
             return false;
         };
+        let timeout = KvTimeout::start(duration_from_us(timeout_us));
         let keys = match unsafe { read_key_list(keys_ht, entry.limits) } {
             Ok(keys) => keys,
             Err(err) => return unsafe { throw_arg_error(err) },
@@ -688,7 +692,7 @@ pub unsafe extern "C" fn rapira_kv_rs_delete_many(
             unsafe { return_resolved(&(), rv) };
             return true;
         }
-        let step = entry.driver.delete_many(duration_from_us(timeout_us), keys);
+        let step = entry.driver.delete_many(timeout, keys);
         unsafe { dispatch_step::<()>(step, rv) }
     })
 }
@@ -708,15 +712,14 @@ pub unsafe extern "C" fn rapira_kv_rs_set_ttl(
         let Some(entry) = get_storage(idx) else {
             return false;
         };
+        let timeout = KvTimeout::start(duration_from_us(timeout_us));
         if let Err(msg) = check_key_len(key_len, entry.limits) {
             return unsafe { fail_value_error(msg) };
         }
         let key_slice = unsafe { std::slice::from_raw_parts(key.cast::<u8>(), key_len) };
-        let step = entry.driver.set_ttl(
-            duration_from_us(timeout_us),
-            key_slice,
-            duration_from_us(ttl_us),
-        );
+        let step = entry
+            .driver
+            .set_ttl(timeout, key_slice, duration_from_us(ttl_us));
         unsafe { dispatch_step::<bool>(step, rv) }
     })
 }
@@ -729,7 +732,8 @@ pub unsafe extern "C" fn rapira_kv_rs_clear(idx: u32, timeout_us: i64, rv: *mut 
         let Some(entry) = get_storage(idx) else {
             return false;
         };
-        let step = entry.driver.clear(duration_from_us(timeout_us));
+        let timeout = KvTimeout::start(duration_from_us(timeout_us));
+        let step = entry.driver.clear(timeout);
         unsafe { dispatch_step::<()>(step, rv) }
     })
 }

@@ -12,7 +12,7 @@ use anyhow::{Context, Result, anyhow};
 use futures_util::future::{select_ok, try_join_all};
 use rapira_kv_driver::{
     KV_KEY_INLINE_CAP, KvBytes, KvDriver, KvDriverFactory, KvEntry, KvError, KvKey, KvStep,
-    PreparedStorage, StorageLimits,
+    KvTimeout, PreparedStorage, StorageLimits,
 };
 use redis::aio::{
     ConnectionLike, ConnectionManager, ConnectionManagerConfig, MultiplexedConnection,
@@ -549,12 +549,13 @@ fn timeout_error(timeout: Duration) -> KvError {
 }
 
 fn run_bounded<T: Send + 'static>(
+    started_at: tokio::time::Instant,
     timeout: Duration,
     refresh: Option<RefreshTarget>,
     operation: impl Future<Output = Result<T, KvError>> + Send + 'static,
 ) -> KvStep<T> {
-    // Start the deadline before the runtime polls the command. PHP_INT_MAX can exceed the clock range.
-    let deadline = tokio::time::Instant::now().checked_add(timeout);
+    // PHP_INT_MAX can exceed the clock range.
+    let deadline = started_at.checked_add(timeout);
     KvStep::Pending(Box::pin(async move {
         let Some(deadline) = deadline else {
             return operation.await;
@@ -586,10 +587,10 @@ fn run_bounded<T: Send + 'static>(
 impl RedisDriver {
     fn run<T: Send + 'static>(
         &self,
-        timeout: Option<Duration>,
+        timeout: KvTimeout,
         operation: impl Future<Output = Result<T, KvError>> + Send + 'static,
     ) -> KvStep<T> {
-        let effective = timeout.unwrap_or(self.timeout);
+        let effective = timeout.duration.unwrap_or(self.timeout);
         let refresh = match &self.backend {
             RedisBackend::Sentinel(conn) => Some(RefreshTarget::Sentinel {
                 conn: Arc::clone(conn),
@@ -602,7 +603,7 @@ impl RedisDriver {
             }),
             RedisBackend::Standalone(_) => None,
         };
-        run_bounded(effective, refresh, operation)
+        run_bounded(timeout.started_at, effective, refresh, operation)
     }
 }
 
@@ -1002,7 +1003,7 @@ impl KvDriver for RedisDriver {
         self.limits
     }
 
-    fn get(&self, timeout: Option<Duration>, key: &[u8]) -> KvStep<Option<KvBytes>> {
+    fn get(&self, timeout: KvTimeout, key: &[u8]) -> KvStep<Option<KvBytes>> {
         let backend = self.backend.clone();
         let mut cmd = redis::cmd("GET");
         with_prefixed_key(&self.prefix, key, |pk| {
@@ -1014,7 +1015,7 @@ impl KvDriver for RedisDriver {
         })
     }
 
-    fn get_many(&self, timeout: Option<Duration>, keys: Vec<KvKey>) -> KvStep<Vec<KvEntry>> {
+    fn get_many(&self, timeout: KvTimeout, keys: Vec<KvKey>) -> KvStep<Vec<KvEntry>> {
         if keys.is_empty() {
             return KvStep::Ready(Ok(Vec::new()));
         }
@@ -1040,7 +1041,7 @@ impl KvDriver for RedisDriver {
         })
     }
 
-    fn has(&self, timeout: Option<Duration>, key: &[u8]) -> KvStep<bool> {
+    fn has(&self, timeout: KvTimeout, key: &[u8]) -> KvStep<bool> {
         let backend = self.backend.clone();
         let mut cmd = redis::cmd("EXISTS");
         with_prefixed_key(&self.prefix, key, |pk| {
@@ -1054,7 +1055,7 @@ impl KvDriver for RedisDriver {
 
     fn set(
         &self,
-        timeout: Option<Duration>,
+        timeout: KvTimeout,
         key: &[u8],
         value: &[u8],
         ttl: Option<Duration>,
@@ -1076,7 +1077,7 @@ impl KvDriver for RedisDriver {
 
     fn set_many(
         &self,
-        timeout: Option<Duration>,
+        timeout: KvTimeout,
         entries: Vec<KvEntry>,
         ttl: Option<Duration>,
     ) -> KvStep<()> {
@@ -1168,7 +1169,7 @@ impl KvDriver for RedisDriver {
         }
     }
 
-    fn delete(&self, timeout: Option<Duration>, key: &[u8]) -> KvStep<()> {
+    fn delete(&self, timeout: KvTimeout, key: &[u8]) -> KvStep<()> {
         let backend = self.backend.clone();
         let mut cmd = redis::cmd("UNLINK");
         with_prefixed_key(&self.prefix, key, |pk| {
@@ -1180,7 +1181,7 @@ impl KvDriver for RedisDriver {
         })
     }
 
-    fn delete_many(&self, timeout: Option<Duration>, keys: Vec<KvKey>) -> KvStep<()> {
+    fn delete_many(&self, timeout: KvTimeout, keys: Vec<KvKey>) -> KvStep<()> {
         if keys.is_empty() {
             return KvStep::Ready(Ok(()));
         }
@@ -1213,12 +1214,7 @@ impl KvDriver for RedisDriver {
         }
     }
 
-    fn set_ttl(
-        &self,
-        timeout: Option<Duration>,
-        key: &[u8],
-        ttl: Option<Duration>,
-    ) -> KvStep<bool> {
+    fn set_ttl(&self, timeout: KvTimeout, key: &[u8], ttl: Option<Duration>) -> KvStep<bool> {
         let backend = self.backend.clone();
         match ttl {
             Some(ttl) => {
@@ -1247,7 +1243,7 @@ impl KvDriver for RedisDriver {
         }
     }
 
-    fn clear(&self, timeout: Option<Duration>) -> KvStep<()> {
+    fn clear(&self, timeout: KvTimeout) -> KvStep<()> {
         let backend = self.backend.clone();
         let prefix = Arc::clone(&self.prefix);
         self.run(timeout, async move {
@@ -1474,9 +1470,11 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn operation_deadline_includes_time_before_the_first_poll() {
+    async fn operation_deadline_includes_command_preparation_and_queue_time() {
         let start = tokio::time::Instant::now();
+        tokio::time::advance(Duration::from_millis(10)).await;
         let KvStep::Pending(fut) = run_bounded(
+            start,
             Duration::from_millis(50),
             None,
             std::future::pending::<Result<(), KvError>>(),
@@ -1494,13 +1492,16 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn expired_operation_does_not_send_a_command() {
-        let KvStep::Pending(fut) = run_bounded::<()>(Duration::from_micros(500), None, async {
-            panic!("polled an expired command");
-        }) else {
+    async fn operation_that_expires_during_preparation_does_not_send_a_command() {
+        let start = tokio::time::Instant::now();
+        tokio::time::advance(Duration::from_micros(501)).await;
+        let KvStep::Pending(fut) =
+            run_bounded::<()>(start, Duration::from_micros(500), None, async {
+                panic!("polled an expired command");
+            })
+        else {
             panic!("expected pending operation")
         };
-        tokio::time::advance(Duration::from_micros(501)).await;
         assert_eq!(
             fut.await,
             Err(KvError::Timeout(
@@ -1512,9 +1513,12 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn timeout_wins_when_the_reply_and_deadline_are_both_ready() {
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let KvStep::Pending(mut fut) = run_bounded(Duration::from_millis(5), None, async {
-            Ok(rx.await.unwrap())
-        }) else {
+        let KvStep::Pending(mut fut) = run_bounded(
+            tokio::time::Instant::now(),
+            Duration::from_millis(5),
+            None,
+            async { Ok(rx.await.unwrap()) },
+        ) else {
             panic!("expected pending operation")
         };
         assert!(futures_util::FutureExt::now_or_never(&mut fut).is_none());
@@ -1530,12 +1534,15 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn largest_php_timeout_allows_the_reply() {
-        let KvStep::Pending(fut) =
-            run_bounded(Duration::from_micros(i64::MAX as u64), None, async {
+        let KvStep::Pending(fut) = run_bounded(
+            tokio::time::Instant::now(),
+            Duration::from_micros(i64::MAX as u64),
+            None,
+            async {
                 tokio::time::sleep(Duration::from_millis(10)).await;
                 Ok(42)
-            })
-        else {
+            },
+        ) else {
             panic!("expected pending operation")
         };
         assert_eq!(fut.await, Ok(42));

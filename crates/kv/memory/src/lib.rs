@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 use quick_cache::sync::{Cache, DefaultLifecycle, EntryAction, EntryResult};
 use quick_cache::{DefaultHashBuilder, OptionsBuilder, Weighter};
 use rapira_kv_driver::{
-    KvBytes, KvDriver, KvDriverFactory, KvEntry, KvKey, KvStep, PreparedStorage, StorageLimits,
+    KvBytes, KvDriver, KvDriverFactory, KvEntry, KvKey, KvStep, KvTimeout, PreparedStorage,
+    StorageLimits,
 };
 use tokio::runtime::Handle;
 use tokio::sync::watch;
@@ -230,12 +231,12 @@ impl KvDriver for MemoryDriver {
         self.limits
     }
 
-    fn get(&self, _timeout: Option<Duration>, key: &[u8]) -> KvStep<Option<KvBytes>> {
+    fn get(&self, _timeout: KvTimeout, key: &[u8]) -> KvStep<Option<KvBytes>> {
         let mut now = None;
         KvStep::Ready(Ok(self.get_checked(key, &mut now)))
     }
 
-    fn get_many(&self, _timeout: Option<Duration>, keys: Vec<KvKey>) -> KvStep<Vec<KvEntry>> {
+    fn get_many(&self, _timeout: KvTimeout, keys: Vec<KvKey>) -> KvStep<Vec<KvEntry>> {
         let mut now = None;
         let mut found = Vec::with_capacity(keys.len());
         for key in keys {
@@ -246,7 +247,7 @@ impl KvDriver for MemoryDriver {
         KvStep::Ready(Ok(found))
     }
 
-    fn has(&self, _timeout: Option<Duration>, key: &[u8]) -> KvStep<bool> {
+    fn has(&self, _timeout: KvTimeout, key: &[u8]) -> KvStep<bool> {
         let found = self
             .cache
             .peek(key)
@@ -256,7 +257,7 @@ impl KvDriver for MemoryDriver {
 
     fn set(
         &self,
-        _timeout: Option<Duration>,
+        _timeout: KvTimeout,
         key: &[u8],
         value: &[u8],
         ttl: Option<Duration>,
@@ -274,7 +275,7 @@ impl KvDriver for MemoryDriver {
 
     fn set_many(
         &self,
-        _timeout: Option<Duration>,
+        _timeout: KvTimeout,
         entries: Vec<KvEntry>,
         ttl: Option<Duration>,
     ) -> KvStep<()> {
@@ -291,24 +292,19 @@ impl KvDriver for MemoryDriver {
         KvStep::Ready(Ok(()))
     }
 
-    fn delete(&self, _timeout: Option<Duration>, key: &[u8]) -> KvStep<()> {
+    fn delete(&self, _timeout: KvTimeout, key: &[u8]) -> KvStep<()> {
         self.cache.remove(key);
         KvStep::Ready(Ok(()))
     }
 
-    fn delete_many(&self, _timeout: Option<Duration>, keys: Vec<KvKey>) -> KvStep<()> {
+    fn delete_many(&self, _timeout: KvTimeout, keys: Vec<KvKey>) -> KvStep<()> {
         for key in keys {
             self.cache.remove(key.as_slice());
         }
         KvStep::Ready(Ok(()))
     }
 
-    fn set_ttl(
-        &self,
-        _timeout: Option<Duration>,
-        key: &[u8],
-        ttl: Option<Duration>,
-    ) -> KvStep<bool> {
+    fn set_ttl(&self, _timeout: KvTimeout, key: &[u8], ttl: Option<Duration>) -> KvStep<bool> {
         let lookup = KvKey::copy_from_slice(key);
         let result = self.cache.entry(&lookup, None, |_k, entry| {
             let now = instant_to_ns(self.epoch, Instant::now());
@@ -321,7 +317,7 @@ impl KvDriver for MemoryDriver {
         KvStep::Ready(Ok(matches!(result, EntryResult::Retained(()))))
     }
 
-    fn clear(&self, _timeout: Option<Duration>) -> KvStep<()> {
+    fn clear(&self, _timeout: KvTimeout) -> KvStep<()> {
         self.cache.clear();
         KvStep::Ready(Ok(()))
     }
@@ -330,6 +326,10 @@ impl KvDriver for MemoryDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn timeout() -> KvTimeout {
+        KvTimeout::start(None)
+    }
 
     fn unwrap_ready<T>(step: KvStep<T>) -> T {
         match step {
@@ -356,19 +356,24 @@ mod tests {
     #[test]
     fn basic_crud_empty_values_and_immediate_clear() {
         let drv = driver_with_mb(4);
-        assert_eq!(unwrap_ready(drv.get(None, b"missing")), None);
-        assert!(!unwrap_ready(drv.has(None, b"missing")));
+        assert_eq!(unwrap_ready(drv.get(timeout(), b"missing")), None);
+        assert!(!unwrap_ready(drv.has(timeout(), b"missing")));
 
         // Empty string is a stored value distinct from absent.
-        unwrap_ready(drv.set(Some(Duration::from_micros(1)), b"empty", b"", None));
+        unwrap_ready(drv.set(
+            KvTimeout::start(Some(Duration::from_micros(1))),
+            b"empty",
+            b"",
+            None,
+        ));
         assert_eq!(
-            unwrap_ready(drv.get(None, b"empty")),
+            unwrap_ready(drv.get(timeout(), b"empty")),
             Some(KvBytes::copy_from_slice(b""))
         );
-        assert!(unwrap_ready(drv.has(None, b"empty")));
+        assert!(unwrap_ready(drv.has(timeout(), b"empty")));
 
         unwrap_ready(drv.set_many(
-            None,
+            timeout(),
             vec![
                 KvEntry {
                     key: KvKey::copy_from_slice(b"k1"),
@@ -387,7 +392,7 @@ mod tests {
         ));
         assert_eq!(
             unwrap_ready(drv.get_many(
-                None,
+                timeout(),
                 vec![
                     KvKey::copy_from_slice(b"k3"),
                     KvKey::copy_from_slice(b"nope"),
@@ -406,37 +411,37 @@ mod tests {
             ]
         );
 
-        unwrap_ready(drv.delete(None, b"k1"));
-        unwrap_ready(drv.delete(None, b"never-existed"));
-        assert!(!unwrap_ready(drv.has(None, b"k1")));
+        unwrap_ready(drv.delete(timeout(), b"k1"));
+        unwrap_ready(drv.delete(timeout(), b"never-existed"));
+        assert!(!unwrap_ready(drv.has(timeout(), b"k1")));
 
         unwrap_ready(drv.delete_many(
-            None,
+            timeout(),
             vec![
                 KvKey::copy_from_slice(b"k2"),
                 KvKey::copy_from_slice(b"absent"),
             ],
         ));
-        assert!(!unwrap_ready(drv.has(None, b"k2")));
-        assert!(unwrap_ready(drv.has(None, b"k3")));
+        assert!(!unwrap_ready(drv.has(timeout(), b"k2")));
+        assert!(unwrap_ready(drv.has(timeout(), b"k3")));
 
         // Rapid set + clear must be immediately visible.
-        unwrap_ready(drv.set(None, b"hot", b"1", None));
-        unwrap_ready(drv.clear(None));
-        assert_eq!(unwrap_ready(drv.get(None, b"hot")), None);
-        assert_eq!(unwrap_ready(drv.get(None, b"k3")), None);
-        assert!(!unwrap_ready(drv.has(None, b"empty")));
+        unwrap_ready(drv.set(timeout(), b"hot", b"1", None));
+        unwrap_ready(drv.clear(timeout()));
+        assert_eq!(unwrap_ready(drv.get(timeout(), b"hot")), None);
+        assert_eq!(unwrap_ready(drv.get(timeout(), b"k3")), None);
+        assert!(!unwrap_ready(drv.has(timeout(), b"empty")));
     }
 
     #[test]
     fn a_read_keeps_a_value_renewed_before_its_old_deadline() {
         let drv = driver_with_mb(4);
         let key = b"session".as_slice();
-        unwrap_ready(drv.set(None, key, b"payload", Some(Duration::from_secs(60))));
+        unwrap_ready(drv.set(timeout(), key, b"payload", Some(Duration::from_secs(60))));
         // The reader releases the shard lock before it checks the clock.
         let snapshot = drv.cache.get(key).unwrap();
         let mut now = Some(snapshot.expires_at_ns);
-        assert!(unwrap_ready(drv.set_ttl(None, key, None)));
+        assert!(unwrap_ready(drv.set_ttl(timeout(), key, None)));
         assert_eq!(
             drv.live_value(key, snapshot, &mut now),
             Some(KvBytes::copy_from_slice(b"payload"))
@@ -449,33 +454,33 @@ mod tests {
         let key = b"session";
         let minute = Duration::from_secs(60);
         let longest = Duration::from_micros(i64::MAX as u64);
-        assert!(!unwrap_ready(drv.set_ttl(None, key, Some(minute))));
-        unwrap_ready(drv.set(None, key, b"payload", Some(minute)));
-        assert!(unwrap_ready(drv.set_ttl(None, key, Some(longest))));
+        assert!(!unwrap_ready(drv.set_ttl(timeout(), key, Some(minute))));
+        unwrap_ready(drv.set(timeout(), key, b"payload", Some(minute)));
+        assert!(unwrap_ready(drv.set_ttl(timeout(), key, Some(longest))));
         let item = KvEntry {
             key: KvKey::copy_from_slice(b"batch"),
             value: KvBytes::copy_from_slice(b"value"),
         };
-        unwrap_ready(drv.set_many(None, vec![item.clone()], Some(minute)));
+        unwrap_ready(drv.set_many(timeout(), vec![item.clone()], Some(minute)));
         assert_eq!(
-            unwrap_ready(drv.get_many(None, vec![item.key.clone()])),
+            unwrap_ready(drv.get_many(timeout(), vec![item.key.clone()])),
             vec![item.clone()]
         );
 
         // Move the origin back to advance the driver clock without sleeping.
         drv.epoch -= minute;
-        assert!(unwrap_ready(drv.get_many(None, vec![item.key])).is_empty());
+        assert!(unwrap_ready(drv.get_many(timeout(), vec![item.key])).is_empty());
         assert_eq!(
-            unwrap_ready(drv.get(None, key)),
+            unwrap_ready(drv.get(timeout(), key)),
             Some(KvBytes::copy_from_slice(b"payload"))
         );
-        assert!(unwrap_ready(drv.set_ttl(None, key, None)));
-        assert!(unwrap_ready(drv.has(None, key)));
-        assert!(unwrap_ready(drv.set_ttl(None, key, Some(minute))));
+        assert!(unwrap_ready(drv.set_ttl(timeout(), key, None)));
+        assert!(unwrap_ready(drv.has(timeout(), key)));
+        assert!(unwrap_ready(drv.set_ttl(timeout(), key, Some(minute))));
         drv.epoch -= minute;
-        assert!(!unwrap_ready(drv.set_ttl(None, key, Some(minute))));
-        assert!(!unwrap_ready(drv.has(None, key)));
-        assert_eq!(unwrap_ready(drv.get(None, key)), None);
+        assert!(!unwrap_ready(drv.set_ttl(timeout(), key, Some(minute))));
+        assert!(!unwrap_ready(drv.has(timeout(), key)));
+        assert_eq!(unwrap_ready(drv.get(timeout(), key)), None);
     }
 
     #[test]
@@ -493,9 +498,9 @@ mod tests {
         let limits = drv.limits();
         // A value right at max_value_len must be admitted without silent rejection.
         let big = vec![b'x'; limits.max_value_len];
-        unwrap_ready(drv.set(None, b"big", &big, None));
+        unwrap_ready(drv.set(timeout(), b"big", &big, None));
         assert_eq!(
-            unwrap_ready(drv.get(None, b"big")),
+            unwrap_ready(drv.get(timeout(), b"big")),
             Some(KvBytes::copy_from_slice(&big))
         );
 
@@ -503,12 +508,12 @@ mod tests {
         let chunk = vec![b'a'; 256];
         for i in 0..24u32 {
             let key = format!("k{i}");
-            unwrap_ready(drv.set(None, key.as_bytes(), &chunk, None));
+            unwrap_ready(drv.set(timeout(), key.as_bytes(), &chunk, None));
         }
         let mut live = 0usize;
         for i in 0..24u32 {
             let key = format!("k{i}");
-            if unwrap_ready(drv.has(None, key.as_bytes())) {
+            if unwrap_ready(drv.has(timeout(), key.as_bytes())) {
                 live += 1;
             }
         }
