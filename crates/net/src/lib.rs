@@ -1,14 +1,14 @@
 use std::net::SocketAddr;
 use std::os::windows::io::AsRawSocket;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use tokio::sync::watch;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows_sys::Win32::Networking::WinSock::{
     FD_ACCEPT, FD_CLOSE, SOCKET, SOCKET_ERROR, WSA_INFINITE, WSA_INVALID_EVENT, WSA_WAIT_EVENT_0,
-    WSA_WAIT_TIMEOUT, WSACloseEvent, WSACreateEvent, WSAEINTR, WSAEINVAL, WSAENOTSOCK,
+    WSA_WAIT_TIMEOUT, WSACloseEvent, WSACreateEvent, WSAEINTR, WSAEINVAL, WSAEMFILE, WSAENOTSOCK,
     WSAESHUTDOWN, WSAEVENT, WSAEnumNetworkEvents, WSAEventSelect, WSAGetLastError,
     WSANETWORKEVENTS, WSAWaitForMultipleEvents,
 };
@@ -198,6 +198,7 @@ fn accept_loop(
 ) -> Result<()> {
     let raw = socket.as_raw_socket() as SOCKET;
     let events = [stop_evt.raw(), accept_evt.as_handle()];
+    let mut last_limit_log = None;
     loop {
         // `stop_evt` sits at index 0 so shutdown wins when both events are signaled.
         let wait = unsafe {
@@ -228,6 +229,7 @@ fn accept_loop(
         for _ in 0..ACCEPT_BATCH_LIMIT {
             match socket.accept() {
                 Ok((stream, peer)) => {
+                    last_limit_log = None;
                     // Accepted sockets inherit the listener's WSAEventSelect association; clear it before handing the socket to a shard IOCP runtime.
                     // https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-wsaeventselect
                     if unsafe { WSAEventSelect(stream.as_raw_socket() as SOCKET, 0, 0) }
@@ -253,7 +255,15 @@ fn accept_loop(
                     break;
                 }
                 Err(e) => {
-                    tracing::warn!(target: "net", "accept failed on {addr}: {e}");
+                    // A queued connection cannot get a socket when the descriptor limit is reached.
+                    // https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-accept
+                    if e.raw_os_error() == Some(WSAEMFILE) {
+                        if should_log_socket_limit(&mut last_limit_log, Instant::now()) {
+                            tracing::error!(target: "net", "accept failed on {addr}: {e}");
+                        }
+                    } else {
+                        tracing::warn!(target: "net", "accept failed on {addr}: {e}");
+                    }
                     if wait_backoff(&stop_evt)
                         .with_context(|| format!("waiting on listener stop event for {addr}"))?
                     {
@@ -289,6 +299,14 @@ fn wsa_last_error() -> std::io::Error {
     std::io::Error::from_raw_os_error(unsafe { WSAGetLastError() })
 }
 
+fn should_log_socket_limit(last: &mut Option<Instant>, now: Instant) -> bool {
+    if last.is_some_and(|at| now.duration_since(at) < Duration::from_secs(5)) {
+        return false;
+    }
+    *last = Some(now);
+    true
+}
+
 fn is_fatal_accept(e: &std::io::Error) -> bool {
     matches!(
         e.raw_os_error(),
@@ -308,7 +326,22 @@ fn is_skipped_accept(e: &std::io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows_sys::Win32::Networking::WinSock::{WSAECONNABORTED, WSAECONNRESET, WSAEMFILE};
+    use windows_sys::Win32::Networking::WinSock::{WSAECONNABORTED, WSAECONNRESET};
+
+    #[test]
+    fn socket_limit_logs_once_per_five_seconds() {
+        let start = Instant::now();
+        let mut last = None;
+        assert!(should_log_socket_limit(&mut last, start));
+        assert!(!should_log_socket_limit(
+            &mut last,
+            start + Duration::from_millis(4999)
+        ));
+        assert!(should_log_socket_limit(
+            &mut last,
+            start + Duration::from_secs(5)
+        ));
+    }
 
     struct Case {
         name: &'static str,
